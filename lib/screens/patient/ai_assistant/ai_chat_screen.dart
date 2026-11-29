@@ -1,8 +1,10 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../services/ai_health_service.dart';
+import '../../../services/report_analysis_service.dart';
 
 class AiChatScreen extends StatefulWidget {
   const AiChatScreen({super.key});
@@ -13,6 +15,7 @@ class AiChatScreen extends StatefulWidget {
 
 class _AiChatScreenState extends State<AiChatScreen> {
   final AiHealthService _service = AiHealthService();
+  final ReportAnalysisService _reportService = ReportAnalysisService();
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
 
@@ -142,6 +145,89 @@ class _AiChatScreenState extends State<AiChatScreen> {
         }
       });
       _scrollToBottom();
+    }
+  }
+
+  Future<void> _pickAndUploadReport() async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg'],
+        withData: true,
+      );
+
+      if (result == null || result.files.isEmpty) return;
+
+      final file = result.files.first;
+      final bytes = file.bytes;
+      if (bytes == null || bytes.isEmpty) return;
+
+      final user = Supabase.instance.client.auth.currentUser;
+      if (user == null) return;
+
+      final ext = file.extension?.toLowerCase() ?? 'pdf';
+      final mimeType = ext == 'pdf'
+          ? 'application/pdf'
+          : ext == 'png'
+              ? 'image/png'
+              : 'image/jpeg';
+
+      setState(() {
+        _sending = true;
+        _logs.add({
+          'raw_message': 'Uploaded medical report: ${file.name}',
+          'ai_reply': null,
+          'structured_tags': null,
+          'created_at': DateTime.now().toIso8601String(),
+          'is_optimistic': true,
+        });
+      });
+      _scrollToBottom();
+
+      final extraction = await _reportService.uploadAndAnalyze(
+        patientId: user.id,
+        fileName: file.name,
+        bytes: bytes,
+        mimeType: mimeType,
+      );
+
+      final summary = extraction['plain_summary'] ??
+          'Your report "${file.name}" was analyzed and stored in your medical timeline.';
+      final type = extraction['report_type'] ?? 'Report';
+      final date = extraction['report_date'] ?? '';
+
+      final aiText = '📋 $type Analyzed ($date):\n\n$summary\n\n(Saved to your Multi-Year Medical Records)';
+
+      final tags = {
+        'symptoms': <String>[],
+        'severity': 'none',
+        'triggers': <String>[],
+        'meds_mentioned': <String>[],
+        'summary': '$type ($date)',
+      };
+
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
+          if (lastIdx != -1) {
+            _logs[lastIdx] = {
+              'raw_message': 'Uploaded medical report: ${file.name}',
+              'ai_reply': aiText,
+              'structured_tags': tags,
+              'created_at': DateTime.now().toIso8601String(),
+            };
+          }
+        });
+        _scrollToBottom();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _sending = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Report upload error: $e')),
+        );
+      }
     }
   }
 
@@ -339,6 +425,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   _sendMessage('What happened today?');
                 }),
                 _buildQuickChip('Check a past date', _selectDate),
+                _buildQuickChip('Upload past report (PDF/Photo)', _pickAndUploadReport),
                 _buildQuickChip('Did I take my meds today?', () {
                   _sendMessage('Did I take my scheduled medicines today?');
                 }),
@@ -660,6 +747,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
         top: false,
         child: Row(
           children: [
+            IconButton(
+              icon: const Icon(
+                Icons.attach_file_rounded,
+                color: AppColors.primaryBlue,
+                size: 22,
+              ),
+              tooltip: 'Upload report (PDF/Photo)',
+              onPressed: _sending ? null : _pickAndUploadReport,
+            ),
             Expanded(
               child: Container(
                 decoration: BoxDecoration(

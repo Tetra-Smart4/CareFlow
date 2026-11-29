@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
 
 class ConsultationScreen extends StatefulWidget {
   const ConsultationScreen({super.key});
@@ -20,22 +21,43 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final args = ModalRoute.of(context)?.settings.arguments;
+    String patientId = 'demo-patient';
+    String patientName = 'Amit Kumar';
+    if (args is Map) {
+      patientId = args['patient_id']?.toString() ??
+          args['id']?.toString() ??
+          'demo-patient';
+      patientName = args['patient_name']?.toString() ??
+          args['name']?.toString() ??
+          'Amit Kumar';
+    } else if (args is String && args.isNotEmpty) {
+      patientId = args;
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('New Consultation'),
-        bottom: const PreferredSize(
-          preferredSize: Size.fromHeight(24),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(24),
           child: Align(
             alignment: Alignment.centerLeft,
             child: Padding(
-              padding: EdgeInsets.only(left: 16, bottom: 6),
-              child: Text('Amit Kumar'),
+              padding: const EdgeInsets.only(left: 16, bottom: 6),
+              child: Text(patientName),
             ),
           ),
         ),
       ),
       body: Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: DoctorClinicalBriefCard(
+              patientId: patientId,
+              patientName: patientName,
+            ),
+          ),
           SizedBox(
             height: 72,
             child: ListView(
