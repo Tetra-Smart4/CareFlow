@@ -1,11 +1,11 @@
 {
-    "name": "careflow",
-    "short_name": "careflow",
+    "name": "CareFlow",
+    "short_name": "CareFlow",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#FFFFFF",
+    "theme_color": "#1976D2",
+    "description": "CareFlow — AI Health Ecosystem",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

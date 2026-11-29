@@ -41,26 +41,30 @@ class RoleSelectionScreen extends StatelessWidget {
 
               children: [
                 // ------------------------------------------------
-                // CareFlow icon
+                // CareFlow logo
                 // ------------------------------------------------
 
                 Center(
                   child: Container(
-                    width: 64,
-                    height: 64,
-
+                    padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFEAF6FF),
-
-                      borderRadius: BorderRadius.circular(20),
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(24),
+                      boxShadow: [
+                        BoxShadow(
+                          color: primaryBlue.withValues(alpha: 0.08),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
                     ),
-
-                    child: const Icon(
-                      Icons.favorite_rounded,
-
-                      color: primaryBlue,
-
-                      size: 34,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(16),
+                      child: Image.asset(
+                        'assets/images/careflow_logo.png',
+                        width: 120,
+                        fit: BoxFit.contain,
+                      ),
                     ),
                   ),
                 ),

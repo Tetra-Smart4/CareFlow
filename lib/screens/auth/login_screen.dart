@@ -272,7 +272,6 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     const Color primaryBlue = Color(0xFF1976D2);
-    const Color primaryGreen = Color(0xFF26A69A);
     const Color background = Color(0xFFF7FAFC);
     const Color textPrimary = Color(0xFF172033);
     const Color textSecondary = Color(0xFF667085);
@@ -301,45 +300,28 @@ class _LoginScreenState extends State<LoginScreen> {
                       child: Column(
                         children: [
                           Container(
-                            width: 76,
-                            height: 76,
+                            padding: const EdgeInsets.all(10),
                             decoration: BoxDecoration(
-                              gradient: const LinearGradient(
-                                colors: [
-                                  primaryBlue,
-                                  primaryGreen,
-                                ],
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                              ),
-                              borderRadius:
-                                  BorderRadius.circular(22),
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(24),
                               boxShadow: [
                                 BoxShadow(
-                                  color: primaryBlue.withValues(
-                                    alpha: 0.18,
-                                  ),
-                                  blurRadius: 18,
+                                  color: primaryBlue.withValues(alpha: 0.10),
+                                  blurRadius: 20,
                                   offset: const Offset(0, 8),
                                 ),
                               ],
                             ),
-                            child: const Icon(
-                              Icons.favorite,
-                              color: Colors.white,
-                              size: 42,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(16),
+                              child: Image.asset(
+                                'assets/images/careflow_logo.png',
+                                width: 136,
+                                fit: BoxFit.contain,
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 16),
-                          const Text(
-                            'CareFlow',
-                            style: TextStyle(
-                              fontSize: 30,
-                              fontWeight: FontWeight.w800,
-                              color: primaryBlue,
-                            ),
-                          ),
-                          const SizedBox(height: 6),
+                          const SizedBox(height: 12),
                           const Text(
                             'Connected care, better health.',
                             textAlign: TextAlign.center,

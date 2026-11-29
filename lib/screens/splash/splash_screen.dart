@@ -36,13 +36,11 @@ class _SplashScreenState extends State<SplashScreen> {
   @override
   Widget build(BuildContext context) {
     const Color primaryBlue = Color(0xFF1976D2);
-    const Color primaryGreen = Color(0xFF26A69A);
-    const Color background = Color(0xFFF7FAFC);
     const Color textPrimary = Color(0xFF172033);
     const Color textSecondary = Color(0xFF667085);
 
     return Scaffold(
-      backgroundColor: background,
+      backgroundColor: Colors.white,
       body: SafeArea(
         child: Center(
           child: Padding(
@@ -53,54 +51,13 @@ class _SplashScreenState extends State<SplashScreen> {
                 // ----------------------------------------------------------
                 // CAREFLOW LOGO
                 // ----------------------------------------------------------
-
-                Container(
-                  width: 112,
-                  height: 112,
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(
-                      colors: [
-                        primaryBlue,
-                        primaryGreen,
-                      ],
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                    ),
-                    borderRadius: BorderRadius.circular(32),
-                    boxShadow: [
-                      BoxShadow(
-                        color: primaryBlue.withValues(
-                          alpha: 0.18,
-                        ),
-                        blurRadius: 28,
-                        offset: const Offset(0, 14),
-                      ),
-                    ],
-                  ),
-                  child: const Icon(
-                    Icons.favorite_rounded,
-                    color: Colors.white,
-                    size: 58,
-                  ),
+                Image.asset(
+                  'assets/images/careflow_logo.png',
+                  width: 220,
+                  fit: BoxFit.contain,
                 ),
 
-                const SizedBox(height: 28),
-
-                // ----------------------------------------------------------
-                // APP NAME
-                // ----------------------------------------------------------
-
-                const Text(
-                  'CareFlow',
-                  style: TextStyle(
-                    fontSize: 38,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -1,
-                    color: primaryBlue,
-                  ),
-                ),
-
-                const SizedBox(height: 8),
+                const SizedBox(height: 18),
 
                 const Text(
                   'Connected care, better health.',
@@ -112,7 +69,7 @@ class _SplashScreenState extends State<SplashScreen> {
                   ),
                 ),
 
-                const SizedBox(height: 18),
+                const SizedBox(height: 12),
 
                 const Text(
                   'Your health journey in one place',

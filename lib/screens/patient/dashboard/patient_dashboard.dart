@@ -233,131 +233,97 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
   Widget _buildHeader() {
-
     return Container(
-
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 18),
-
+      padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
       decoration: const BoxDecoration(
-
         color: AppColors.white,
-
         border: Border(
-
           bottom: BorderSide(
-
             color: AppColors.border,
-
             width: 0.7,
-
           ),
-
         ),
-
       ),
-
-      child: Row(
-
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-
-          _buildProfileAvatar(),
-
-          const SizedBox(width: 12),
-
-          Expanded(
-
-            child: _loading
-
-                ? Column(
-
-                    crossAxisAlignment: CrossAxisAlignment.start,
-
-                    children: [
-
-                      _shimmerLine(width: 110, height: 12),
-
-                      const SizedBox(height: 7),
-
-                      _shimmerLine(width: 160, height: 18),
-
-                    ],
-
-                  )
-
-                : Column(
-
-                    crossAxisAlignment: CrossAxisAlignment.start,
-
-                    children: [
-
-                      Text(
-
-                        'Welcome back',
-
-                        style: TextStyle(
-
-                          color: AppColors.textSecondary,
-
-                          fontSize: 12,
-
-                          fontWeight: FontWeight.w500,
-
-                        ),
-
+          Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.asset(
+                  'assets/images/careflow_logo.png',
+                  height: 34,
+                  fit: BoxFit.contain,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'CareFlow',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.primaryBlue,
+                  letterSpacing: -0.3,
+                ),
+              ),
+              const Spacer(),
+              _buildHeaderButton(
+                icon: Icons.notifications_none_rounded,
+                onTap: () => _open('/patient/notifications'),
+              ),
+              const SizedBox(width: 8),
+              _buildHeaderButton(
+                icon: Icons.person_outline_rounded,
+                onTap: () => _open('/patient/profile'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              _buildProfileAvatar(),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _loading
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _shimmerLine(width: 110, height: 12),
+                          const SizedBox(height: 7),
+                          _shimmerLine(width: 160, height: 18),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Welcome back',
+                            style: TextStyle(
+                              color: AppColors.textSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _firstName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ],
                       ),
-
-                      const SizedBox(height: 2),
-
-                      Text(
-
-                        _firstName,
-
-                        maxLines: 1,
-
-                        overflow: TextOverflow.ellipsis,
-
-                        style: const TextStyle(
-
-                          color: AppColors.textPrimary,
-
-                          fontSize: 20,
-
-                          fontWeight: FontWeight.w700,
-
-                        ),
-
-                      ),
-
-                    ],
-
-                  ),
-
+              ),
+            ],
           ),
-
-          _buildHeaderButton(
-
-            icon: Icons.notifications_none_rounded,
-
-            onTap: () => _open('/patient/notifications'),
-
-          ),
-
-          const SizedBox(width: 8),
-
-          _buildHeaderButton(
-
-            icon: Icons.person_outline_rounded,
-
-            onTap: () => _open('/patient/profile'),
-
-          ),
-
         ],
-
       ),
-
     );
-
   }
 
 

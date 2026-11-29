@@ -49,9 +49,6 @@ class _RegisterScreenState
   static const Color textGrey =
       Color(0xFF6B7C8D);
 
-  static const Color lightBlue =
-      Color(0xFFEAF6FF);
-
   @override
   void dispose() {
     nameController.dispose();
@@ -277,30 +274,30 @@ class _RegisterScreenState
 
                 children: [
                   // ------------------------------------------------
-                  // ICON
+                  // CAREFLOW LOGO
                   // ------------------------------------------------
 
                   Center(
                     child: Container(
-                      width: 76,
-                      height: 76,
-
-                      decoration:
-                          BoxDecoration(
-                        color: lightBlue,
-                        borderRadius:
-                            BorderRadius
-                                .circular(
-                          23,
-                        ),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(22),
+                        boxShadow: [
+                          BoxShadow(
+                            color: primaryBlue.withValues(alpha: 0.08),
+                            blurRadius: 18,
+                            offset: const Offset(0, 6),
+                          ),
+                        ],
                       ),
-
-                      child: const Icon(
-                        Icons
-                            .person_add_alt_1_rounded,
-                        size: 38,
-                        color:
-                            primaryBlue,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: Image.asset(
+                          'assets/images/careflow_logo.png',
+                          width: 112,
+                          fit: BoxFit.contain,
+                        ),
                       ),
                     ),
                   ),
