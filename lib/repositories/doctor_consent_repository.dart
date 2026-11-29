@@ -56,16 +56,6 @@ class DoctorConsentRepository {
         }
       }
 
-      // If no doctors exist in database yet (e.g. demo), add fallback demo doctor
-      if (doctorMap.isEmpty) {
-        doctorMap['demo-doctor-id'] = {
-          'doctor_id': 'demo-doctor-id',
-          'doctor_name': 'Dr. Priya Sharma',
-          'specialization': 'General Physician',
-          'is_granted': false,
-        };
-      }
-
       // Apply grant statuses
       for (final grant in grants) {
         final docId = grant['doctor_id']?.toString();

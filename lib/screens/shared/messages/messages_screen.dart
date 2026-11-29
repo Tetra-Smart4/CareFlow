@@ -7,11 +7,9 @@ class MessagesScreen extends StatefulWidget {
 }
 
 class _MessagesScreenState extends State<MessagesScreen> {
-  final c = TextEditingController();
-  final messages = [
-    'Hello Rahul, your reports are available.',
-    'Thank you doctor. I will check them.',
-  ];
+  final TextEditingController c = TextEditingController();
+  final List<String> messages = [];
+
   void send() {
     if (c.text.trim().isEmpty) return;
     setState(() {
@@ -21,26 +19,55 @@ class _MessagesScreenState extends State<MessagesScreen> {
   }
 
   @override
+  void dispose() {
+    c.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Messages')),
     body: Column(
       children: [
         Expanded(
-          child: ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: messages.length,
-            itemBuilder: (c, i) => Align(
-              alignment: i.isEven
-                  ? Alignment.centerLeft
-                  : Alignment.centerRight,
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(messages[i]),
+          child: messages.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: const [
+                        Icon(Icons.chat_bubble_outline, size: 56, color: Colors.grey),
+                        SizedBox(height: 16),
+                        Text(
+                          'No Messages Yet',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Send a message below to start a conversation.',
+                          style: TextStyle(color: Colors.grey),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: messages.length,
+                  itemBuilder: (context, i) => Align(
+                    alignment: i.isEven
+                        ? Alignment.centerLeft
+                        : Alignment.centerRight,
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(messages[i]),
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-          ),
         ),
         SafeArea(
           child: Padding(

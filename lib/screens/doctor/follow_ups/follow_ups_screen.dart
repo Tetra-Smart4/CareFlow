@@ -1,26 +1,103 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../repositories/follow_up_repository.dart';
 
-class DoctorFollowUpsScreen extends StatelessWidget {
+class DoctorFollowUpsScreen extends StatefulWidget {
   const DoctorFollowUpsScreen({super.key});
+
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Follow-up Management')),
-    body: ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        for (final x in [
-          'Rahul Kumar • 21 Oct 2024 • Post-check review',
-          'Sneha Verma • 15 Oct 2024 • Blood test review',
-          'Rajesh Mehta • 20 Oct 2024 • Post-surgery review',
-          'Pooja Singh • 20 Oct 2024 • Skin review',
-        ])
-          Card(
-            child: ListTile(
-              title: Text(x),
-              trailing: const Chip(label: Text('Pending')),
-            ),
+  State<DoctorFollowUpsScreen> createState() => _DoctorFollowUpsScreenState();
+}
+
+class _DoctorFollowUpsScreenState extends State<DoctorFollowUpsScreen> {
+  final FollowUpRepository _repo = FollowUpRepository();
+  bool _loading = true;
+  List<Map<String, dynamic>> _followups = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _fetch();
+  }
+
+  Future<void> _fetch() async {
+    setState(() => _loading = true);
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user != null) {
+      final data = await _repo.list(doctorId: user.id);
+      if (mounted) {
+        setState(() {
+          _followups = data;
+          _loading = false;
+        });
+      }
+    } else {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Follow-up Management'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            onPressed: _fetch,
           ),
-      ],
-    ),
-  );
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _followups.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: const [
+                        Icon(Icons.event_repeat_outlined,
+                            size: 56, color: Colors.grey),
+                        SizedBox(height: 16),
+                        Text(
+                          'No Follow-ups Pending',
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        SizedBox(height: 8),
+                        Text(
+                          'Follow-up reviews scheduled during patient visits will appear here.',
+                          style: TextStyle(color: Colors.grey),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: _followups.length,
+                  itemBuilder: (context, i) {
+                    final f = _followups[i];
+                    final date = f['due_date'] ?? f['follow_up_date'] ?? '';
+                    final reason = f['notes'] ?? f['reason'] ?? 'Follow-up Review';
+                    final status = (f['status'] ?? 'Pending').toString();
+
+                    return Card(
+                      child: ListTile(
+                        leading: const CircleAvatar(
+                          child: Icon(Icons.event_repeat),
+                        ),
+                        title: Text(reason),
+                        subtitle: Text('Due: $date'),
+                        trailing: Chip(label: Text(status)),
+                      ),
+                    );
+                  },
+                ),
+    );
+  }
 }

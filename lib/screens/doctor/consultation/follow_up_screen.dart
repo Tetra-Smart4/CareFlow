@@ -16,7 +16,7 @@ class DoctorFollowUpScreen extends StatelessWidget {
         const TextField(
           decoration: InputDecoration(
             labelText: 'Follow-up Date',
-            hintText: '15 Oct 2024',
+            hintText: 'e.g. YYYY-MM-DD',
           ),
         ),
         const SizedBox(height: 12),

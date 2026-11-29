@@ -1,66 +1,115 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
 
-class PatientDetailsScreen extends StatelessWidget {
+class PatientDetailsScreen extends StatefulWidget {
   const PatientDetailsScreen({super.key});
 
   @override
-  Widget build(BuildContext context) {
+  State<PatientDetailsScreen> createState() => _PatientDetailsScreenState();
+}
+
+class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
+  String _patientId = '';
+  String _patientName = 'Patient';
+  String _phone = '--';
+  String _emergencyContact = 'None registered';
+  bool _loading = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _initData();
+  }
+
+  Future<void> _initData() async {
     final args = ModalRoute.of(context)?.settings.arguments;
-    String patientId = 'demo-patient';
-    String patientName = 'Amit Kumar';
     if (args is Map) {
-      patientId = args['id']?.toString() ??
+      _patientId = args['id']?.toString() ??
           args['patient_id']?.toString() ??
-          'demo-patient';
-      patientName = args['name']?.toString() ??
+          '';
+      _patientName = args['name']?.toString() ??
           args['full_name']?.toString() ??
-          'Amit Kumar';
+          'Patient';
+      _phone = args['phone']?.toString() ?? '--';
     } else if (args is String && args.isNotEmpty) {
-      patientId = args;
+      _patientId = args;
+    }
+
+    if (_patientId.isNotEmpty) {
+      try {
+        final client = Supabase.instance.client;
+        final contacts = await client
+            .from('careflow_emergency_contacts')
+            .select('name, relationship, phone')
+            .eq('patient_id', _patientId)
+            .limit(1);
+        if (contacts.isNotEmpty) {
+          final c = contacts.first;
+          final name = c['name'] ?? '';
+          final rel = c['relationship'] ?? '';
+          final ph = c['phone'] ?? '';
+          if (mounted) {
+            setState(() {
+              _emergencyContact = '$name ${rel.isNotEmpty ? "($rel)" : ""} ${ph.isNotEmpty ? "• $ph" : ""}'.trim();
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_loading) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
     }
 
     return Scaffold(
-      appBar: AppBar(title: Text(patientName)),
+      appBar: AppBar(title: Text(_patientName)),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           // AI 30-Second Clinical Brief Card
-          DoctorClinicalBriefCard(
-            patientId: patientId,
-            patientName: patientName,
-          ),
+          if (_patientId.isNotEmpty)
+            DoctorClinicalBriefCard(
+              patientId: _patientId,
+              patientName: _patientName,
+            ),
           const SizedBox(height: 12),
-          const ListTile(
-            title: Text(
+          ListTile(
+            title: const Text(
               'Contact Information',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: Text(
-              '+91 98765 43210\namit.kumar@gmail.com\nErnakulam, Kochi',
-            ),
+            subtitle: Text(_phone.isNotEmpty ? _phone : '--'),
           ),
-          const ListTile(
-            title: Text(
+          ListTile(
+            title: const Text(
               'Emergency Contact',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: Text('Suresh Kumar (Father)'),
+            subtitle: Text(_emergencyContact),
           ),
           const ListTile(
             title: Text(
               'Allergies',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: Text('No known allergies'),
+            subtitle: Text('No recorded allergies'),
           ),
           const ListTile(
             title: Text(
               'Medical Conditions',
               style: TextStyle(fontWeight: FontWeight.w800),
             ),
-            subtitle: Text('Type 2 Diabetes (2022)\nHypertension (2023)'),
+            subtitle: Text('No chronic conditions recorded'),
           ),
+          const SizedBox(height: 16),
           ElevatedButton(
             onPressed: () =>
                 Navigator.pushNamed(context, '/doctor/medical-history'),

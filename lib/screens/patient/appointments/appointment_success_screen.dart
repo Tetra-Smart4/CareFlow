@@ -5,6 +5,17 @@ class AppointmentSuccessScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final args = ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
+    final doctorName = args?['doctor_name'] ?? args?['doctor']?['full_name'] ?? '';
+    final date = args?['appointment_date'] ?? args?['date'] ?? '';
+    final time = args?['appointment_time'] ?? args?['time'] ?? '';
+
+    final subtitle = [
+      if (doctorName.toString().isNotEmpty) doctorName.toString(),
+      if (date.toString().isNotEmpty || time.toString().isNotEmpty)
+        '$date ${time.isNotEmpty ? "• $time" : ""}'.trim(),
+    ].join('\n');
+
     return Scaffold(
       body: Center(
         child: Padding(
@@ -22,20 +33,29 @@ class AppointmentSuccessScreen extends StatelessWidget {
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 23, fontWeight: FontWeight.w800),
               ),
-              const SizedBox(height: 12),
-              const Text(
-                'Dr. Priya Sharma\nTuesday, 8 October • 10:00 AM',
-                textAlign: TextAlign.center,
-              ),
-              const SizedBox(height: 22),
+              if (subtitle.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  subtitle,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                ),
+              ],
+              const SizedBox(height: 24),
               ElevatedButton(
-                onPressed: () {},
-                child: const Text('Add to Calendar'),
+                onPressed: () {
+                  Navigator.pushNamedAndRemoveUntil(
+                    context,
+                    '/patient/appointments',
+                    (route) => route.isFirst,
+                  );
+                },
+                child: const Text('View All Appointments'),
               ),
               const SizedBox(height: 8),
               OutlinedButton(
                 onPressed: () => Navigator.pop(context),
-                child: const Text('View Appointment'),
+                child: const Text('Done'),
               ),
             ],
           ),

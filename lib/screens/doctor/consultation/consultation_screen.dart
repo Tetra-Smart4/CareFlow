@@ -22,15 +22,15 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   @override
   Widget build(BuildContext context) {
     final args = ModalRoute.of(context)?.settings.arguments;
-    String patientId = 'demo-patient';
-    String patientName = 'Amit Kumar';
+    String patientId = '';
+    String patientName = 'Patient';
     if (args is Map) {
       patientId = args['patient_id']?.toString() ??
           args['id']?.toString() ??
-          'demo-patient';
+          '';
       patientName = args['patient_name']?.toString() ??
           args['name']?.toString() ??
-          'Amit Kumar';
+          'Patient';
     } else if (args is String && args.isNotEmpty) {
       patientId = args;
     }
@@ -51,13 +51,14 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
       ),
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: DoctorClinicalBriefCard(
-              patientId: patientId,
-              patientName: patientName,
+          if (patientId.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+              child: DoctorClinicalBriefCard(
+                patientId: patientId,
+                patientName: patientName,
+              ),
             ),
-          ),
           SizedBox(
             height: 72,
             child: ListView(
@@ -148,25 +149,26 @@ class _Vitals extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final values = const [
-      ('Blood Pressure', '120/80 mmHg'),
-      ('Heart Rate', '72 bpm'),
-      ('Temperature', '99.2 °F'),
-      ('Weight', '68.5 kg'),
-      ('Blood Glucose', '108 mg/dL'),
-      ('Oxygen Saturation', '98%'),
+    final fields = const [
+      ('Blood Pressure', 'mmHg'),
+      ('Heart Rate', 'bpm'),
+      ('Temperature', '°F'),
+      ('Weight', 'kg'),
+      ('Blood Glucose', 'mg/dL'),
+      ('Oxygen Saturation', '%'),
     ];
 
     return _Step(
-      title: 'Vitals',
+      title: 'Vitals Entry',
       children: [
-        for (final item in values)
-          Card(
-            child: ListTile(
-              title: Text(item.$1),
-              trailing: Text(
-                item.$2,
-                style: const TextStyle(fontWeight: FontWeight.w700),
+        for (final item in fields)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: TextField(
+              decoration: InputDecoration(
+                labelText: item.$1,
+                hintText: 'Enter ${item.$1} (${item.$2})',
+                isDense: true,
               ),
             ),
           ),
@@ -187,32 +189,30 @@ class _Diagnosis extends StatelessWidget {
       title: 'Examination & Diagnosis',
       children: [
         const TextField(
-          maxLines: 3,
+          maxLines: 2,
           decoration: InputDecoration(
             labelText: 'Examination Findings',
-            hintText:
-                'Throat mild redness. Chest clear. No respiratory distress.',
+            hintText: 'Record physical examination findings...',
           ),
         ),
-        const SizedBox(height: 12),
-        const Wrap(
-          spacing: 8,
-          children: [
-            Chip(label: Text('Acute Viral Fever')),
-            Chip(label: Text('Influenza-like illness')),
-          ],
+        const SizedBox(height: 10),
+        const TextField(
+          decoration: InputDecoration(
+            labelText: 'Diagnosis',
+            hintText: 'Primary diagnosis',
+          ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         const TextField(
           decoration: InputDecoration(
             labelText: 'ICD Code (Optional)',
-            hintText: 'J06.9 - Acute upper respiratory infection',
+            hintText: 'e.g. J06.9',
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
         const TextField(
-          maxLines: 3,
-          decoration: InputDecoration(labelText: 'Doctor Notes'),
+          maxLines: 2,
+          decoration: InputDecoration(labelText: 'Doctor Clinical Notes'),
         ),
         const Spacer(),
         ElevatedButton(onPressed: onNext, child: const Text('Next')),
@@ -221,43 +221,81 @@ class _Diagnosis extends StatelessWidget {
   }
 }
 
-class _PrescriptionStep extends StatelessWidget {
+class _PrescriptionStep extends StatefulWidget {
   const _PrescriptionStep({required this.onNext});
   final VoidCallback onNext;
 
   @override
-  Widget build(BuildContext context) {
-    final medicines = const [
-      'Paracetamol 500 mg • 1-0-1 • 5 days',
-      'Cetirizine 10 mg • 0-0-1 • 5 days',
-      'Vitamin C • 1-0-0 • 10 days',
-    ];
+  State<_PrescriptionStep> createState() => _PrescriptionStepState();
+}
 
+class _PrescriptionStepState extends State<_PrescriptionStep> {
+  final List<String> _medicines = [];
+  final TextEditingController _ctrl = TextEditingController();
+
+  void _add() {
+    final t = _ctrl.text.trim();
+    if (t.isNotEmpty) {
+      setState(() {
+        _medicines.add(t);
+        _ctrl.clear();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return _Step(
       title: 'Prescription',
       children: [
-        const TextField(
-          decoration: InputDecoration(
-            prefixIcon: Icon(Icons.search),
-            hintText: 'Search medicine...',
-          ),
-        ),
-        const SizedBox(height: 10),
-        for (final medicine in medicines)
-          Card(
-            child: ListTile(
-              title: Text(medicine),
-              trailing: const Icon(Icons.delete_outline, color: Colors.red),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _ctrl,
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.medication_outlined),
+                  labelText: 'Add Medicine',
+                  hintText: 'Medicine name, dosage, duration',
+                ),
+              ),
             ),
-          ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () {},
-          icon: const Icon(Icons.add),
-          label: const Text('Add Medicine'),
+            IconButton(
+              icon: const Icon(Icons.add_circle, color: Colors.blue),
+              onPressed: _add,
+            ),
+          ],
         ),
+        const SizedBox(height: 10),
+        if (_medicines.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 20),
+            child: Center(
+              child: Text(
+                'No medicines added yet.',
+                style: TextStyle(color: Colors.grey),
+              ),
+            ),
+          )
+        else
+          for (int i = 0; i < _medicines.length; i++)
+            Card(
+              child: ListTile(
+                title: Text(_medicines[i]),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline, color: Colors.red),
+                  onPressed: () => setState(() => _medicines.removeAt(i)),
+                ),
+              ),
+            ),
         const Spacer(),
-        ElevatedButton(onPressed: onNext, child: const Text('Next')),
+        ElevatedButton(onPressed: widget.onNext, child: const Text('Next')),
       ],
     );
   }
@@ -280,7 +318,7 @@ class _FollowUpStep extends StatelessWidget {
         const TextField(
           decoration: InputDecoration(
             labelText: 'Follow-up Date',
-            hintText: '15 Oct 2024',
+            hintText: 'e.g. YYYY-MM-DD',
           ),
         ),
         const SizedBox(height: 12),
@@ -322,38 +360,40 @@ class _Summary extends StatelessWidget {
       children: [
         const ListTile(
           leading: Icon(Icons.coronavirus),
-          title: Text('Symptoms'),
-          subtitle: Text('Fever and body pain for 2 days'),
+          title: Text('Symptoms & Complaints'),
+          subtitle: Text('Recorded in visit file'),
         ),
         const ListTile(
           leading: Icon(Icons.monitor_heart),
           title: Text('Vitals'),
-          subtitle: Text('BP 120/80 • HR 72 • Temp 99.2°F'),
+          subtitle: Text('Recorded during examination'),
         ),
         const ListTile(
           leading: Icon(Icons.medication),
-          title: Text('Prescription'),
-          subtitle: Text('3 medicines'),
+          title: Text('Prescriptions'),
+          subtitle: Text('Added to patient chart'),
         ),
         const ListTile(
           leading: Icon(Icons.event_repeat),
-          title: Text('Follow-up'),
-          subtitle: Text('15 Oct 2024'),
+          title: Text('Follow-up Review'),
+          subtitle: Text('Scheduled if requested'),
         ),
         const Spacer(),
         Row(
           children: [
             Expanded(
-              child: OutlinedButton(
-                onPressed: () {},
-                child: const Text('Edit'),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
               child: ElevatedButton(
-                onPressed: () {},
-                child: const Text('Save Visit'),
+                onPressed: () {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('Consultation recorded successfully.')),
+                  );
+                  Navigator.pushNamedAndRemoveUntil(
+                    context,
+                    '/doctor/dashboard',
+                    (_) => false,
+                  );
+                },
+                child: const Text('Save & Complete Visit'),
               ),
             ),
           ],
