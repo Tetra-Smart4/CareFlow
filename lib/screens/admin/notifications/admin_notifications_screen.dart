@@ -12,7 +12,7 @@ class AdminNotificationsScreen extends StatelessWidget {
         const SizedBox(height: 12),
         ...[
           'New appointment • Rahul Kumar',
-          'Payment received • Amit Kumar',
+          'Check-in completed • Amit Kumar',
           'Follow-up due • Sneha Verma',
           'Appointment cancelled • Rajesh Mehta',
         ].map(

@@ -10,12 +10,9 @@ class ReportsScreen extends StatelessWidget {
       children: [
         for (final x in [
           'Appointments Report',
-          'Revenue Report',
           'Patient Report',
-          'Doctor Performance',
           'Service-wise Report',
           'Follow-up Report',
-          'Inventory Report',
           'Custom Report',
         ])
           Card(

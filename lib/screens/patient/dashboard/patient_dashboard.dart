@@ -34,8 +34,6 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
   String _patientName = 'Patient';
 
-  String _email = '';
-
 
 
   @override
@@ -61,20 +59,13 @@ class _PatientDashboardState extends State<PatientDashboard> {
       final user = _supabase.auth.currentUser;
 
       if (user != null) {
-        _email = user.email ?? '';
-
         final profile = await _profileService.getCurrentProfile();
 
         if (profile != null) {
           final fullName = profile['full_name'];
-          final profileEmail = profile['email'];
 
           if (fullName is String && fullName.trim().isNotEmpty) {
             _patientName = fullName.trim();
-          }
-
-          if (profileEmail is String && profileEmail.trim().isNotEmpty) {
-            _email = profileEmail.trim();
           }
         } else {
           final metadata = user.userMetadata ?? <String, dynamic>{};
@@ -723,7 +714,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         subtitle: 'Appointment',
 
-        icon: Icons.calendar_add_rounded,
+        icon: Icons.edit_calendar_rounded,
 
         color: AppColors.primaryBlue,
 
@@ -785,7 +776,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         title: 'Health',
 
-        subtitle: 'Health analytics',
+        subtitle: 'Health metrics',
 
         icon: Icons.monitor_heart_outlined,
 
@@ -793,23 +784,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         background: const Color(0xFFEAF9F4),
 
-        route: '/patient/health/analytics',
-
-      ),
-
-      _QuickAction(
-
-        title: 'Bills',
-
-        subtitle: 'Payments',
-
-        icon: Icons.receipt_long_outlined,
-
-        color: const Color(0xFF6D55C7),
-
-        background: const Color(0xFFF1EEFF),
-
-        route: '/patient/bills',
+        route: '/patient/health/metrics',
 
       ),
 
@@ -1253,7 +1228,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
       trailing: TextButton(
 
-        onPressed: () => _open('/patient/health/analytics'),
+        onPressed: () => _open('/patient/health/metrics'),
 
         child: const Text(
 
@@ -1833,7 +1808,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
               ),
 
-              if (trailing != null) trailing,
+              ?trailing,
 
             ],
 

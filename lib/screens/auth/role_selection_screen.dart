@@ -171,7 +171,7 @@ class RoleSelectionScreen extends StatelessWidget {
                   title: 'Clinic',
 
                   subtitle:
-                      'Manage appointments, patients, doctors, queue and billing.',
+                      'Manage appointments, patients, doctors and live queue.',
 
                   icon: Icons.local_hospital_outlined,
 

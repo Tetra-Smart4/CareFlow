@@ -1,6 +1,5 @@
 import 'package:flutter/material.dart';
 
-import 'config/supabase_config.dart';
 import 'routing/app_router.dart';
 import 'theme/app_theme.dart';
 
@@ -40,20 +39,7 @@ class CareFlowApp extends StatelessWidget {
         );
       },
 
-      builder: (context, child) {
-        // ----------------------------------------------------------
-        // DEMO banner when Supabase configuration is unavailable.
-        // ----------------------------------------------------------
-        if (!SupabaseConfig.isConfigured) {
-          return Banner(
-            message: 'DEMO',
-            location: BannerLocation.topEnd,
-            child: child ?? const SizedBox.shrink(),
-          );
-        }
-
-        return child ?? const SizedBox.shrink();
-      },
+      builder: (context, child) => child ?? const SizedBox.shrink(),
     );
   }
 }

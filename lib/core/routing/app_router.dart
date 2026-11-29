@@ -49,13 +49,9 @@ import 'package:careflow/screens/patient/medications/missed_dose_screen.dart';
 
 import 'package:careflow/screens/patient/emergency/emergency_contact_screen.dart';
 
-import 'package:careflow/screens/patient/health/health_analytics_screen.dart';
 import 'package:careflow/screens/patient/health/health_metrics_screen.dart';
 import 'package:careflow/screens/patient/health/medication_adherence_screen.dart';
 import 'package:careflow/screens/patient/health/health_timeline_screen.dart';
-
-import 'package:careflow/screens/patient/bills/bills_screen.dart';
-import 'package:careflow/screens/patient/bills/bill_details_screen.dart';
 
 import 'package:careflow/screens/patient/follow_ups/follow_ups_screen.dart';
 import 'package:careflow/screens/patient/notifications/patient_notifications_screen.dart';
@@ -92,8 +88,6 @@ import 'package:careflow/screens/doctor/medication_adherence/medication_adherenc
 
 import 'package:careflow/screens/doctor/follow_ups/follow_ups_screen.dart';
 
-import 'package:careflow/screens/doctor/analytics/doctor_analytics_screen.dart';
-
 import 'package:careflow/screens/doctor/calendar/doctor_calendar_screen.dart';
 
 import 'package:careflow/screens/doctor/notifications/doctor_notifications_screen.dart';
@@ -119,10 +113,6 @@ import 'package:careflow/screens/admin/doctors/add_doctor_screen.dart';
 import 'package:careflow/screens/admin/queue/clinic_queue_screen.dart';
 import 'package:careflow/screens/admin/queue/check_in_management_screen.dart';
 
-import 'package:careflow/screens/admin/billing/billing_screen.dart';
-import 'package:careflow/screens/admin/billing/create_bill_screen.dart';
-import 'package:careflow/screens/admin/billing/payment_details_screen.dart';
-
 import 'package:careflow/screens/admin/records/patient_records_screen.dart';
 
 import 'package:careflow/screens/admin/prescriptions/prescription_management_screen.dart';
@@ -131,14 +121,7 @@ import 'package:careflow/screens/admin/follow_ups/follow_up_management_screen.da
 
 import 'package:careflow/screens/admin/notifications/admin_notifications_screen.dart';
 
-import 'package:careflow/screens/admin/analytics/analytics_dashboard.dart';
-import 'package:careflow/screens/admin/analytics/revenue_analytics.dart';
-import 'package:careflow/screens/admin/analytics/appointment_analytics.dart';
-import 'package:careflow/screens/admin/analytics/doctor_performance.dart';
-
 import 'package:careflow/screens/admin/reports/reports_screen.dart';
-
-import 'package:careflow/screens/admin/inventory/inventory_screen.dart';
 
 import 'package:careflow/screens/admin/settings/clinic_settings_screen.dart';
 
@@ -158,7 +141,6 @@ import 'package:careflow/screens/admin/more/more_menu_screen.dart';
 
 import 'package:careflow/screens/shared/search/search_screen.dart';
 import 'package:careflow/screens/shared/notifications/notifications_screen.dart';
-import 'package:careflow/screens/shared/patient_journey/patient_journey_screen.dart';
 import 'package:careflow/screens/shared/pdf/pdf_screen.dart';
 import 'package:careflow/screens/shared/messages/messages_screen.dart';
 
@@ -261,9 +243,6 @@ class AppRouter {
         const EmergencyContactScreen(),
 
     // Health
-    '/patient/health/analytics': (_) =>
-        const HealthAnalyticsScreen(),
-
     '/patient/health/metrics': (_) =>
         const HealthMetricsScreen(),
 
@@ -272,13 +251,6 @@ class AppRouter {
 
     '/patient/health/timeline': (_) =>
         const HealthTimelineScreen(),
-
-    // Bills
-    '/patient/bills': (_) =>
-        const BillsScreen(),
-
-    '/patient/bills/detail': (_) =>
-        const BillDetailsScreen(),
 
     // Follow-ups
     '/patient/followups': (_) =>
@@ -358,10 +330,6 @@ class AppRouter {
     '/doctor/followups': (_) =>
         const DoctorFollowUpsScreen(),
 
-    // Analytics
-    '/doctor/analytics': (_) =>
-        const DoctorAnalyticsScreen(),
-
     // Calendar
     '/doctor/calendar': (_) =>
         const DoctorCalendarScreen(),
@@ -410,16 +378,6 @@ class AppRouter {
     '/admin/checkin': (_) =>
         const CheckInManagementScreen(),
 
-    // Billing
-    '/admin/billing': (_) =>
-        const BillingScreen(),
-
-    '/admin/billing/create': (_) =>
-        const CreateBillScreen(),
-
-    '/admin/billing/payment': (_) =>
-        const PaymentDetailsScreen(),
-
     // Records
     '/admin/records': (_) =>
         const PatientRecordsScreen(),
@@ -436,26 +394,9 @@ class AppRouter {
     '/admin/notifications': (_) =>
         const AdminNotificationsScreen(),
 
-    // Analytics
-    '/admin/analytics': (_) =>
-        const AnalyticsDashboard(),
-
-    '/admin/revenue': (_) =>
-        const RevenueAnalytics(),
-
-    '/admin/analytics/appointments': (_) =>
-        const AppointmentAnalytics(),
-
-    '/admin/analytics/doctors': (_) =>
-        const DoctorPerformance(),
-
     // Reports
     '/admin/reports': (_) =>
         const ReportsScreen(),
-
-    // Inventory
-    '/admin/inventory': (_) =>
-        const InventoryScreen(),
 
     // Settings
     '/admin/settings': (_) =>
@@ -490,9 +431,6 @@ class AppRouter {
 
     '/shared/notifications': (_) =>
         const NotificationsScreen(),
-
-    '/shared/journey': (_) =>
-        const PatientJourneyScreen(),
 
     '/shared/pdf': (_) =>
         const PdfScreen(),

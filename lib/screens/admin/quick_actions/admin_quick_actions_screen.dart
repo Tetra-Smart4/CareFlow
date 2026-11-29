@@ -14,7 +14,6 @@ class AdminQuickActionsScreen extends StatelessWidget {
         for (final x in [
           ('New Appointment', Icons.event_available),
           ('Add Patient', Icons.person_add),
-          ('Create Bill', Icons.receipt_long),
           ('View Reports', Icons.description),
           ('Manage Queue', Icons.queue),
           ('Send Notification', Icons.notifications),

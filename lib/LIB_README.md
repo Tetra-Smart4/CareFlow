@@ -4,16 +4,16 @@ This package contains the expanded `lib/` layer for the CareFlow Flutter app, ba
 
 ## Coverage
 
-- Patient experience: splash, login/register, dashboard, doctor search, doctor details/availability, appointments, check-in, live queue, medical records, record details, prescriptions, prescription details, medication reminder/history/missed-dose alert, emergency contact, health analytics, health metrics, medication adherence, health timeline, bills, bill details, follow-ups, notifications, profile.
-- Doctor experience: splash, login, dashboard, today's appointments, appointment details, live queue, patient list/details/history, consultation flow (symptoms, vitals, diagnosis, prescription, follow-up, summary), medical history, prescription history, medication adherence, follow-up management, analytics, calendar, notifications, profile and quick actions.
-- Admin experience: splash, login, dashboard, appointments, patient management/add patient, doctor management/add doctor, live clinic queue, check-in management, billing/create bill/payment details, records, prescriptions, follow-ups, notifications, analytics, revenue, reports, inventory, clinic settings, user management, calendar, profile, quick actions and more/menu.
-- Shared: search, notifications, patient journey, PDFs and messages.
+- Patient experience: splash, login/register, dashboard, doctor search, doctor details/availability, appointments, check-in, live queue, medical records, record details, prescriptions, prescription details, medication reminder/history/missed-dose alert, emergency contact, health metrics, medication adherence, health timeline, follow-ups, notifications, profile.
+- Doctor experience: splash, login, dashboard, today's appointments, appointment details, live queue, patient list/details/history, consultation flow (symptoms, vitals, diagnosis, prescription, follow-up, summary), medical history, prescription history, medication adherence, follow-up management, calendar, notifications, profile and quick actions.
+- Admin experience: splash, login, dashboard, appointments, patient management/add patient, doctor management/add doctor, live clinic queue, check-in management, records, prescriptions, follow-ups, notifications, reports, clinic settings, user management, calendar, profile, quick actions and more/menu.
+- Shared: search, notifications, PDFs and messages.
 
 ## Architecture
 
-`main.dart` → `core` → `screens` → `providers` → `services` → `repositories` → Supabase.
+`main.dart` → `core` → `screens` → `providers` → `services` → `repositories` → Supabase (`careflow_*` tables).
 
-The code also includes model classes for the business objects discussed for CareFlow: patients, doctors, appointments, queue entries, encounters, vitals, medical records, diagnoses, prescriptions, medications, medication alerts/doses, emergency contacts, billing, payments, follow-ups, notifications, health metrics, messages and device tokens.
+The code includes model classes for the business objects of CareFlow: patients, doctors, appointments, queue entries, encounters, vitals, medical records, diagnoses, prescriptions, medications, medication alerts/doses, emergency contacts, follow-ups, notifications, health metrics, messages and device tokens.
 
 ## Important setup note
 
