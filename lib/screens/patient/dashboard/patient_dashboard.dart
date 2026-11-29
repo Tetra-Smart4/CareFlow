@@ -18,6 +18,7 @@ class PatientDashboard extends StatefulWidget {
 class _PatientDashboardState extends State<PatientDashboard> {
   final SupabaseClient _supabase = Supabase.instance.client;
   final ProfileService _profileService = ProfileService();
+  final ScrollController _scrollController = ScrollController();
 
   bool _loading = true;
   bool _quickHubExpanded = false;
@@ -27,16 +28,16 @@ class _PatientDashboardState extends State<PatientDashboard> {
   Map<String, dynamic>? _upcomingDose;
   Map<String, dynamic>? _latestVitals;
 
-
+  @override
+  void initState() {
+    super.initState();
+    _loadPatient();
+  }
 
   @override
-
-  void initState() {
-
-    super.initState();
-
-    _loadPatient();
-
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
   }
 
 
@@ -187,61 +188,34 @@ class _PatientDashboardState extends State<PatientDashboard> {
           onRefresh: _loadPatient,
 
           child: CustomScrollView(
-
+            controller: _scrollController,
             physics: const AlwaysScrollableScrollPhysics(),
-
             slivers: [
-
               SliverToBoxAdapter(
-
                 child: _buildHeader(),
-
               ),
-
               SliverPadding(
-
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 92),
                 sliver: SliverList(
-
                   delegate: SliverChildListDelegate(
-
                     [
-
                       _buildAppointmentCard(),
-
-                      const SizedBox(height: 18),
-
+                      const SizedBox(height: 16),
                       _buildQuickActions(),
-
-                      const SizedBox(height: 18),
-
+                      const SizedBox(height: 16),
                       _buildCareStatusCard(),
-
-                      const SizedBox(height: 18),
-
+                      const SizedBox(height: 16),
                       _buildHealthOverview(),
-
-                      const SizedBox(height: 18),
-
+                      const SizedBox(height: 16),
                       _buildMedicationCard(),
-
-                      const SizedBox(height: 18),
-
+                      const SizedBox(height: 16),
                       _buildEmergencyCard(),
-
-                      const SizedBox(height: 20),
-
+                      const SizedBox(height: 12),
                     ],
-
                   ),
-
                 ),
-
               ),
-
             ],
-
           ),
 
         ),
@@ -1562,26 +1536,21 @@ class _PatientDashboardState extends State<PatientDashboard> {
   }
 
   Widget _buildEmergencyCard() {
-
-    return Container(
-
-      padding: const EdgeInsets.all(17),
-
-      decoration: BoxDecoration(
-
-        color: const Color(0xFFFFF3F4),
-
+    return Material(
+      color: const Color(0xFFFFF3F4),
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
         borderRadius: BorderRadius.circular(18),
-
-        border: Border.all(
-
-          color: AppColors.error.withValues(alpha: 0.12),
-
-        ),
-
-      ),
-
-      child: Row(
+        onTap: () => _open('/patient/emergency'),
+        child: Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: AppColors.error.withValues(alpha: 0.12),
+            ),
+          ),
+          child: Row(
 
         children: [
 
@@ -1662,27 +1631,18 @@ class _PatientDashboardState extends State<PatientDashboard> {
           ),
 
           IconButton(
-
             onPressed: () => _open('/patient/emergency'),
-
             icon: const Icon(
-
               Icons.arrow_forward_ios_rounded,
-
               color: AppColors.error,
-
               size: 17,
-
             ),
-
           ),
-
         ],
-
       ),
-
+        ),
+      ),
     );
-
   }
 
 
@@ -1844,15 +1804,19 @@ class _PatientDashboardState extends State<PatientDashboard> {
             children: [
 
               _bottomItem(
-
                 icon: Icons.home_rounded,
-
                 label: 'Home',
-
                 selected: true,
-
-                onTap: () {},
-
+                onTap: () {
+                  if (_scrollController.hasClients) {
+                    _scrollController.animateTo(
+                      0,
+                      duration: const Duration(milliseconds: 280),
+                      curve: Curves.easeOut,
+                    );
+                  }
+                  _loadPatient();
+                },
               ),
 
               _bottomItem(
@@ -1964,9 +1928,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
               const SizedBox(height: 3),
 
               Text(
-
                 label,
-
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
 
                   color: selected

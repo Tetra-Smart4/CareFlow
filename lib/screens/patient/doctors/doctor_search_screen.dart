@@ -15,6 +15,7 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
   List<Map<String, dynamic>> doctors = [];
   String query = '';
+  String genderFilter = 'All';
 
   bool isLoading = true;
   String? errorMessage;
@@ -59,11 +60,14 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
   List<Map<String, dynamic>> get filteredDoctors {
     final searchText = query.trim().toLowerCase();
 
-    if (searchText.isEmpty) {
-      return doctors;
-    }
-
     return doctors.where((doctor) {
+      if (genderFilter != 'All') {
+        final g = (doctor['gender'] ?? '').toString().toLowerCase();
+        if (g != genderFilter.toLowerCase()) return false;
+      }
+
+      if (searchText.isEmpty) return true;
+
       final name = (doctor['full_name'] ?? '').toString().toLowerCase();
       final role = (doctor['role'] ?? '').toString().toLowerCase();
       final phone = (doctor['phone'] ?? '').toString().toLowerCase();
@@ -130,19 +134,16 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
             const SizedBox(height: 10),
 
             Wrap(
-              spacing: 6,
-              children: [
-                ChoiceChip(
-                  label: const Text('All'),
-                  selected: true,
-                  onSelected: (_) {},
-                ),
-                ChoiceChip(
-                  label: const Text('Doctors'),
-                  selected: false,
-                  onSelected: (_) {},
-                ),
-              ],
+              spacing: 8,
+              children: ['All', 'Female', 'Male'].map((filter) {
+                return ChoiceChip(
+                  label: Text(filter),
+                  selected: genderFilter == filter,
+                  onSelected: (_) {
+                    setState(() => genderFilter = filter);
+                  },
+                );
+              }).toList(),
             ),
 
             const SizedBox(height: 16),
@@ -219,6 +220,11 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
           ),
         ),
         isThreeLine: true,
+        onTap: () => Navigator.pushNamed(
+          context,
+          '/patient/doctors/detail',
+          arguments: doctor,
+        ),
         trailing: FilledButton(
           onPressed: () => _openBooking(doctor),
           child: const Text('Book'),

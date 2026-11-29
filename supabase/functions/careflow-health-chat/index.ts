@@ -18,13 +18,27 @@ function jsonResponse(
   });
 }
 
+function cleanStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  return val
+    .map((item) => String(item ?? "").trim())
+    .filter((item) => item.length > 0);
+}
+
+function stripJsonFences(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("```")) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "")
+      .trim();
+  }
+  return trimmed;
+}
+
 Deno.serve(async (req: Request) => {
-  // Handle CORS preflight
   if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      status: 200,
-      headers: corsHeaders,
-    });
+    return new Response("ok", { status: 200, headers: corsHeaders });
   }
 
   if (req.method !== "POST") {
@@ -33,7 +47,8 @@ Deno.serve(async (req: Request) => {
 
   try {
     // 1. Authenticate user from JWT in Authorization header
-    const authHeader = req.headers.get("Authorization") || req.headers.get("authorization");
+    const authHeader =
+      req.headers.get("Authorization") || req.headers.get("authorization");
     if (!authHeader) {
       return jsonResponse({ error: "Missing Authorization header" }, 401);
     }
@@ -41,7 +56,10 @@ Deno.serve(async (req: Request) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
     const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY");
     if (!supabaseUrl || !supabaseAnonKey) {
-      return jsonResponse({ error: "Missing Supabase configuration in environment" }, 500);
+      return jsonResponse(
+        { error: "Missing Supabase configuration in environment" },
+        500,
+      );
     }
 
     const supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
@@ -54,7 +72,10 @@ Deno.serve(async (req: Request) => {
     } = await supabaseClient.auth.getUser();
 
     if (userError || !user) {
-      return jsonResponse({ error: "Unauthorized: Invalid or expired token" }, 401);
+      return jsonResponse(
+        { error: "Unauthorized: Invalid or expired token" },
+        401,
+      );
     }
 
     const patientId = user.id;
@@ -62,87 +83,246 @@ Deno.serve(async (req: Request) => {
     // 2. Parse request body
     const body = await req.json().catch(() => ({}));
     const message = (body.message || "").toString().trim();
-    const explicitTargetDate = body.target_date ? body.target_date.toString().trim() : null;
+    const explicitTargetDate = body.target_date
+      ? body.target_date.toString().trim()
+      : null;
+    const clientLocalTime = body.local_time
+      ? body.local_time.toString().trim()
+      : null;
 
     if (!message) {
       return jsonResponse({ error: "Message is required." }, 400);
     }
 
-    // Determine target log date
-    const today = new Date();
-    const todayStr = today.toISOString().split("T")[0];
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const todayStr = nowIso.split("T")[0];
     const logDate = explicitTargetDate || todayStr;
+    const effectiveCurrentTime = clientLocalTime || nowIso;
 
-    // 3. Fetch real patient context from live Supabase tables
-    // A) Recent daily logs or target date logs
-    let logsQuery = supabaseClient
-      .from("careflow_ai_daily_logs")
-      .select("log_date, raw_message, ai_reply, structured_tags, created_at")
-      .eq("patient_id", patientId);
+    // Detect any YYYY-MM-DD mentioned inside natural language query
+    const dateMatch = message.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    const mentionedDate = dateMatch ? dateMatch[1] : null;
+    const targetQueryDate = explicitTargetDate || mentionedDate;
 
-    if (explicitTargetDate) {
-      logsQuery = logsQuery.eq("log_date", explicitTargetDate);
-    } else {
-      logsQuery = logsQuery.order("created_at", { ascending: false }).limit(10);
-    }
-    const { data: pastLogs } = await logsQuery;
+    // 3. Load Full Longitudinal Patient Context from Supabase (fail-safe parallel queries)
+    const [
+      profileRes,
+      reportsRes,
+      recentLogsRes,
+      targetDateLogsRes,
+      prescriptionsRes,
+      scheduledDosesRes,
+      consultationsRes,
+      conditionsRes,
+      allergiesRes,
+    ] = await Promise.all([
+      supabaseClient
+        .from("profiles")
+        .select("full_name, age, gender")
+        .eq("id", patientId)
+        .maybeSingle()
+        .then((r) => r.data)
+        .catch(() => null),
 
-    // B) Active prescriptions
-    const { data: prescriptions } = await supabaseClient
-      .from("careflow_prescriptions")
-      .select("medication_name, dosage, frequency, duration, instructions, status")
-      .eq("patient_id", patientId)
-      .limit(10);
+      // Multi-year extracted medical reports & prescriptions (up to 25 reports, newest first)
+      supabaseClient
+        .from("careflow_report_extractions")
+        .select(
+          "file_name, report_date, report_type, plain_summary, extracted_metrics, flagged_findings, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("report_date", { ascending: false })
+        .limit(25)
+        .then((r) => r.data || [])
+        .catch(() => []),
 
-    // C) Scheduled doses
-    const { data: scheduledDoses } = await supabaseClient
-      .from("careflow_scheduled_doses")
-      .select("medicine_name, dosage, scheduled_time, status")
-      .eq("patient_id", patientId)
-      .limit(10);
+      // Last 15 conversation turns & daily logs for continuous conversational memory
+      supabaseClient
+        .from("careflow_ai_daily_logs")
+        .select("log_date, raw_message, ai_reply, structured_tags, created_at")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15)
+        .then((r) => r.data || [])
+        .catch(() => []),
 
-    // 4. Call Gemini API (gemini-2.5-flash)
-    const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
+      // All logs for specific target_date if requested
+      targetQueryDate
+        ? supabaseClient
+            .from("careflow_ai_daily_logs")
+            .select(
+              "log_date, raw_message, ai_reply, structured_tags, created_at",
+            )
+            .eq("patient_id", patientId)
+            .eq("log_date", targetQueryDate)
+            .order("created_at", { ascending: true })
+            .then((r) => r.data || [])
+            .catch(() => [])
+        : Promise.resolve([]),
 
-    const systemPrompt = `You are CareFlow AI, an empathetic, caring, and reliable AI Health Companion.
+      // Active prescriptions
+      supabaseClient
+        .from("careflow_prescriptions")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15)
+        .then((r) => r.data || [])
+        .catch(() => []),
 
-CORE MEDICAL SAFETY RULES:
-1. STRICTLY INFORMATIONAL: You provide health tracking, symptom journaling, and personal history review. You NEVER diagnose diseases or conditions, NEVER prescribe medicines or alter dosages, and NEVER invent medical facts not in the patient's records.
-2. ALWAYS include a subtle, caring informational disclaimer: "Note: I am CareFlow AI, an informational companion. For medical diagnosis or treatment, please consult your doctor."
-3. IF THE PATIENT IS LOGGING EVENTS (symptoms, pain levels, meals, sleep, mood, or meds taken):
-   - Respond warmly and validate their experience in clear, simple language.
-   - Extract structured tags:
-     - symptoms: list of string symptom names (e.g. ["headache", "fatigue"])
-     - severity: "none" | "mild" | "moderate" | "severe"
-     - triggers: list of triggers mentioned (e.g. ["skipped meal", "poor sleep"])
-     - meds_mentioned: list of medicines mentioned (e.g. ["paracetamol 500mg"])
-     - summary: one-sentence clinical summary of what the patient recorded
-4. IF THE PATIENT ASKS "WHAT HAPPENED TODAY?" OR "WHAT HAPPENED ON [DATE]?" OR ABOUT PAST RECORDS:
-   - Answer STRICTLY and ONLY from the provided EXISTING DAILY LOGS, ACTIVE PRESCRIPTIONS, and SCHEDULED DOSES.
-   - If no logs exist for that date, state warmly and clearly: "I checked your CareFlow records, but there are no health logs recorded for [date]." NEVER hallucinate or invent past events.
+      // Scheduled doses & adherence statuses
+      supabaseClient
+        .from("careflow_scheduled_doses")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("scheduled_time", { ascending: false })
+        .limit(20)
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // Past clinic consultations
+      supabaseClient
+        .from("careflow_consultations")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15)
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // Medical conditions
+      supabaseClient
+        .from("careflow_patient_conditions")
+        .select("*")
+        .eq("patient_id", patientId)
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // Allergies
+      supabaseClient
+        .from("careflow_patient_allergies")
+        .select("*")
+        .eq("patient_id", patientId)
+        .then((r) => r.data || [])
+        .catch(() => []),
+    ]);
+
+    const patientProfile = profileRes || null;
+    const recentLogsDesc = Array.isArray(recentLogsRes) ? recentLogsRes : [];
+    const recentLogsChrono = [...recentLogsDesc].reverse();
+
+    // 4. Natural Multi-Mode System Prompt
+    const systemPrompt = `You are CareFlow AI, a warm, intelligent, natural conversational health assistant powered by Gemini, connected to this patient's personal multi-year medical records.
+
+PATIENT & ENVIRONMENT CONTEXT:
+- Patient Profile: ${JSON.stringify(patientProfile)}
+- Current Date: ${todayStr}
+- Current Local/Server Timestamp: ${effectiveCurrentTime}
+- Active Date Filter (if any): ${explicitTargetDate || "None"}
+
+LONGITUDINAL MEDICAL RECORDS FROM DATABASE (TRUTH SOURCE):
+- Multi-Year Uploaded Reports & Prescriptions (careflow_report_extractions, up to 25): ${JSON.stringify(reportsRes)}
+- Active Prescriptions (careflow_prescriptions): ${JSON.stringify(prescriptionsRes)}
+- Scheduled Medication Doses (careflow_scheduled_doses): ${JSON.stringify(scheduledDosesRes)}
+- Past Clinic Consultations (careflow_consultations): ${JSON.stringify(consultationsRes)}
+- Known Conditions (careflow_patient_conditions): ${JSON.stringify(conditionsRes)}
+- Allergies (careflow_patient_allergies): ${JSON.stringify(allergiesRes)}
+- Specific Date Logs (${targetQueryDate || "N/A"}): ${JSON.stringify(targetDateLogsRes)}
+
+HOW TO RESPOND NATURALLY (CHOOSE THE RIGHT MODE BASED ON THE USER'S MESSAGE):
+
+1. CASUAL CHAT / GREETINGS (e.g., "Hey, how are you?", "Good morning", "Thanks!"):
+   - Respond warmly, naturally, and concisely like real Gemini.
+   - Do NOT force a medical summary or lecture them.
+   - Keep structured_tags COMPLETELY EMPTY: symptoms: [], triggers: [], meds_mentioned: [], severity: "none", summary: "".
+
+2. MEDICINE & HEALTH INFORMATION QUESTIONS (e.g., "Tell me about Paracetamol", "What does Metformin do?"):
+   - Explain clearly in simple everyday words what the medicine is commonly used for, common precautions (e.g. liver caution, taking with food, avoiding duplicate active ingredients), and when to seek a doctor's advice.
+   - Include a brief, caring reminder to confirm exact dosing and suitability with their doctor.
+   - Because they are only asking for general info (not logging that they took a pill right now or feeling a symptom), keep structured_tags arrays EMPTY ([]).
+
+3. REAL-TIME MEDICINE INTAKE & NEXT-DOSE GUIDANCE (e.g., "I just took Paracetamol 500mg", "When can I take my next tablet?"):
+   - When logging medicine intake now: Warmly confirm you've logged it with the exact current timestamp (${effectiveCurrentTime}), and record it in structured_tags.meds_mentioned (e.g. ["Paracetamol 500mg (logged at ${effectiveCurrentTime})"]). Mention a brief reminder to follow their doctor's prescribed schedule.
+   - When asked "When can I take my next dose/tablet?": Check the conversation history, recent daily logs (including created_at timestamps and meds_mentioned), scheduled doses, and active prescriptions. Tell them clearly when their previous dose was logged, explain general safe dosing spacing/intervals in plain informational terms (never prescribing or guaranteeing safety), and remind them to confirm with their doctor or prescription label.
+
+4. SYMPTOM LOGGING (e.g., "I have a headache since morning after skipping breakfast"):
+   - Respond with genuine empathy and practical supportive tips (rest, hydration, tracking triggers), plus when to seek urgent medical care if red flags occur. Include a brief reminder to consult a doctor for medical advice/diagnosis.
+   - Populate structured_tags accurately with symptoms, severity ("mild" | "moderate" | "severe"), triggers, meds_mentioned (if taken), and a concise 1-sentence summary.
+
+5. MULTI-YEAR HISTORY & DATE LOOKUPS (e.g., "What happened to me on [date]?", "How has my health changed over the last 3 years?"):
+   - Synthesize strictly from the provided Multi-Year Uploaded Reports (careflow_report_extractions), Daily Logs, Scheduled Doses, and Consultations chronologically.
+   - ALWAYS cite the actual report_date, file_name, report_type, and concrete metrics/flagged findings present in the records.
+   - NEVER invent dates, lab values, or events not in the database. If no records exist for a requested date, say so warmly and clearly.
+
+MEDICAL SAFETY GUARDRAILS:
+- Strictly informational: NEVER diagnose diseases or prescribe medicines.
+- Include a brief, natural reminder to confirm dosing/treatment with a doctor whenever discussing medicines, doses, or symptoms.
 
 OUTPUT FORMAT:
-You MUST respond with a valid JSON object matching this schema:
+Respond ONLY with a valid JSON object matching this exact schema:
 {
-  "reply": "Warm, conversational response to the patient",
+  "reply": "Your natural, helpful, well-formatted conversational response",
   "structured_tags": {
-    "symptoms": ["..."],
-    "severity": "none | mild | moderate | severe",
-    "triggers": ["..."],
-    "meds_mentioned": ["..."],
-    "summary": "Concise 1-sentence summary"
+    "symptoms": [],
+    "severity": "none",
+    "triggers": [],
+    "meds_mentioned": [],
+    "summary": ""
   }
 }`;
 
-    const contextPayload = {
-      patient_id: patientId,
-      current_date: todayStr,
-      query_target_date: logDate,
-      existing_daily_logs_in_database: pastLogs || [],
-      active_prescriptions_in_database: prescriptions || [],
-      scheduled_doses_in_database: scheduledDoses || [],
-      user_message: message,
-    };
+    // Build multi-turn Gemini conversation history (oldest -> newest)
+    const conversationContents: Array<{
+      role: string;
+      parts: Array<{ text: string }>;
+    }> = [];
+
+    for (const log of recentLogsChrono.slice(-12)) {
+      const userMsg = (log.raw_message || "").toString().trim();
+      const modelReply = (log.ai_reply || "").toString().trim();
+      if (userMsg) {
+        conversationContents.push({
+          role: "user",
+          parts: [
+            {
+              text: `[Date: ${log.log_date || "unknown"}, Time: ${log.created_at || "unknown"}] ${userMsg}`,
+            },
+          ],
+        });
+      }
+      if (modelReply) {
+        conversationContents.push({
+          role: "model",
+          parts: [
+            {
+              text: JSON.stringify({
+                reply: modelReply,
+                structured_tags: log.structured_tags || {
+                  symptoms: [],
+                  severity: "none",
+                  triggers: [],
+                  meds_mentioned: [],
+                  summary: "",
+                },
+              }),
+            },
+          ],
+        });
+      }
+    }
+
+    // Append current user turn
+    conversationContents.push({
+      role: "user",
+      parts: [
+        {
+          text: `[Current Date: ${logDate}, Current Time: ${effectiveCurrentTime}] ${message}`,
+        },
+      ],
+    });
+
+    const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
 
     let reply = "";
     let structuredTags: Record<string, unknown> = {
@@ -154,28 +334,36 @@ You MUST respond with a valid JSON object matching this schema:
     };
 
     if (geminiApiKey) {
-      try {
-        const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiApiKey}`;
+      const requestBody = {
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
+        },
+        contents: conversationContents,
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.45,
+        },
+      };
 
-        const geminiRes = await fetch(geminiUrl, {
+      const callGemini = async (modelName: string) => {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiApiKey}`;
+        return await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: systemPrompt }],
-            },
-            contents: [
-              {
-                role: "user",
-                parts: [{ text: JSON.stringify(contextPayload) }],
-              },
-            ],
-            generationConfig: {
-              responseMimeType: "application/json",
-              temperature: 0.2,
-            },
-          }),
+          body: JSON.stringify(requestBody),
         });
+      };
+
+      try {
+        let geminiRes = await callGemini("gemini-2.5-flash");
+        if (!geminiRes.ok) {
+          console.warn(
+            "gemini-2.5-flash failed with status:",
+            geminiRes.status,
+            await geminiRes.text().catch(() => ""),
+          );
+          geminiRes = await callGemini("gemini-2.0-flash");
+        }
 
         if (geminiRes.ok) {
           const geminiData = await geminiRes.json();
@@ -184,85 +372,63 @@ You MUST respond with a valid JSON object matching this schema:
 
           if (candidateText) {
             try {
-              const parsed = JSON.parse(candidateText);
-              reply = parsed.reply || "";
-              if (parsed.structured_tags) {
+              const parsed = JSON.parse(stripJsonFences(candidateText));
+              reply = (parsed.reply || "").toString().trim();
+              if (parsed.structured_tags && typeof parsed.structured_tags === "object") {
+                const rawTags = parsed.structured_tags as Record<string, unknown>;
+                const sev = String(rawTags.severity || "none").toLowerCase();
                 structuredTags = {
-                  symptoms: Array.isArray(parsed.structured_tags.symptoms)
-                    ? parsed.structured_tags.symptoms
-                    : [],
-                  severity: parsed.structured_tags.severity || "none",
-                  triggers: Array.isArray(parsed.structured_tags.triggers)
-                    ? parsed.structured_tags.triggers
-                    : [],
-                  meds_mentioned: Array.isArray(parsed.structured_tags.meds_mentioned)
-                    ? parsed.structured_tags.meds_mentioned
-                    : [],
-                  summary: parsed.structured_tags.summary || "",
+                  symptoms: cleanStringArray(rawTags.symptoms),
+                  severity: ["mild", "moderate", "severe"].includes(sev)
+                    ? sev
+                    : "none",
+                  triggers: cleanStringArray(rawTags.triggers),
+                  meds_mentioned: cleanStringArray(rawTags.meds_mentioned),
+                  summary: String(rawTags.summary || "").trim(),
                 };
               }
             } catch {
-              reply = candidateText;
-            }
-          }
-        } else {
-          // If gemini-2.5-flash returns non-200, try gemini-1.5-flash fallback
-          const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${geminiApiKey}`;
-          const fallbackRes = await fetch(fallbackUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              contents: [
-                {
-                  role: "user",
-                  parts: [{ text: `${systemPrompt}\n\nContext:\n${JSON.stringify(contextPayload)}` }],
-                },
-              ],
-            }),
-          });
-          if (fallbackRes.ok) {
-            const fbData = await fallbackRes.json();
-            const rawText = fbData?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-            try {
-              const parsed = JSON.parse(rawText);
-              reply = parsed.reply || rawText;
-              if (parsed.structured_tags) structuredTags = parsed.structured_tags;
-            } catch {
-              reply = rawText;
+              reply = candidateText.toString().trim();
             }
           }
         }
       } catch (geminiError) {
-        console.error("Gemini API error:", geminiError);
+        console.error("Gemini API call error:", geminiError);
       }
     }
 
-    // Graceful fallback if Gemini was unavailable or key not configured
+    // 5. Graceful fallback if Gemini key missing or API temporarily unavailable
     if (!reply) {
-      if (message.toLowerCase().includes("what happened")) {
-        if (!pastLogs || pastLogs.length === 0) {
-          reply = `I checked your CareFlow records for ${logDate}, but no health check-ins or symptoms were logged for that day.\n\nNote: I am CareFlow AI, an informational companion. For medical diagnosis or treatment, please consult your doctor.`;
+      const lower = message.toLowerCase();
+      if (lower.includes("what happened")) {
+        const matchingLogs = targetQueryDate ? targetDateLogsRes : recentLogsDesc;
+        if (!matchingLogs || matchingLogs.length === 0) {
+          reply = `I checked your CareFlow records for ${targetQueryDate || logDate}, and there are no health logs recorded for that date.\n\nPlease consult your doctor for any medical concerns.`;
         } else {
-          const summaries = pastLogs
-            .map((l: { raw_message?: string; ai_reply?: string; structured_tags?: { summary?: string } }) =>
-              l.structured_tags?.summary || l.raw_message || "")
+          const summaries = matchingLogs
+            .map(
+              (l: {
+                raw_message?: string;
+                structured_tags?: { summary?: string };
+              }) => l.structured_tags?.summary || l.raw_message || "",
+            )
             .filter(Boolean)
             .join("\n• ");
-          reply = `Here is what was recorded on ${logDate}:\n• ${summaries}\n\nNote: I am CareFlow AI, an informational companion. For medical diagnosis or treatment, please consult your doctor.`;
+          reply = `Here is what was recorded on ${targetQueryDate || logDate}:\n• ${summaries}\n\nFor medical advice or treatment, please consult your doctor.`;
         }
+      } else if (
+        ["hi", "hello", "hey", "good morning", "good evening", "thanks", "thank you"].some(
+          (g) => lower === g || lower.startsWith(`${g} `) || lower.startsWith(`${g},`),
+        )
+      ) {
+        reply =
+          "Hi! I'm CareFlow AI, your health companion. Feel free to share how you're feeling, ask about a medicine, or ask about your past medical reports anytime.";
       } else {
-        reply = `Thank you for logging your health update for ${logDate}. I have recorded: "${message}". Your entry has been permanently saved to your medical timeline.\n\nNote: I am CareFlow AI, an informational companion. For medical diagnosis or treatment, please consult your doctor.`;
-        structuredTags = {
-          symptoms: [],
-          severity: "none",
-          triggers: [],
-          meds_mentioned: [],
-          summary: message,
-        };
+        reply = `I've saved your update for ${logDate}. Note: The live Gemini service is temporarily unavailable, so I stored your message directly to your timeline. For medical guidance or dosing, please confirm with your doctor.`;
       }
     }
 
-    // 5. Save the conversation turn permanently into careflow_ai_daily_logs
+    // 6. Save conversation turn permanently into careflow_ai_daily_logs
     const { data: savedLog, error: saveError } = await supabaseClient
       .from("careflow_ai_daily_logs")
       .insert({

@@ -211,11 +211,17 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
           IconButton(
             onPressed: () =>
                 Navigator.pushNamed(context, '/doctor/notifications'),
-            icon: const Icon(Icons.notifications_none),
+            icon: const Icon(Icons.notifications_none, size: 22),
           ),
-          const Padding(
-            padding: EdgeInsets.only(right: 12),
-            child: CircleAvatar(child: Icon(Icons.person_outline)),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(20),
+              onTap: () => Navigator.pushNamed(context, '/doctor/profile'),
+              child: const CircleAvatar(
+                child: Icon(Icons.person_outline, size: 22),
+              ),
+            ),
           ),
         ],
       ),
@@ -365,7 +371,8 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
             const SizedBox(height: 18),
             Card(
               child: ListTile(
-                leading: const CircleAvatar(child: Icon(Icons.auto_awesome)),
+                onTap: () => Navigator.pushNamed(context, '/doctor/queue'),
+                leading: const CircleAvatar(child: Icon(Icons.auto_awesome, size: 22)),
                 title: const Text(
                   "Today's highlight",
                   style: TextStyle(fontWeight: FontWeight.w700),
@@ -373,6 +380,7 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
                 subtitle: const Text(
                   'Start the next consultation and keep the queue moving.',
                 ),
+                trailing: const Icon(Icons.chevron_right),
               ),
             ),
           ],

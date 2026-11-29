@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../repositories/doctor_repository.dart';
 import '../../../services/appointment_service.dart';
 
 class BookAppointmentScreen extends StatefulWidget {
@@ -12,10 +13,14 @@ class BookAppointmentScreen extends StatefulWidget {
 
 class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
   final AppointmentService appointmentService = AppointmentService();
+  final DoctorRepository doctorRepository = DoctorRepository();
   final TextEditingController reasonController = TextEditingController();
 
   String? doctorId;
-  String doctorName = 'Doctor';
+  String doctorName = 'Select Doctor';
+
+  List<Map<String, dynamic>> _availableDoctors = [];
+  bool _loadingDoctors = false;
 
   DateTime selectedDate = DateTime.now().add(const Duration(days: 1));
   String selectedTime = '10:00 AM';
@@ -54,57 +59,113 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     final arguments = ModalRoute.of(context)?.settings.arguments;
 
     if (arguments is Map) {
-      final receivedDoctorId = arguments['doctorId']?.toString();
-      final receivedDoctorName = arguments['doctorName']?.toString();
+      final receivedDoctorId =
+          (arguments['doctorId'] ?? arguments['doctor_id'] ?? arguments['id'])
+              ?.toString();
+      final receivedDoctorName = (arguments['doctorName'] ??
+              arguments['doctor_name'] ??
+              arguments['full_name'] ??
+              arguments['name'])
+          ?.toString();
 
-      setState(() {
-        doctorId = receivedDoctorId;
-
-        if (receivedDoctorName != null &&
-            receivedDoctorName.trim().isNotEmpty) {
-          doctorName = receivedDoctorName;
-        }
-      });
-
-      if (receivedDoctorId == null || receivedDoctorId.isEmpty) {
+      if (receivedDoctorId != null && receivedDoctorId.isNotEmpty) {
         setState(() {
+          doctorId = receivedDoctorId;
+          if (receivedDoctorName != null &&
+              receivedDoctorName.trim().isNotEmpty) {
+            doctorName = receivedDoctorName.trim();
+          }
+        });
+        _loadClinicForDoctor(receivedDoctorId);
+        return;
+      }
+    }
+
+    _loadAvailableDoctors();
+  }
+
+  Future<void> _loadAvailableDoctors() async {
+    setState(() {
+      _loadingDoctors = true;
+      isLoadingClinic = true;
+      errorMessage = null;
+    });
+
+    try {
+      final docs = await doctorRepository.list();
+      if (!mounted) return;
+
+      if (docs.isEmpty) {
+        setState(() {
+          _availableDoctors = [];
+          _loadingDoctors = false;
           isLoadingClinic = false;
-          errorMessage = 'Doctor information was not received.';
+          errorMessage = 'No doctors are available in the clinic yet.';
         });
         return;
       }
 
-      _loadClinicForDoctor(receivedDoctorId);
-      return;
-    }
+      final firstDoc = docs.first;
+      setState(() {
+        _availableDoctors = docs;
+        _loadingDoctors = false;
+        doctorId = firstDoc['id']?.toString();
+        doctorName = firstDoc['full_name']?.toString() ?? 'Doctor';
+      });
 
-    setState(() {
-      isLoadingClinic = false;
-      errorMessage = 'Doctor information was not received.';
-    });
+      if (doctorId != null && doctorId!.isNotEmpty) {
+        await _loadClinicForDoctor(doctorId!);
+      } else {
+        setState(() => isLoadingClinic = false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadingDoctors = false;
+        isLoadingClinic = false;
+        errorMessage = 'Unable to load available doctors.';
+      });
+    }
   }
 
   Future<void> _loadClinicForDoctor(String selectedDoctorId) async {
+    setState(() {
+      isLoadingClinic = true;
+      errorMessage = null;
+    });
+
     try {
-      final result = await Supabase.instance.client
+      var result = await Supabase.instance.client
           .from('clinic_doctors')
           .select('clinic_id')
           .eq('doctor_id', selectedDoctorId)
           .limit(1)
           .maybeSingle();
 
+      if (result == null || result['clinic_id'] == null) {
+        final fallbackClinic = await Supabase.instance.client
+            .from('clinics')
+            .select('id')
+            .limit(1)
+            .maybeSingle();
+        if (fallbackClinic != null && fallbackClinic['id'] != null) {
+          result = {'clinic_id': fallbackClinic['id']};
+        }
+      }
+
       if (!mounted) return;
 
       if (result == null || result['clinic_id'] == null) {
         setState(() {
+          clinicId = null;
           isLoadingClinic = false;
-          errorMessage = 'No clinic is assigned to this doctor.';
+          errorMessage = 'No clinic is assigned to this doctor yet.';
         });
         return;
       }
 
       setState(() {
-        clinicId = result['clinic_id'].toString();
+        clinicId = result!['clinic_id'].toString();
         isLoadingClinic = false;
         errorMessage = null;
       });
@@ -112,6 +173,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
       if (!mounted) return;
 
       setState(() {
+        clinicId = null;
         isLoadingClinic = false;
         errorMessage = 'Unable to load the doctor clinic.';
       });
@@ -274,33 +336,89 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('Book Appointment')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Text(
-            doctorName,
-            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'CareFlow Doctor',
-            style: TextStyle(color: Colors.grey, fontSize: 15),
-          ),
-          const SizedBox(height: 20),
+      body: _loadingDoctors
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                if (_availableDoctors.isNotEmpty) ...[
+                  const Text(
+                    'Select Doctor',
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                  ),
+                  const SizedBox(height: 8),
+                  InputDecorator(
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                    ),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        value: doctorId,
+                        isExpanded: true,
+                        items: _availableDoctors.map((doc) {
+                          final id = doc['id']?.toString() ?? '';
+                          final name = doc['full_name']?.toString() ?? 'Doctor';
+                          return DropdownMenuItem<String>(
+                            value: id,
+                            child: Text(
+                              name.toLowerCase().startsWith('dr.')
+                                  ? name
+                                  : 'Dr. $name',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          );
+                        }).toList(),
+                        onChanged: (newId) {
+                          if (newId == null || newId == doctorId) return;
+                          final picked = _availableDoctors.firstWhere(
+                            (d) => d['id']?.toString() == newId,
+                            orElse: () => {},
+                          );
+                          setState(() {
+                            doctorId = newId;
+                            doctorName =
+                                picked['full_name']?.toString() ?? 'Doctor';
+                          });
+                          _loadClinicForDoctor(newId);
+                        },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                ] else ...[
+                  Text(
+                    doctorName,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'CareFlow Doctor',
+                    style: TextStyle(color: Colors.grey, fontSize: 15),
+                  ),
+                  const SizedBox(height: 20),
+                ],
 
-          if (errorMessage != null)
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Row(
-                  children: [
-                    const Icon(Icons.info_outline),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(errorMessage!)),
-                  ],
-                ),
-              ),
-            ),
+                if (errorMessage != null)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.info_outline),
+                          const SizedBox(width: 10),
+                          Expanded(child: Text(errorMessage!)),
+                        ],
+                      ),
+                    ),
+                  ),
 
           const SizedBox(height: 8),
 

@@ -79,20 +79,38 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
               ),
             ),
           const SizedBox(height: 18),
-          for (final x in [
-            'Personal Information',
-            'Clinic Information',
-            'Consultation Fee',
-            'Available Days & Slots',
-            'Notification Settings',
-            'Change Password',
-          ])
-            Card(
-              child: ListTile(
-                title: Text(x),
-                trailing: const Icon(Icons.chevron_right),
-              ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.calendar_month_outlined, size: 22),
+              title: const Text('My Schedule & Calendar'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/doctor/calendar'),
             ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.event_note_outlined, size: 22),
+              title: const Text('Appointments'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/doctor/appointments'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.notifications_none, size: 22),
+              title: const Text('Notifications'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/doctor/notifications'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.lock_outline, size: 22),
+              title: const Text('Change Password'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/auth/forgot-password'),
+            ),
+          ),
           const SizedBox(height: 12),
           TextButton(
             onPressed: _logout,

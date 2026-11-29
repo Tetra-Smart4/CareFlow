@@ -18,6 +18,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
   final ReportAnalysisService _reportService = ReportAnalysisService();
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _inputFocusNode = FocusNode();
 
   bool _loading = true;
   bool _sending = false;
@@ -34,6 +35,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
   void dispose() {
     _controller.dispose();
     _scrollController.dispose();
+    _inputFocusNode.dispose();
     super.dispose();
   }
 
@@ -67,7 +69,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
           _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 300),
+          duration: const Duration(milliseconds: 280),
           curve: Curves.easeOut,
         );
       }
@@ -79,7 +81,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final picked = await showDatePicker(
       context: context,
       initialDate: _selectedDate ?? now,
-      firstDate: DateTime(2020),
+      firstDate: DateTime(2018),
       lastDate: now,
       builder: (context, child) {
         return Theme(
@@ -106,19 +108,25 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _fetchLogs();
   }
 
+  void _prefillPrompt(String prefix) {
+    _controller.text = prefix;
+    _controller.selection = TextSelection.collapsed(offset: prefix.length);
+    _inputFocusNode.requestFocus();
+  }
+
   Future<void> _sendMessage([String? presetMessage]) async {
     final text = (presetMessage ?? _controller.text).trim();
     if (text.isEmpty || _sending) return;
 
     _controller.clear();
+    final nowIso = DateTime.now().toIso8601String();
     setState(() {
       _sending = true;
-      // Optimistically add user turn
       _logs.add({
         'raw_message': text,
         'ai_reply': null,
         'structured_tags': null,
-        'created_at': DateTime.now().toIso8601String(),
+        'created_at': nowIso,
         'is_optimistic': true,
       });
     });
@@ -132,15 +140,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
     if (mounted) {
       setState(() {
         _sending = false;
-        // Update the last message or reload
         final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
         if (lastIdx != -1) {
           _logs[lastIdx] = {
             'raw_message': text,
-            'ai_reply': result['reply'] ?? 'Your health log has been recorded.',
+            'ai_reply': result['reply'] ?? 'Your update has been recorded.',
             'structured_tags': result['structured_tags'],
             'log_date': result['log_date'],
-            'created_at': DateTime.now().toIso8601String(),
+            'created_at':
+                result['saved_log']?['created_at'] ?? DateTime.now().toIso8601String(),
           };
         }
       });
@@ -192,19 +200,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
       );
 
       final summary = extraction['plain_summary'] ??
-          'Your report "${file.name}" was analyzed and stored in your medical timeline.';
-      final type = extraction['report_type'] ?? 'Report';
-      final date = extraction['report_date'] ?? '';
+          'Your report "${file.name}" was analyzed and saved to your medical timeline.';
+      final type = (extraction['report_type'] ?? 'Medical Report').toString();
+      final date = (extraction['report_date'] ?? '').toString().trim();
+      final dateLabel = date.isNotEmpty ? ' ($date)' : '';
 
-      final aiText = '📋 $type Analyzed ($date):\n\n$summary\n\n(Saved to your Multi-Year Medical Records)';
-
-      final tags = {
-        'symptoms': <String>[],
-        'severity': 'none',
-        'triggers': <String>[],
-        'meds_mentioned': <String>[],
-        'summary': '$type ($date)',
-      };
+      final aiText =
+          '$type$dateLabel\n\n$summary\n\nSaved to your Multi-Year Medical Records. You can ask me about this report anytime.';
 
       if (mounted) {
         setState(() {
@@ -214,7 +216,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
             _logs[lastIdx] = {
               'raw_message': 'Uploaded medical report: ${file.name}',
               'ai_reply': aiText,
-              'structured_tags': tags,
+              'structured_tags': null,
               'created_at': DateTime.now().toIso8601String(),
             };
           }
@@ -223,12 +225,49 @@ class _AiChatScreenState extends State<AiChatScreen> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _sending = false);
+        setState(() {
+          _sending = false;
+          _logs.removeWhere((l) => l['is_optimistic'] == true);
+        });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Report upload error: $e')),
         );
       }
     }
+  }
+
+  String _formatTimestamp(dynamic rawCreatedAt) {
+    if (rawCreatedAt == null) return '';
+    final parsed = DateTime.tryParse(rawCreatedAt.toString())?.toLocal();
+    if (parsed == null) return '';
+
+    final hour12 = parsed.hour % 12 == 0 ? 12 : parsed.hour % 12;
+    final minute = parsed.minute.toString().padLeft(2, '0');
+    final period = parsed.hour >= 12 ? 'PM' : 'AM';
+    final timePart = '$hour12:$minute $period';
+
+    final now = DateTime.now();
+    final isToday = parsed.year == now.year &&
+        parsed.month == now.month &&
+        parsed.day == now.day;
+
+    if (isToday) return timePart;
+
+    const months = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'May',
+      'Jun',
+      'Jul',
+      'Aug',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Dec',
+    ];
+    return '${months[parsed.month - 1]} ${parsed.day} • $timePart';
   }
 
   @override
@@ -266,9 +305,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
                     kAiAssistantName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
@@ -276,7 +318,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     ),
                   ),
                   const Text(
-                    'Daily Health Companion & Logs',
+                    'Health Companion & Multi-Year History',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 11,
                       color: AppColors.textSecondary,
@@ -289,7 +333,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'Filter or view past date',
+            tooltip: 'Filter by date',
             icon: Icon(
               _selectedDate != null
                   ? Icons.event_available_rounded
@@ -301,14 +345,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
             ),
             onPressed: _selectDate,
           ),
+          const SizedBox(width: 4),
         ],
       ),
       body: Column(
         children: [
-          // Filter Banner if a specific date is selected
           if (_selectedDate != null) _buildDateFilterBanner(),
-
-          // Main Chat / Empty View
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
@@ -316,11 +358,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     ? _buildEmptyState()
                     : _buildChatList(),
           ),
-
-          // Medical Disclaimer
           _buildDisclaimer(),
-
-          // Input Box
           _buildInputBar(),
         ],
       ),
@@ -330,18 +368,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
   Widget _buildDateFilterBanner() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-      color: AppColors.lightBlue.withValues(alpha: 0.5),
+      color: AppColors.lightBlue.withValues(alpha: 0.55),
       child: Row(
         children: [
           const Icon(
             Icons.filter_alt_outlined,
-            size: 16,
+            size: 18,
             color: AppColors.primaryBlue,
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Showing logs for: $_selectedDateStr',
+              'Showing logs for $_selectedDateStr',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
@@ -352,13 +392,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
           TextButton(
             onPressed: _clearDateFilter,
             style: TextButton.styleFrom(
-              padding: EdgeInsets.zero,
-              minimumSize: const Size(50, 24),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              minimumSize: const Size(48, 28),
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
             child: const Text(
               'Clear',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
             ),
           ),
         ],
@@ -374,13 +414,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Container(
-              width: 76,
-              height: 76,
+              width: 72,
+              height: 72,
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   colors: [
-                    AppColors.primaryBlue.withValues(alpha: 0.15),
-                    const Color(0xFF7C3AED).withValues(alpha: 0.15),
+                    AppColors.primaryBlue.withValues(alpha: 0.14),
+                    const Color(0xFF7C3AED).withValues(alpha: 0.14),
                   ],
                   begin: Alignment.topLeft,
                   end: Alignment.bottomRight,
@@ -389,13 +429,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
               ),
               child: const Icon(
                 Icons.auto_awesome_rounded,
-                size: 38,
+                size: 36,
                 color: AppColors.primaryBlue,
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 16),
             Text(
-              'Welcome to $kAiAssistantName',
+              'Chat with $kAiAssistantName',
               style: const TextStyle(
                 fontSize: 19,
                 fontWeight: FontWeight.w800,
@@ -403,32 +443,55 @@ class _AiChatScreenState extends State<AiChatScreen> {
               ),
             ),
             const SizedBox(height: 8),
-            const Text(
-              'Log your symptoms, pain, medication, or ask about past records. Every entry is securely structured and saved to your medical history.',
+            Text(
+              _selectedDate != null
+                  ? 'No messages or health logs found for $_selectedDateStr.'
+                  : 'Ask health questions, log medicines or symptoms, or review years of uploaded medical reports in plain language.',
               textAlign: TextAlign.center,
-              style: TextStyle(
+              style: const TextStyle(
                 fontSize: 13,
                 color: AppColors.textSecondary,
-                height: 1.4,
+                height: 1.45,
               ),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 22),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               alignment: WrapAlignment.center,
               children: [
-                _buildQuickChip('Log how I feel today', () {
-                  _sendMessage('Today I feel ');
-                }),
-                _buildQuickChip('What happened today?', () {
-                  _sendMessage('What happened today?');
-                }),
-                _buildQuickChip('Check a past date', _selectDate),
-                _buildQuickChip('Upload past report (PDF/Photo)', _pickAndUploadReport),
-                _buildQuickChip('Did I take my meds today?', () {
-                  _sendMessage('Did I take my scheduled medicines today?');
-                }),
+                _buildQuickChip(
+                  Icons.edit_note_rounded,
+                  'Log how I feel today',
+                  () => _prefillPrompt('Today I feel '),
+                ),
+                _buildQuickChip(
+                  Icons.medication_outlined,
+                  'I just took my medicine',
+                  () => _prefillPrompt('I just took '),
+                ),
+                _buildQuickChip(
+                  Icons.history_rounded,
+                  'What happened today?',
+                  () => _sendMessage('What happened today?'),
+                ),
+                _buildQuickChip(
+                  Icons.timeline_rounded,
+                  'Summarize my medical history',
+                  () => _sendMessage(
+                    'Summarize my past medical reports and health history.',
+                  ),
+                ),
+                _buildQuickChip(
+                  Icons.upload_file_rounded,
+                  'Upload report (PDF/Photo)',
+                  _pickAndUploadReport,
+                ),
+                _buildQuickChip(
+                  Icons.calendar_today_rounded,
+                  'Check a past date',
+                  _selectDate,
+                ),
               ],
             ),
           ],
@@ -437,11 +500,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
-  Widget _buildQuickChip(String label, VoidCallback onTap) {
+  Widget _buildQuickChip(IconData icon, String label, VoidCallback onTap) {
     return ActionChip(
-      avatar: const Icon(
-        Icons.chat_bubble_outline_rounded,
-        size: 15,
+      avatar: Icon(
+        icon,
+        size: 16,
         color: AppColors.primaryBlue,
       ),
       label: Text(
@@ -462,157 +525,157 @@ class _AiChatScreenState extends State<AiChatScreen> {
   Widget _buildChatList() {
     return ListView.builder(
       controller: _scrollController,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
       itemCount: _logs.length,
       itemBuilder: (context, index) {
         final log = _logs[index];
         final rawMessage = log['raw_message']?.toString() ?? '';
         final aiReply = log['ai_reply']?.toString();
         final structuredTags = log['structured_tags'];
+        final timeLabel = _formatTimestamp(log['created_at']);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // User Message Bubble
             if (rawMessage.isNotEmpty)
               Align(
                 alignment: Alignment.centerRight,
-                child: Container(
-                  margin: const EdgeInsets.only(top: 8, bottom: 6, left: 48),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppColors.primaryBlue,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(16),
-                      topRight: Radius.circular(16),
-                      bottomLeft: Radius.circular(16),
-                      bottomRight: Radius.circular(4),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: AppColors.primaryBlue.withValues(alpha: 0.15),
-                        blurRadius: 4,
-                        offset: const Offset(0, 2),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 8, left: 52),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 11,
                       ),
-                    ],
-                  ),
-                  child: Text(
-                    rawMessage,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14,
-                      height: 1.35,
-                    ),
-                  ),
-                ),
-              ),
-
-            // AI Reply Bubble
-            if (aiReply != null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Container(
-                  margin: const EdgeInsets.only(top: 2, bottom: 8, right: 48),
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: const BorderRadius.only(
-                      topLeft: Radius.circular(4),
-                      topRight: Radius.circular(16),
-                      bottomLeft: Radius.circular(16),
-                      bottomRight: Radius.circular(16),
-                    ),
-                    border: Border.all(
-                      color: AppColors.border.withValues(alpha: 0.7),
-                    ),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.03),
-                        blurRadius: 5,
-                        offset: const Offset(0, 2),
-                      ),
-                    ],
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.auto_awesome_rounded,
-                            size: 15,
-                            color: Color(0xFF7C3AED),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            kAiAssistantName,
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: Color(0xFF7C3AED),
-                            ),
+                      decoration: BoxDecoration(
+                        color: AppColors.primaryBlue,
+                        borderRadius: const BorderRadius.only(
+                          topLeft: Radius.circular(18),
+                          topRight: Radius.circular(18),
+                          bottomLeft: Radius.circular(18),
+                          bottomRight: Radius.circular(4),
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: AppColors.primaryBlue.withValues(alpha: 0.14),
+                            blurRadius: 6,
+                            offset: const Offset(0, 2),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        aiReply,
+                      child: Text(
+                        rawMessage,
                         style: const TextStyle(
-                          color: AppColors.textPrimary,
+                          color: Colors.white,
                           fontSize: 14,
                           height: 1.4,
                         ),
                       ),
-
-                      // Structured Tags Chips
-                      if (structuredTags is Map)
-                        _buildStructuredTags(
-                          Map<String, dynamic>.from(structuredTags),
+                    ),
+                    if (timeLabel.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, right: 4, bottom: 4),
+                        child: Text(
+                          timeLabel,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: AppColors.textSecondary,
+                          ),
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
+                ),
+              ),
+            if (aiReply != null)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Container(
+                      margin: const EdgeInsets.only(top: 4, right: 40),
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: const BorderRadius.only(
+                          topLeft: Radius.circular(4),
+                          topRight: Radius.circular(18),
+                          bottomLeft: Radius.circular(18),
+                          bottomRight: Radius.circular(18),
+                        ),
+                        border: Border.all(
+                          color: AppColors.border.withValues(alpha: 0.75),
+                        ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.03),
+                            blurRadius: 6,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.auto_awesome_rounded,
+                                size: 15,
+                                color: Color(0xFF7C3AED),
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                kAiAssistantName,
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF7C3AED),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          SelectableText(
+                            aiReply,
+                            style: const TextStyle(
+                              color: AppColors.textPrimary,
+                              fontSize: 14,
+                              height: 1.45,
+                            ),
+                          ),
+                          if (structuredTags is Map)
+                            _buildStructuredTags(
+                              Map<String, dynamic>.from(structuredTags),
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (timeLabel.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, left: 4, bottom: 8),
+                        child: Text(
+                          timeLabel,
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      )
+                    else
+                      const SizedBox(height: 8),
+                  ],
                 ),
               )
             else if (log['is_optimistic'] == true && _sending)
-              // Typing indicator
-              Align(
+              const Align(
                 alignment: Alignment.centerLeft,
-                child: Container(
-                  margin: const EdgeInsets.only(top: 2, bottom: 8),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: AppColors.border),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: AppColors.primaryBlue.withValues(alpha: 0.8),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '$kAiAssistantName is thinking...',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
+                child: Padding(
+                  padding: EdgeInsets.only(top: 4, bottom: 10),
+                  child: _ThinkingIndicator(),
                 ),
               ),
           ],
@@ -621,22 +684,32 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  List<String> _cleanList(dynamic raw) {
+    if (raw is! List) return [];
+    return raw
+        .map((e) => e?.toString().trim() ?? '')
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+
   Widget _buildStructuredTags(Map<String, dynamic> tags) {
-    final symptoms = tags['symptoms'];
-    final severity = tags['severity']?.toString();
-    final triggers = tags['triggers'];
-    final meds = tags['meds_mentioned'];
+    final symptoms = _cleanList(tags['symptoms']);
+    final triggers = _cleanList(tags['triggers']);
+    final meds = _cleanList(tags['meds_mentioned']);
+    final severity = tags['severity']?.toString().trim() ?? '';
 
-    final hasSymptoms = symptoms is List && symptoms.isNotEmpty;
-    final hasSeverity = severity != null &&
-        severity.isNotEmpty &&
-        severity.toLowerCase() != 'none';
-    final hasTriggers = triggers is List && triggers.isNotEmpty;
-    final hasMeds = meds is List && meds.isNotEmpty;
+    final hasSymptoms = symptoms.isNotEmpty;
+    final hasTriggers = triggers.isNotEmpty;
+    final hasMeds = meds.isNotEmpty;
 
-    if (!hasSymptoms && !hasSeverity && !hasTriggers && !hasMeds) {
+    // Only render structured tags when real symptoms, triggers, or meds_mentioned exist
+    if (!hasSymptoms && !hasTriggers && !hasMeds) {
       return const SizedBox.shrink();
     }
+
+    final hasSeverity = hasSymptoms &&
+        severity.isNotEmpty &&
+        severity.toLowerCase() != 'none';
 
     return Container(
       margin: const EdgeInsets.only(top: 10),
@@ -652,12 +725,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
             children: [
               Icon(
                 Icons.bookmark_added_rounded,
-                size: 13,
+                size: 14,
                 color: AppColors.primaryBlue,
               ),
-              SizedBox(width: 4),
+              SizedBox(width: 5),
               Text(
-                'Recorded Health Tags',
+                'Logged Health Details',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
@@ -669,7 +742,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           const SizedBox(height: 6),
           Wrap(
             spacing: 6,
-            runSpacing: 4,
+            runSpacing: 6,
             children: [
               if (hasSeverity)
                 _tagPill(
@@ -680,18 +753,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           ? Colors.orange
                           : AppColors.primaryGreen,
                 ),
-              if (hasSymptoms)
-                ...symptoms.map(
-                  (s) => _tagPill('Symptom: $s', AppColors.primaryBlue),
-                ),
-              if (hasTriggers)
-                ...triggers.map(
-                  (t) => _tagPill('Trigger: $t', const Color(0xFF7C3AED)),
-                ),
-              if (hasMeds)
-                ...meds.map(
-                  (m) => _tagPill('Med: $m', const Color(0xFF0D9488)),
-                ),
+              ...symptoms.map(
+                (s) => _tagPill('Symptom: $s', AppColors.primaryBlue),
+              ),
+              ...triggers.map(
+                (t) => _tagPill('Trigger: $t', const Color(0xFF7C3AED)),
+              ),
+              ...meds.map(
+                (m) => _tagPill('Med: $m', const Color(0xFF0D9488)),
+              ),
             ],
           ),
         ],
@@ -701,7 +771,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _tagPill(String label, Color color) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(6),
@@ -719,16 +789,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _buildDisclaimer() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       color: Colors.white,
       child: const Row(
         children: [
-          Icon(Icons.info_outline_rounded, size: 13, color: AppColors.muted),
+          Icon(Icons.info_outline_rounded, size: 14, color: AppColors.muted),
           SizedBox(width: 6),
           Expanded(
             child: Text(
-              'Informational companion only. Not medical diagnosis or prescription.',
-              style: TextStyle(fontSize: 10, color: AppColors.muted),
+              'Informational AI companion only — confirm dosing or treatment with your doctor.',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 10.5, color: AppColors.muted),
             ),
           ),
         ],
@@ -738,7 +810,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _buildInputBar() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      padding: const EdgeInsets.fromLTRB(8, 8, 12, 12),
       decoration: const BoxDecoration(
         color: Colors.white,
         border: Border(top: BorderSide(color: AppColors.border)),
@@ -746,6 +818,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
       child: SafeArea(
         top: false,
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             IconButton(
               icon: const Icon(
@@ -753,7 +826,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 color: AppColors.primaryBlue,
                 size: 22,
               ),
-              tooltip: 'Upload report (PDF/Photo)',
+              tooltip: 'Upload Report (PDF/Photo)',
               onPressed: _sending ? null : _pickAndUploadReport,
             ),
             Expanded(
@@ -764,19 +837,21 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 ),
                 child: TextField(
                   controller: _controller,
+                  focusNode: _inputFocusNode,
                   textInputAction: TextInputAction.send,
                   onSubmitted: (_) => _sendMessage(),
-                  maxLines: null,
-                  decoration: const InputDecoration(
-                    hintText: 'Describe how you feel, or ask what happened...',
-                    hintStyle: TextStyle(
+                  minLines: 1,
+                  maxLines: 4,
+                  decoration: InputDecoration(
+                    hintText: 'Ask $kAiAssistantName anything or log an update...',
+                    hintStyle: const TextStyle(
                       fontSize: 13,
                       color: AppColors.textSecondary,
                     ),
                     border: InputBorder.none,
-                    contentPadding: EdgeInsets.symmetric(
+                    contentPadding: const EdgeInsets.symmetric(
                       horizontal: 16,
-                      vertical: 10,
+                      vertical: 11,
                     ),
                   ),
                 ),
@@ -784,6 +859,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
             ),
             const SizedBox(width: 8),
             Container(
+              width: 42,
+              height: 42,
               decoration: const BoxDecoration(
                 gradient: LinearGradient(
                   colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
@@ -793,6 +870,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 shape: BoxShape.circle,
               ),
               child: IconButton(
+                padding: EdgeInsets.zero,
                 icon: _sending
                     ? const SizedBox(
                         width: 18,
@@ -805,13 +883,107 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     : const Icon(
                         Icons.send_rounded,
                         color: Colors.white,
-                        size: 19,
+                        size: 20,
                       ),
                 onPressed: _sending ? null : () => _sendMessage(),
               ),
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _ThinkingIndicator extends StatefulWidget {
+  const _ThinkingIndicator();
+
+  @override
+  State<_ThinkingIndicator> createState() => _ThinkingIndicatorState();
+}
+
+class _ThinkingIndicatorState extends State<_ThinkingIndicator>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1200),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: const BorderRadius.only(
+          topLeft: Radius.circular(4),
+          topRight: Radius.circular(18),
+          bottomLeft: Radius.circular(18),
+          bottomRight: Radius.circular(18),
+        ),
+        border: Border.all(color: AppColors.border.withValues(alpha: 0.75)),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 6,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Transform.scale(
+                scale: 0.9 + 0.15 * (0.5 - (_controller.value - 0.5).abs()),
+                child: const Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 16,
+                  color: Color(0xFF7C3AED),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '$kAiAssistantName is thinking',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(width: 4),
+              for (int i = 0; i < 3; i++)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                  child: Opacity(
+                    opacity: (((_controller.value * 3 - i) % 3) < 1.2) ? 1.0 : 0.28,
+                    child: Container(
+                      width: 5,
+                      height: 5,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF7C3AED),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
       ),
     );
   }

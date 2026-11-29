@@ -5,15 +5,32 @@ class AppointmentSuccessScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final args = ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
-    final doctorName = args?['doctor_name'] ?? args?['doctor']?['full_name'] ?? '';
-    final date = args?['appointment_date'] ?? args?['date'] ?? '';
-    final time = args?['appointment_time'] ?? args?['time'] ?? '';
+    final args =
+        ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
+    final doctorName = (args?['doctorName'] ??
+            args?['doctor_name'] ??
+            args?['doctor']?['full_name'] ??
+            '')
+        .toString()
+        .trim();
+    final rawDate = args?['appointmentDate'] ??
+        args?['appointment_date'] ??
+        args?['date'];
+    String date = '';
+    if (rawDate is DateTime) {
+      date = rawDate.toIso8601String().split('T').first;
+    } else if (rawDate != null) {
+      date = rawDate.toString().split('T').first;
+    }
+    final time =
+        (args?['appointmentTime'] ?? args?['appointment_time'] ?? args?['time'] ?? '')
+            .toString()
+            .trim();
 
     final subtitle = [
-      if (doctorName.toString().isNotEmpty) doctorName.toString(),
-      if (date.toString().isNotEmpty || time.toString().isNotEmpty)
-        '$date ${time.isNotEmpty ? "• $time" : ""}'.trim(),
+      if (doctorName.isNotEmpty) doctorName,
+      if (date.isNotEmpty || time.isNotEmpty)
+        '$date${date.isNotEmpty && time.isNotEmpty ? ' • ' : ''}$time',
     ].join('\n');
 
     return Scaffold(

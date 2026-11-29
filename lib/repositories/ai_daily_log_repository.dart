@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/constants/app_constants.dart';
 
@@ -33,12 +34,20 @@ class AiDailyLogRepository {
     required String message,
     String? targetDate,
   }) async {
+    final nowLocal = DateTime.now();
     final effectiveDate = targetDate ??
-        DateTime.now().toIso8601String().split('T')[0];
+        nowLocal.toIso8601String().split('T')[0];
+
+    final hour = nowLocal.hour % 12 == 0 ? 12 : nowLocal.hour % 12;
+    final min = nowLocal.minute.toString().padLeft(2, '0');
+    final amPm = nowLocal.hour >= 12 ? 'PM' : 'AM';
+    final localTimeReadable =
+        '$effectiveDate $hour:$min $amPm (${nowLocal.timeZoneName})';
 
     try {
       final payload = <String, dynamic>{
         'message': message,
+        'local_time': localTimeReadable,
       };
       if (targetDate != null) {
         payload['target_date'] = targetDate;
@@ -49,22 +58,28 @@ class AiDailyLogRepository {
         body: payload,
       );
 
-      if (res.data is Map<String, dynamic>) {
-        return Map<String, dynamic>.from(res.data);
+      if (res.data is Map) {
+        return Map<String, dynamic>.from(res.data as Map);
+      }
+      if (res.data is String) {
+        final decoded = jsonDecode(res.data as String);
+        if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
       }
     } catch (_) {
       // Fallback: save directly to Supabase table if edge function is unreachable
       final user = client.auth.currentUser;
       if (user != null) {
         final fallbackReply =
-            'Thank you for logging your health update for $effectiveDate. Your entry ("$message") has been safely stored in your permanent medical log.\n\nNote: I am $kAiAssistantName, an informational companion. For medical diagnosis or treatment, please consult your doctor.';
+            'I saved your message for $effectiveDate, though I am having trouble reaching the live AI service right now. Please try again in a moment.\n\nNote: $kAiAssistantName is an informational companion—always consult your doctor for medical advice.';
 
         final tags = {
           'symptoms': <String>[],
           'severity': 'none',
           'triggers': <String>[],
           'meds_mentioned': <String>[],
-          'summary': message,
+          'summary': '',
         };
 
         try {
@@ -92,13 +107,13 @@ class AiDailyLogRepository {
 
     return {
       'reply':
-          'Your log has been recorded for $effectiveDate. ($kAiAssistantName is an informational health companion. Always consult your doctor for medical advice.)',
+          'Your entry was recorded for $effectiveDate. ($kAiAssistantName is an informational health companion. Always consult your doctor for medical advice.)',
       'structured_tags': {
         'symptoms': [],
         'severity': 'none',
         'triggers': [],
         'meds_mentioned': [],
-        'summary': message,
+        'summary': '',
       },
       'log_date': effectiveDate,
     };

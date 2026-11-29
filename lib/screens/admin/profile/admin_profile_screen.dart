@@ -84,19 +84,46 @@ class _AdminProfileScreenState extends State<AdminProfileScreen> {
             ),
           ),
           const SizedBox(height: 18),
-          for (final x in [
-            'Personal Information',
-            'Change Password',
-            'Notification Preferences',
-            'App Settings',
-            'Help & Support',
-          ])
-            Card(
-              child: ListTile(
-                title: Text(x),
-                trailing: const Icon(Icons.chevron_right),
-              ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.tune_rounded, size: 22),
+              title: const Text('Clinic Settings'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/admin/settings'),
             ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.manage_accounts_outlined, size: 22),
+              title: const Text('User Management'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/admin/users'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.notifications_none, size: 22),
+              title: const Text('Clinic Notifications'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/admin/notifications'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.lock_outline, size: 22),
+              title: const Text('Change Password'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/auth/forgot-password'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.help_outline, size: 22),
+              title: const Text('About & Support'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/admin/more'),
+            ),
+          ),
           const SizedBox(height: 12),
           TextButton(
             onPressed: _logout,

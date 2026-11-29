@@ -287,6 +287,11 @@ class _DoctorQueueScreenState extends State<DoctorQueueScreen> {
                     return Card(
                       margin: const EdgeInsets.only(bottom: 8),
                       child: ListTile(
+                        onTap: () => Navigator.pushNamed(
+                          context,
+                          '/doctor/patients/detail',
+                          arguments: item,
+                        ),
                         leading: CircleAvatar(
                           child: Text(
                             '#$token',

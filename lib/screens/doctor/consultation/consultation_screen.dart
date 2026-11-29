@@ -301,9 +301,17 @@ class _PrescriptionStepState extends State<_PrescriptionStep> {
   }
 }
 
-class _FollowUpStep extends StatelessWidget {
+class _FollowUpStep extends StatefulWidget {
   const _FollowUpStep({required this.onNext});
   final VoidCallback onNext;
+
+  @override
+  State<_FollowUpStep> createState() => _FollowUpStepState();
+}
+
+class _FollowUpStepState extends State<_FollowUpStep> {
+  bool _scheduleFollowUp = true;
+  String _priority = 'Normal';
 
   @override
   Widget build(BuildContext context) {
@@ -311,38 +319,43 @@ class _FollowUpStep extends StatelessWidget {
       title: 'Follow-up',
       children: [
         SwitchListTile(
-          value: true,
-          onChanged: (_) {},
+          value: _scheduleFollowUp,
+          onChanged: (v) => setState(() => _scheduleFollowUp = v),
           title: const Text('Schedule follow-up'),
         ),
-        const TextField(
-          decoration: InputDecoration(
+        TextField(
+          enabled: _scheduleFollowUp,
+          decoration: const InputDecoration(
             labelText: 'Follow-up Date',
             hintText: 'e.g. YYYY-MM-DD',
           ),
         ),
         const SizedBox(height: 12),
-        const TextField(
+        TextField(
+          enabled: _scheduleFollowUp,
           maxLines: 3,
-          decoration: InputDecoration(
+          decoration: const InputDecoration(
             labelText: 'Reason',
             hintText: 'Review symptoms and response to medication',
           ),
         ),
         const SizedBox(height: 12),
         const Text('Priority'),
+        const SizedBox(height: 6),
         SegmentedButton<String>(
           segments: const [
             ButtonSegment(value: 'Normal', label: Text('Normal')),
             ButtonSegment(value: 'Urgent', label: Text('Urgent')),
             ButtonSegment(value: 'As needed', label: Text('As needed')),
           ],
-          selected: const {'Normal'},
-          onSelectionChanged: (_) {},
+          selected: {_priority},
+          onSelectionChanged: (val) {
+            if (val.isNotEmpty) setState(() => _priority = val.first);
+          },
         ),
         const Spacer(),
         ElevatedButton(
-          onPressed: onNext,
+          onPressed: widget.onNext,
           child: const Text('Complete Consultation'),
         ),
       ],
