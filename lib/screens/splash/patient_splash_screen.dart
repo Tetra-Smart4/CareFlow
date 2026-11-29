@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:careflow/services/auth_service.dart';
 
 class PatientSplashScreen extends StatefulWidget {
   const PatientSplashScreen({super.key});
@@ -42,14 +43,12 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
 
     _animationController.forward();
 
-    // After the splash screen, open Patient Login.
-    Timer(const Duration(seconds: 3), () {
+    // After the splash screen, check persistent session or open login.
+    Timer(const Duration(seconds: 2), () async {
       if (!mounted) return;
-
-      Navigator.pushReplacementNamed(
-        context,
-        '/auth/patient-login',
-      );
+      final route = await AuthService().getInitialRoute();
+      if (!mounted) return;
+      Navigator.pushReplacementNamed(context, route);
     });
   }
 

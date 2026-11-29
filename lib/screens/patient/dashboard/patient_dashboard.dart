@@ -33,6 +33,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
   bool _loading = true;
 
   String _patientName = 'Patient';
+  Map<String, dynamic>? _upcomingAppointment;
+  Map<String, dynamic>? _upcomingDose;
+  Map<String, dynamic>? _latestVitals;
 
 
 
@@ -59,6 +62,10 @@ class _PatientDashboardState extends State<PatientDashboard> {
       final user = _supabase.auth.currentUser;
 
       if (user != null) {
+        _upcomingAppointment = null;
+        _upcomingDose = null;
+        _latestVitals = null;
+
         final profile = await _profileService.getCurrentProfile();
 
         if (profile != null) {
@@ -77,6 +84,45 @@ class _PatientDashboardState extends State<PatientDashboard> {
             _patientName = name.trim();
           }
         }
+
+        // Live Supabase queries
+        try {
+          final appts = await _supabase
+              .from('careflow_appointments')
+              .select()
+              .eq('patient_id', user.id)
+              .inFilter('status', ['confirmed', 'scheduled', 'checked_in', 'called'])
+              .order('appointment_date', ascending: true)
+              .limit(1);
+          if (appts.isNotEmpty) {
+            _upcomingAppointment = appts.first;
+          }
+        } catch (_) {}
+
+        try {
+          final doses = await _supabase
+              .from('careflow_scheduled_doses')
+              .select()
+              .eq('patient_id', user.id)
+              .eq('status', 'pending')
+              .order('scheduled_time', ascending: true)
+              .limit(1);
+          if (doses.isNotEmpty) {
+            _upcomingDose = doses.first;
+          }
+        } catch (_) {}
+
+        try {
+          final vitals = await _supabase
+              .from('careflow_consultation_vitals')
+              .select()
+              .eq('patient_id', user.id)
+              .order('created_at', ascending: false)
+              .limit(1);
+          if (vitals.isNotEmpty) {
+            _latestVitals = vitals.first;
+          }
+        } catch (_) {}
       }
     } catch (_) {
       // Keep the dashboard usable if the profile cannot be loaded.
@@ -544,155 +590,209 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
               _statusPill(
 
-                label: 'No booking',
+                label: _upcomingAppointment != null
+                    ? (_upcomingAppointment!['status'] ?? 'Scheduled')
+                        .toString()
+                        .toUpperCase()
+                    : 'No booking',
 
-                color: AppColors.textSecondary,
+                color: _upcomingAppointment != null
+                    ? AppColors.primaryBlue
+                    : AppColors.textSecondary,
 
-                background: AppColors.white,
+                background: _upcomingAppointment != null
+                    ? AppColors.lightBlue
+                    : AppColors.white,
 
               ),
 
             ],
 
           ),
-
           const SizedBox(height: 18),
-
-          Container(
-
-            width: double.infinity,
-
-            padding: const EdgeInsets.all(16),
-
-            decoration: BoxDecoration(
-
-              color: AppColors.white.withValues(alpha: 0.82),
-
-              borderRadius: BorderRadius.circular(15),
-
-            ),
-
-            child: Row(
-
-              children: [
-
-                Container(
-
-                  width: 46,
-
-                  height: 46,
-
-                  decoration: BoxDecoration(
-
-                    color: AppColors.lightBlue,
-
-                    borderRadius: BorderRadius.circular(13),
-
+          if (_upcomingAppointment != null) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: AppColors.white.withValues(alpha: 0.9),
+                borderRadius: BorderRadius.circular(15),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      color: AppColors.lightBlue,
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: const Icon(
+                      Icons.person_outline_rounded,
+                      color: AppColors.primaryBlue,
+                      size: 23,
+                    ),
                   ),
-
-                  child: const Icon(
-
-                    Icons.event_available_rounded,
-
-                    color: AppColors.primaryBlue,
-
-                    size: 23,
-
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _upcomingAppointment!['doctor_name'] ??
+                              _upcomingAppointment!['doctor']?['full_name'] ??
+                              'Doctor Consultation',
+                          style: const TextStyle(
+                            color: AppColors.textPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${_upcomingAppointment!['appointment_date'] ?? _upcomingAppointment!['date'] ?? ''} • ${_upcomingAppointment!['appointment_time'] ?? _upcomingAppointment!['time'] ?? ''}',
+                          style: const TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-
-                ),
-
-                const SizedBox(width: 12),
-
-                const Expanded(
-
-                  child: Column(
-
-                    crossAxisAlignment: CrossAxisAlignment.start,
-
-                    children: [
-
-                      Text(
-
-                        'No upcoming appointment',
-
-                        style: TextStyle(
-
-                          color: AppColors.textPrimary,
-
-                          fontSize: 14,
-
+                  if (_upcomingAppointment!['token_no'] != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.lightBlue,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        'Token #${_upcomingAppointment!['token_no']}',
+                        style: const TextStyle(
+                          color: AppColors.primaryBlue,
                           fontWeight: FontWeight.w700,
-
-                        ),
-
-                      ),
-
-                      SizedBox(height: 4),
-
-                      Text(
-
-                        'Book a consultation with a doctor to get started.',
-
-                        style: TextStyle(
-
-                          color: AppColors.textSecondary,
-
                           fontSize: 12,
-
-                          height: 1.35,
-
                         ),
-
                       ),
-
-                    ],
-
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: ElevatedButton.icon(
+                      onPressed: () {
+                        Navigator.pushNamed(
+                          context,
+                          '/patient/appointments/detail',
+                          arguments: _upcomingAppointment,
+                        );
+                      },
+                      icon: const Icon(
+                        Icons.qr_code_rounded,
+                        size: 19,
+                      ),
+                      label: const Text(
+                        'View Ticket & QR',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
                   ),
-
                 ),
-
+                const SizedBox(width: 10),
+                SizedBox(
+                  height: 46,
+                  child: OutlinedButton(
+                    onPressed: () => _open('/patient/queue/live'),
+                    child: const Text(
+                      'Live Queue',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
               ],
-
             ),
-
-          ),
-
-          const SizedBox(height: 14),
-
-          SizedBox(
-
-            width: double.infinity,
-
-            height: 46,
-
-            child: ElevatedButton.icon(
-
-              onPressed: () => _open('/patient/doctors/search'),
-
-              icon: const Icon(
-
-                Icons.search_rounded,
-
-                size: 19,
-
+          ] else ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: AppColors.white.withValues(alpha: 0.82),
+                borderRadius: BorderRadius.circular(15),
               ),
-
-              label: const Text(
-
-                'Find a Doctor',
-
-                style: TextStyle(
-
-                  fontWeight: FontWeight.w700,
-
+              child: Row(
+                children: [
+                  Container(
+                    width: 46,
+                    height: 46,
+                    decoration: BoxDecoration(
+                      color: AppColors.lightBlue,
+                      borderRadius: BorderRadius.circular(13),
+                    ),
+                    child: const Icon(
+                      Icons.event_available_rounded,
+                      color: AppColors.primaryBlue,
+                      size: 23,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'No upcoming appointment',
+                          style: TextStyle(
+                            color: AppColors.textPrimary,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: 4),
+                        Text(
+                          'Book a consultation with a doctor to get started.',
+                          style: TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 12,
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              height: 46,
+              child: ElevatedButton.icon(
+                onPressed: () => _open('/patient/doctors/search'),
+                icon: const Icon(
+                  Icons.search_rounded,
+                  size: 19,
                 ),
-
+                label: const Text(
+                  'Find a Doctor',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
               ),
-
             ),
-
-          ),
+          ],
 
         ],
 
@@ -977,69 +1077,42 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
   Widget _buildCareStatusCard() {
+    final hasAppt = _upcomingAppointment != null;
+    final status = (_upcomingAppointment?['status'] ?? '').toString().toLowerCase();
+    final isCheckedIn = ['checked_in', 'waiting', 'called', 'in_consultation', 'completed'].contains(status);
+    final isConsult = ['in_consultation', 'completed'].contains(status);
 
     return _sectionCard(
-
       title: 'Your Care Status',
-
       icon: Icons.favorite_outline_rounded,
-
       child: Column(
-
         children: [
-
           Row(
-
             children: [
-
               _careStep(
-
                 icon: Icons.person_outline_rounded,
-
                 title: 'Profile',
-
                 active: true,
-
               ),
-
               _careLine(),
-
               _careStep(
-
                 icon: Icons.calendar_today_outlined,
-
                 title: 'Booked',
-
-                active: false,
-
+                active: hasAppt,
               ),
-
               _careLine(),
-
               _careStep(
-
                 icon: Icons.login_rounded,
-
                 title: 'Check-in',
-
-                active: false,
-
+                active: isCheckedIn,
               ),
-
               _careLine(),
-
               _careStep(
-
                 icon: Icons.medical_services_outlined,
-
                 title: 'Consult',
-
-                active: false,
-
+                active: isConsult,
               ),
-
             ],
-
           ),
 
           const SizedBox(height: 16),
@@ -1219,97 +1292,62 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
   Widget _buildHealthOverview() {
-
     return _sectionCard(
-
       title: 'Health Overview',
-
       icon: Icons.monitor_heart_outlined,
-
       trailing: TextButton(
-
         onPressed: () => _open('/patient/health/metrics'),
-
         child: const Text(
-
           'View all',
-
           style: TextStyle(
-
             color: AppColors.primaryBlue,
-
             fontSize: 12,
-
             fontWeight: FontWeight.w700,
-
           ),
-
         ),
-
       ),
-
       child: Row(
-
         children: [
-
           _healthMetric(
-
             icon: Icons.favorite_outline_rounded,
-
             label: 'Heart Rate',
-
-            value: '--',
-
+            value: _latestVitals != null
+                ? (_latestVitals!['pulse_rate']?.toString() ??
+                    _latestVitals!['heart_rate']?.toString() ??
+                    '--')
+                : '--',
             unit: 'bpm',
-
             color: AppColors.error,
-
             background: const Color(0xFFFFEFF1),
-
           ),
-
           const SizedBox(width: 8),
-
           _healthMetric(
-
             icon: Icons.water_drop_outlined,
-
             label: 'Blood Pressure',
-
-            value: '--/--',
-
+            value: _latestVitals != null
+                ? (_latestVitals!['blood_pressure']?.toString() ??
+                    (_latestVitals!['systolic_bp'] != null
+                        ? '${_latestVitals!['systolic_bp']}/${_latestVitals!['diastolic_bp']}'
+                        : '--/--'))
+                : '--/--',
             unit: 'mmHg',
-
             color: AppColors.primaryBlue,
-
             background: AppColors.lightBlue,
-
           ),
-
           const SizedBox(width: 8),
-
           _healthMetric(
-
             icon: Icons.air_rounded,
-
             label: 'SpO₂',
-
-            value: '--',
-
+            value: _latestVitals != null
+                ? (_latestVitals!['spo2']?.toString() ?? '--')
+                : '--',
             unit: '%',
-
             color: AppColors.primaryGreen,
-
             background: AppColors.lightGreen,
-
           ),
-
         ],
-
       ),
-
     );
-
   }
 
 
@@ -1435,150 +1473,85 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
   Widget _buildMedicationCard() {
-
     return _sectionCard(
-
       title: 'Medication',
-
       icon: Icons.medication_outlined,
-
       trailing: TextButton(
-
         onPressed: () => _open('/patient/medications/history'),
-
         child: const Text(
-
           'History',
-
           style: TextStyle(
-
             color: AppColors.primaryBlue,
-
             fontSize: 12,
-
             fontWeight: FontWeight.w700,
-
           ),
-
         ),
-
       ),
-
-      child: Container(
-
-        width: double.infinity,
-
-        padding: const EdgeInsets.all(15),
-
-        decoration: BoxDecoration(
-
-          color: AppColors.background,
-
-          borderRadius: BorderRadius.circular(14),
-
-        ),
-
-        child: Row(
-
-          children: [
-
-            Container(
-
-              width: 44,
-
-              height: 44,
-
-              decoration: BoxDecoration(
-
-                color: AppColors.white,
-
-                borderRadius: BorderRadius.circular(12),
-
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => _open('/patient/medications/reminder'),
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(15),
+          decoration: BoxDecoration(
+            color: AppColors.background,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: AppColors.white,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  Icons.medication_outlined,
+                  color: AppColors.primaryGreen,
+                  size: 23,
+                ),
               ),
-
-              child: const Icon(
-
-                Icons.medication_outlined,
-
-                color: AppColors.primaryGreen,
-
-                size: 23,
-
-              ),
-
-            ),
-
-            const SizedBox(width: 12),
-
-            const Expanded(
-
-              child: Column(
-
-                crossAxisAlignment: CrossAxisAlignment.start,
-
-                children: [
-
-                  Text(
-
-                    'No medication schedule',
-
-                    style: TextStyle(
-
-                      color: AppColors.textPrimary,
-
-                      fontSize: 13,
-
-                      fontWeight: FontWeight.w700,
-
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _upcomingDose != null
+                          ? (_upcomingDose!['medicine_name'] ?? _upcomingDose!['name'] ?? 'Scheduled Dose')
+                          : 'No medication schedule',
+                      style: const TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-
-                  ),
-
-                  SizedBox(height: 4),
-
-                  Text(
-
-                    'Prescribed medicines and reminders will appear here.',
-
-                    style: TextStyle(
-
-                      color: AppColors.textSecondary,
-
-                      fontSize: 11,
-
-                      height: 1.3,
-
+                    const SizedBox(height: 4),
+                    Text(
+                      _upcomingDose != null
+                          ? '${_upcomingDose!['dosage'] ?? ''} • Scheduled at ${_upcomingDose!['scheduled_time'] ?? _upcomingDose!['time'] ?? ''}'
+                          : 'Prescribed medicines and reminders will appear here.',
+                      style: const TextStyle(
+                        color: AppColors.textSecondary,
+                        fontSize: 11,
+                        height: 1.3,
+                      ),
                     ),
-
-                  ),
-
-                ],
-
+                  ],
+                ),
               ),
-
-            ),
-
-            Icon(
-
-              Icons.chevron_right_rounded,
-
-              color: AppColors.textSecondary,
-
-              size: 21,
-
-            ),
-
-          ],
-
+              const Icon(
+                Icons.chevron_right_rounded,
+                color: AppColors.textSecondary,
+                size: 21,
+              ),
+            ],
+          ),
         ),
-
       ),
-
     );
-
   }
-
-
 
   Widget _buildEmergencyCard() {
 

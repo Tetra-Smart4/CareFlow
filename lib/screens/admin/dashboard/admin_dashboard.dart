@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/core/theme/app_colors.dart';
 import 'package:careflow/widgets/common/module_card.dart';
 
@@ -40,6 +41,84 @@ class AdminDashboard extends StatefulWidget {
 
 class _AdminDashboardState extends State<AdminDashboard> {
   int selected = 0;
+  String _adminName = 'Admin';
+  int _patientsCount = 0;
+  int _appointmentsCount = 0;
+  int _pendingCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAdminData();
+  }
+
+  Future<void> _loadAdminData() async {
+    try {
+      final client = Supabase.instance.client;
+      final user = client.auth.currentUser;
+      if (user != null) {
+        try {
+          final profile = await client
+              .from('profiles')
+              .select('full_name')
+              .eq('id', user.id)
+              .maybeSingle();
+          if (profile != null && profile['full_name'] != null) {
+            final name = profile['full_name'].toString().trim();
+            if (name.isNotEmpty) {
+              _adminName = name;
+            }
+          } else {
+            final meta = user.userMetadata ?? {};
+            final metaName = meta['full_name'] ?? meta['name'];
+            if (metaName is String && metaName.trim().isNotEmpty) {
+              _adminName = metaName;
+            }
+          }
+        } catch (_) {}
+      }
+
+      // 1. Patients count
+      try {
+        final patients = await client
+            .from('profiles')
+            .select('id')
+            .eq('role', 'patient');
+        _patientsCount = (patients as List).length;
+      } catch (_) {}
+
+      // 2. Appointments count
+      try {
+        final appts = await client
+            .from('careflow_appointments')
+            .select('id');
+        _appointmentsCount = (appts as List).length;
+      } catch (_) {}
+
+      // 3. Pending/Waiting queue count
+      try {
+        final pending = await client
+            .from('careflow_queue')
+            .select('id')
+            .eq('status', 'WAITING');
+        _pendingCount = (pending as List).length;
+      } catch (_) {
+        try {
+          final pendingAppts = await client
+              .from('careflow_appointments')
+              .select('id')
+              .inFilter('status', ['scheduled', 'pending', 'waiting']);
+          _pendingCount = (pendingAppts as List).length;
+        } catch (_) {}
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) {
+        setState(() {});
+      }
+    }
+  }
+
   void nav(int i) {
     if (i == 0) {
       setState(() => selected = 0);
@@ -137,12 +216,6 @@ class _AdminDashboardState extends State<AdminDashboard> {
         'route': '/admin/calendar',
       },
       {
-        'title': 'Reports',
-        'subtitle': 'Download reports',
-        'icon': 'reports',
-        'route': '/admin/reports',
-      },
-      {
         'title': 'Profile',
         'subtitle': 'Admin account',
         'icon': 'profile',
@@ -176,149 +249,164 @@ class _AdminDashboardState extends State<AdminDashboard> {
           ),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        children: [
-          Text(
-            'Good morning,',
-            style: const TextStyle(fontSize: 13, color: AppColors.muted),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            'Admin',
-            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'Connected care, organized for today.',
-            style: TextStyle(color: AppColors.muted),
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '42',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+      body: RefreshIndicator(
+        onRefresh: _loadAdminData,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            const Text(
+              'Good morning,',
+              style: TextStyle(fontSize: 13, color: AppColors.muted),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              _adminName,
+              style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Connected care, organized for today.',
+              style: TextStyle(color: AppColors.muted),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/admin/patients'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _patientsCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Patients',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Patients',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '28',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/admin/appointments'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _appointmentsCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Appointments',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Appointments',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '4',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/admin/queue'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _pendingCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Pending',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Pending',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const Text(
-            'Quick Access',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              crossAxisSpacing: 9,
-              mainAxisSpacing: 9,
-              childAspectRatio: .86,
+              ],
             ),
-            itemCount: modules.length,
-            itemBuilder: (context, i) => ModuleCard(
-              icon: iconFor(modules[i]['icon']!),
-              title: modules[i]['title']!,
-              subtitle: modules[i]['subtitle']!,
-              onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
+            const SizedBox(height: 18),
+            const Text(
+              'Quick Access',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
             ),
-          ),
-          const SizedBox(height: 18),
-          Card(
-            child: ListTile(
-              leading: const CircleAvatar(child: Icon(Icons.auto_awesome)),
-              title: const Text(
-                "Today's highlight",
-                style: TextStyle(fontWeight: FontWeight.w700),
+            const SizedBox(height: 10),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 9,
+                mainAxisSpacing: 9,
+                childAspectRatio: .86,
               ),
-              subtitle: const Text(
-                'Monitor clinic operations and capacity from one place.',
+              itemCount: modules.length,
+              itemBuilder: (context, i) => ModuleCard(
+                icon: iconFor(modules[i]['icon']!),
+                title: modules[i]['title']!,
+                subtitle: modules[i]['subtitle']!,
+                onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
               ),
             ),
-          ),
-        ],
+            const SizedBox(height: 18),
+            Card(
+              child: ListTile(
+                leading: const CircleAvatar(child: Icon(Icons.auto_awesome)),
+                title: const Text(
+                  "Today's highlight",
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Monitor clinic operations and capacity from one place.',
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selected,

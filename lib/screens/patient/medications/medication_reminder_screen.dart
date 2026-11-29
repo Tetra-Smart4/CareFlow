@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:careflow/repositories/medication_repository.dart';
 
 class MedicationReminderScreen extends StatefulWidget {
   const MedicationReminderScreen({super.key});
@@ -9,7 +11,42 @@ class MedicationReminderScreen extends StatefulWidget {
 }
 
 class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
-  bool taken = false;
+  final MedicationRepository _repo = MedicationRepository();
+  bool _loading = true;
+  Map<String, dynamic>? _dose;
+  bool _actionDone = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchDose();
+  }
+
+  Future<void> _fetchDose() async {
+    setState(() => _loading = true);
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user != null) {
+      final doses = await _repo.listScheduledDoses(
+        patientId: user.id,
+        status: 'pending',
+      );
+      if (doses.isNotEmpty && mounted) {
+        setState(() => _dose = doses.first);
+      }
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _markStatus(String status) async {
+    if (_dose == null) return;
+    final id = _dose!['id'].toString();
+    await _repo.updateDoseStatus(id, status);
+    if (!mounted) return;
+    setState(() => _actionDone = true);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Medication marked as ${status.toUpperCase()}.')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -24,54 +61,98 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
           ),
         ),
         child: Center(
-          child: Card(
-            margin: const EdgeInsets.all(24),
-            child: Padding(
-              padding: const EdgeInsets.all(22),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text(
-                    '8:00',
-                    style: TextStyle(fontSize: 52, fontWeight: FontWeight.w900),
+          child: _loading
+              ? const CircularProgressIndicator(color: Colors.white)
+              : Card(
+                  margin: const EdgeInsets.all(24),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
                   ),
-                  const Text(
-                    'Tuesday, 8 October',
-                    style: TextStyle(color: Colors.grey),
+                  child: Padding(
+                    padding: const EdgeInsets.all(22),
+                    child: _dose == null
+                        ? Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: const [
+                              Icon(
+                                Icons.check_circle_outline,
+                                size: 56,
+                                color: Colors.green,
+                              ),
+                              SizedBox(height: 16),
+                              Text(
+                                'All Doses Confirmed',
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              SizedBox(height: 8),
+                              Text(
+                                'You have no pending scheduled medication reminders at this time.',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: Colors.grey),
+                              ),
+                            ],
+                          )
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _dose!['scheduled_time']?.toString().split('T').last.substring(0, 5) ?? '08:00',
+                                style: const TextStyle(
+                                  fontSize: 48,
+                                  fontWeight: FontWeight.w900,
+                                ),
+                              ),
+                              Text(
+                                _dose!['scheduled_time']?.toString().split('T').first ?? 'Scheduled Dose',
+                                style: const TextStyle(color: Colors.grey),
+                              ),
+                              const SizedBox(height: 20),
+                              ListTile(
+                                leading: const CircleAvatar(
+                                  child: Icon(Icons.medication),
+                                ),
+                                title: Text(
+                                  _dose!['medicine_name'] ?? 'Prescribed Medicine',
+                                  style: const TextStyle(fontWeight: FontWeight.w800),
+                                ),
+                                subtitle: Text(
+                                  'Dosage: ${_dose!['dosage'] ?? 'As prescribed'}\n${_dose!['instructions'] ?? 'Take with water after meals.'}',
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              if (_actionDone)
+                                const Text(
+                                  'Recorded successfully!',
+                                  style: TextStyle(
+                                    color: Colors.green,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                )
+                              else
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: OutlinedButton(
+                                        onPressed: () => _markStatus('missed'),
+                                        child: const Text('Skip'),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: ElevatedButton(
+                                        onPressed: () => _markStatus('taken'),
+                                        child: const Text('Taken'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                            ],
+                          ),
                   ),
-                  const SizedBox(height: 20),
-                  const ListTile(
-                    leading: CircleAvatar(child: Icon(Icons.medication)),
-                    title: Text(
-                      'CareFlow Medication Reminder',
-                      style: TextStyle(fontWeight: FontWeight.w800),
-                    ),
-                    subtitle: Text(
-                      'Paracetamol 500 mg\nTake 1 tablet after food.',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton(
-                          onPressed: () => setState(() => taken = true),
-                          child: Text(taken ? 'Taken' : 'Take'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () {},
-                          child: const Text('Skip'),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
+                ),
         ),
       ),
     );

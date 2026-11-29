@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:careflow/services/auth_service.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -16,15 +17,13 @@ class _SplashScreenState extends State<SplashScreen> {
   void initState() {
     super.initState();
 
-    _timer = Timer(const Duration(seconds: 2), () {
+    _timer = Timer(const Duration(seconds: 2), () async {
       if (!mounted) {
         return;
       }
-
-      Navigator.pushReplacementNamed(
-        context,
-        '/auth/roles',
-      );
+      final route = await AuthService().getInitialRoute();
+      if (!mounted) return;
+      Navigator.pushReplacementNamed(context, route);
     });
   }
 

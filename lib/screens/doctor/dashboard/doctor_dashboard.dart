@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/core/theme/app_colors.dart';
 import 'package:careflow/widgets/common/module_card.dart';
 
@@ -40,6 +41,78 @@ class DoctorDashboard extends StatefulWidget {
 
 class _DoctorDashboardState extends State<DoctorDashboard> {
   int selected = 0;
+  String _doctorName = 'Doctor';
+  int _todayAppointmentsCount = 0;
+  int _completedCount = 0;
+  int _followupsCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDoctorData();
+  }
+
+  Future<void> _loadDoctorData() async {
+    try {
+      final client = Supabase.instance.client;
+      final user = client.auth.currentUser;
+      if (user != null) {
+        try {
+          final profile = await client
+              .from('profiles')
+              .select('full_name')
+              .eq('id', user.id)
+              .maybeSingle();
+          if (profile != null && profile['full_name'] != null) {
+            final name = profile['full_name'].toString().trim();
+            if (name.isNotEmpty) {
+              _doctorName = name.toLowerCase().startsWith('dr.') ? name : 'Dr. $name';
+            }
+          } else {
+            final meta = user.userMetadata ?? {};
+            final metaName = meta['full_name'] ?? meta['name'];
+            if (metaName is String && metaName.trim().isNotEmpty) {
+              _doctorName = metaName.toLowerCase().startsWith('dr.') ? metaName : 'Dr. $metaName';
+            }
+          }
+        } catch (_) {}
+
+        final todayStr = DateTime.now().toIso8601String().split('T')[0];
+
+        try {
+          final todayAppts = await client
+              .from('careflow_appointments')
+              .select('id')
+              .eq('doctor_id', user.id)
+              .eq('appointment_date', todayStr);
+          _todayAppointmentsCount = (todayAppts as List).length;
+        } catch (_) {}
+
+        try {
+          final completedAppts = await client
+              .from('careflow_appointments')
+              .select('id')
+              .eq('doctor_id', user.id)
+              .eq('status', 'completed');
+          _completedCount = (completedAppts as List).length;
+        } catch (_) {}
+
+        try {
+          final followups = await client
+              .from('careflow_followups')
+              .select('id')
+              .eq('doctor_id', user.id);
+          _followupsCount = (followups as List).length;
+        } catch (_) {}
+      }
+    } catch (_) {
+    } finally {
+      if (mounted) {
+        setState(() {});
+      }
+    }
+  }
+
   void nav(int i) {
     if (i == 0) {
       setState(() => selected = 0);
@@ -146,149 +219,164 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
           ),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-        children: [
-          Text(
-            'Good morning,',
-            style: const TextStyle(fontSize: 13, color: AppColors.muted),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            'Dr. Priya Sharma',
-            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            'Connected care, organized for today.',
-            style: TextStyle(color: AppColors.muted),
-          ),
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '12',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+      body: RefreshIndicator(
+        onRefresh: _loadDoctorData,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          children: [
+            const Text(
+              'Good morning,',
+              style: TextStyle(fontSize: 13, color: AppColors.muted),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              _doctorName,
+              style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Connected care, organized for today.',
+              style: TextStyle(color: AppColors.muted),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/doctor/appointments'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _todayAppointmentsCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              "Today's Appointments",
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          "Today's Appointments",
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '3',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/doctor/consultation'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _completedCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Completed',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Completed',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '8',
-                          style: const TextStyle(
-                            fontSize: 21,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.primary,
-                          ),
+                Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () => Navigator.pushNamed(context, '/doctor/followups'),
+                    child: Card(
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _followupsCount.toString(),
+                              style: const TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Follow-ups',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: AppColors.muted,
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          'Follow-ups',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.muted,
-                          ),
-                        ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const Text(
-            'Quick Access',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-          ),
-          const SizedBox(height: 10),
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
-              crossAxisSpacing: 9,
-              mainAxisSpacing: 9,
-              childAspectRatio: .86,
+              ],
             ),
-            itemCount: modules.length,
-            itemBuilder: (context, i) => ModuleCard(
-              icon: iconFor(modules[i]['icon']!),
-              title: modules[i]['title']!,
-              subtitle: modules[i]['subtitle']!,
-              onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
+            const SizedBox(height: 18),
+            const Text(
+              'Quick Access',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
             ),
-          ),
-          const SizedBox(height: 18),
-          Card(
-            child: ListTile(
-              leading: const CircleAvatar(child: Icon(Icons.auto_awesome)),
-              title: const Text(
-                "Today's highlight",
-                style: TextStyle(fontWeight: FontWeight.w700),
+            const SizedBox(height: 10),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 9,
+                mainAxisSpacing: 9,
+                childAspectRatio: .86,
               ),
-              subtitle: const Text(
-                'Start the next consultation and keep the queue moving.',
+              itemCount: modules.length,
+              itemBuilder: (context, i) => ModuleCard(
+                icon: iconFor(modules[i]['icon']!),
+                title: modules[i]['title']!,
+                subtitle: modules[i]['subtitle']!,
+                onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
               ),
             ),
-          ),
-        ],
+            const SizedBox(height: 18),
+            Card(
+              child: ListTile(
+                leading: const CircleAvatar(child: Icon(Icons.auto_awesome)),
+                title: const Text(
+                  "Today's highlight",
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Start the next consultation and keep the queue moving.',
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selected,
