@@ -375,6 +375,11 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
         title: const Text('Medical Records & Timeline'),
         actions: [
           IconButton(
+            tooltip: 'Doctor Access & Consent',
+            icon: const Icon(Icons.shield_outlined, color: AppColors.primaryBlue),
+            onPressed: () => Navigator.pushNamed(context, '/patient/consent'),
+          ),
+          IconButton(
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _loadData,
           ),

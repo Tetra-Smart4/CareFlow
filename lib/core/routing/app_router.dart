@@ -57,6 +57,7 @@ import 'package:careflow/screens/patient/follow_ups/follow_ups_screen.dart';
 import 'package:careflow/screens/patient/notifications/patient_notifications_screen.dart';
 import 'package:careflow/screens/patient/profile/patient_profile_screen.dart';
 import 'package:careflow/screens/patient/ai_assistant/ai_chat_screen.dart';
+import 'package:careflow/screens/patient/consent/doctor_consent_screen.dart';
 
 // ============================================================
 // DOCTOR
@@ -268,6 +269,10 @@ class AppRouter {
     // AI Health Companion
     '/patient/ai-chat': (_) =>
         const AiChatScreen(),
+
+    // Doctor Access & Privacy Consent
+    '/patient/consent': (_) =>
+        const DoctorConsentScreen(),
 
     // ==========================================================
     // DOCTOR DASHBOARD

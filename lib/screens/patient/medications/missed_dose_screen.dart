@@ -5,7 +5,13 @@ class MissedDoseScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final args = ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
+    final medName = args?['medicine_name'] ?? 'Scheduled Medication';
+    final timeStr = args?['scheduled_time'] ?? 'Today';
+    final contactInfo = args?['contact_info'] ?? 'Your emergency contact has been notified.';
+
     return Scaffold(
+      appBar: AppBar(title: const Text('Missed Dose Escalation')),
       body: Center(
         child: Padding(
           padding: const EdgeInsets.all(26),
@@ -19,20 +25,22 @@ class MissedDoseScreen extends StatelessWidget {
               ),
               const SizedBox(height: 16),
               const Text(
-                'Scheduled dose missed',
+                'Scheduled Dose Missed',
                 style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Paracetamol 500 mg\n8:00 PM, 8 Oct 2024',
+              Text(
+                '$medName\n$timeStr',
                 textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 12),
-              const Text(
-                'Your emergency contact has been notified.',
+              Text(
+                contactInfo,
                 textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.grey),
               ),
-              const SizedBox(height: 20),
+              const SizedBox(height: 24),
               OutlinedButton(
                 onPressed: () => Navigator.pushNamed(
                   context,

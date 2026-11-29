@@ -912,6 +912,22 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
       ),
 
+      _QuickAction(
+
+        title: 'Consent',
+
+        subtitle: 'Doctor access',
+
+        icon: Icons.shield_outlined,
+
+        color: const Color(0xFF7C3AED),
+
+        background: const Color(0xFFF3E8FF),
+
+        route: '/patient/consent',
+
+      ),
+
     ];
 
 
