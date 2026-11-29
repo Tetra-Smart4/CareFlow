@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -158,17 +159,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Future<void> _pickAndUploadReport() async {
     try {
-      final result = await FilePicker.platform.pickFiles(
+      final PlatformFile? file = await FilePicker.pickFile(
         type: FileType.custom,
-        allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg'],
-        withData: true,
+        allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
       );
 
-      if (result == null || result.files.isEmpty) return;
+      if (file == null) return;
 
-      final file = result.files.first;
-      final bytes = file.bytes;
-      if (bytes == null || bytes.isEmpty) return;
+      final Uint8List bytes = await file.readAsBytes();
+      if (bytes.isEmpty) return;
 
       final user = Supabase.instance.client.auth.currentUser;
       if (user == null) return;
