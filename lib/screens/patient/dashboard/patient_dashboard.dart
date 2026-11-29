@@ -4,33 +4,23 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 
 
+import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../services/profile_service.dart';
 
-
-
 class PatientDashboard extends StatefulWidget {
-
   const PatientDashboard({super.key});
 
-
-
   @override
-
   State<PatientDashboard> createState() => _PatientDashboardState();
-
 }
 
-
-
 class _PatientDashboardState extends State<PatientDashboard> {
-
   final SupabaseClient _supabase = Supabase.instance.client;
   final ProfileService _profileService = ProfileService();
 
-
-
   bool _loading = true;
+  bool _quickHubExpanded = false;
 
   String _patientName = 'Patient';
   Map<String, dynamic>? _upcomingAppointment;
@@ -258,6 +248,8 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
       ),
 
+      floatingActionButton: _buildQuickAccessHub(),
+      floatingActionButtonLocation: FloatingActionButtonLocation.endFloat,
       bottomNavigationBar: _buildBottomNavigation(),
 
     );
@@ -2056,17 +2048,136 @@ class _PatientDashboardState extends State<PatientDashboard> {
       height: height,
 
       decoration: BoxDecoration(
-
         color: AppColors.border,
-
         borderRadius: BorderRadius.circular(8),
-
       ),
-
     );
-
   }
 
+  Widget _buildQuickAccessHub() {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        if (_quickHubExpanded) ...[
+          _hubActionItem(
+            label: 'Emergency SOS',
+            icon: Icons.emergency_rounded,
+            color: AppColors.error,
+            background: const Color(0xFFFFECEE),
+            onTap: () {
+              setState(() => _quickHubExpanded = false);
+              _open('/patient/emergency');
+            },
+          ),
+          const SizedBox(height: 10),
+          _hubActionItem(
+            label: 'Messages & Alerts',
+            icon: Icons.notifications_none_rounded,
+            color: AppColors.primaryBlue,
+            background: AppColors.lightBlue,
+            onTap: () {
+              setState(() => _quickHubExpanded = false);
+              _open('/patient/notifications');
+            },
+          ),
+          const SizedBox(height: 10),
+          _hubActionItem(
+            label: kAiAssistantName,
+            icon: Icons.auto_awesome_rounded,
+            color: const Color(0xFF7C3AED),
+            background: const Color(0xFFF3E8FF),
+            onTap: () {
+              setState(() => _quickHubExpanded = false);
+              _open('/patient/ai-chat');
+            },
+          ),
+          const SizedBox(height: 12),
+        ],
+        FloatingActionButton.extended(
+          heroTag: 'patient_quick_hub_fab',
+          onPressed: () {
+            setState(() {
+              _quickHubExpanded = !_quickHubExpanded;
+            });
+          },
+          backgroundColor: _quickHubExpanded
+              ? AppColors.textPrimary
+              : AppColors.primaryBlue,
+          elevation: 4,
+          icon: Icon(
+            _quickHubExpanded
+                ? Icons.close_rounded
+                : Icons.auto_awesome_rounded,
+            color: Colors.white,
+            size: 20,
+          ),
+          label: Text(
+            _quickHubExpanded ? 'Close' : kAiAssistantName,
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w700,
+              fontSize: 13,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _hubActionItem({
+    required String label,
+    required IconData icon,
+    required Color color,
+    required Color background,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(24),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: color.withValues(alpha: 0.25)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.08),
+                blurRadius: 8,
+                offset: const Offset(0, 3),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  color: AppColors.textPrimary,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 12.5,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: background,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, color: color, size: 18),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 

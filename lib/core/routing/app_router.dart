@@ -56,6 +56,7 @@ import 'package:careflow/screens/patient/health/health_timeline_screen.dart';
 import 'package:careflow/screens/patient/follow_ups/follow_ups_screen.dart';
 import 'package:careflow/screens/patient/notifications/patient_notifications_screen.dart';
 import 'package:careflow/screens/patient/profile/patient_profile_screen.dart';
+import 'package:careflow/screens/patient/ai_assistant/ai_chat_screen.dart';
 
 // ============================================================
 // DOCTOR
@@ -263,6 +264,10 @@ class AppRouter {
     // Profile
     '/patient/profile': (_) =>
         const PatientProfileScreen(),
+
+    // AI Health Companion
+    '/patient/ai-chat': (_) =>
+        const AiChatScreen(),
 
     // ==========================================================
     // DOCTOR DASHBOARD
