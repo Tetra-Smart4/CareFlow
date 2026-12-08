@@ -110,6 +110,7 @@ Deno.serve(async (req: Request) => {
         .from("clinics")
         .update({
           status: "approved",
+          is_approved: true,
           approved_at: nowIso,
           rejection_reason: null,
         })
@@ -119,10 +120,20 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: error.message }, 400);
       }
 
-      await adminClient
+      const { error: profileErr } = await adminClient
         .from("profiles")
-        .update({ status: "active" })
+        .update({ status: "approved" })
         .eq("id", targetId);
+
+      if (profileErr) {
+        return jsonResponse({ error: profileErr.message }, 400);
+      }
+
+      await adminClient
+        .from("careflow_notifications")
+        .update({ is_read: true })
+        .eq("reference_id", targetId)
+        .eq("type", "clinic_registration");
 
       await adminClient.from("careflow_notifications").insert({
         user_id: targetId,
@@ -137,10 +148,10 @@ Deno.serve(async (req: Request) => {
         action: action.toUpperCase(),
         resource_type: "clinics",
         resource_id: targetId,
-        metadata: { status: "approved" },
+        metadata: { status: "approved", is_approved: true },
       });
 
-      return jsonResponse({ success: true, status: "approved" });
+      return jsonResponse({ success: true, status: "approved", is_approved: true });
     }
 
     if (action === "reject_clinic" || action === "suspend_clinic") {
@@ -155,6 +166,7 @@ Deno.serve(async (req: Request) => {
         .from("clinics")
         .update({
           status: nextStatus,
+          is_approved: false,
           rejection_reason: note,
         })
         .eq("id", targetId);
@@ -163,10 +175,20 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ error: error.message }, 400);
       }
 
-      await adminClient
+      const { error: profileErr } = await adminClient
         .from("profiles")
         .update({ status: nextStatus })
         .eq("id", targetId);
+
+      if (profileErr) {
+        return jsonResponse({ error: profileErr.message }, 400);
+      }
+
+      await adminClient
+        .from("careflow_notifications")
+        .update({ is_read: true })
+        .eq("reference_id", targetId)
+        .eq("type", "clinic_registration");
 
       await adminClient.from("careflow_notifications").insert({
         user_id: targetId,
@@ -181,10 +203,10 @@ Deno.serve(async (req: Request) => {
         action: action.toUpperCase(),
         resource_type: "clinics",
         resource_id: targetId,
-        metadata: { status: nextStatus, reason: note },
+        metadata: { status: nextStatus, is_approved: false, reason: note },
       });
 
-      return jsonResponse({ success: true, status: nextStatus });
+      return jsonResponse({ success: true, status: nextStatus, is_approved: false });
     }
 
     // ---------------------------------------------------------

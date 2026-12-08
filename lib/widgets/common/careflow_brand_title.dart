@@ -111,41 +111,51 @@ class CareFlowBrandTitle extends StatelessWidget {
         ),
         const SizedBox(width: 10),
         if (subtitle == null || subtitle!.isEmpty)
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: fontSize,
-              fontWeight: FontWeight.w800,
-              color: textColor ?? ColorTokens.darkNavy,
-              letterSpacing: -0.4,
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: fontSize,
+                fontWeight: FontWeight.w800,
+                color: textColor ?? ColorTokens.darkNavy,
+                letterSpacing: -0.4,
+              ),
             ),
           )
         else
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: TextStyle(
-                  fontSize: fontSize,
-                  fontWeight: FontWeight.w800,
-                  color: textColor ?? ColorTokens.darkNavy,
-                  letterSpacing: -0.4,
-                  height: 1.1,
+          Flexible(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w800,
+                    color: textColor ?? ColorTokens.darkNavy,
+                    letterSpacing: -0.4,
+                    height: 1.1,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 1),
-              Text(
-                subtitle!,
-                style: const TextStyle(
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                  color: ColorTokens.textSecondary,
-                  letterSpacing: 0.2,
+                const SizedBox(height: 1),
+                Text(
+                  subtitle!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: ColorTokens.textSecondary,
+                    letterSpacing: 0.2,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
       ],
     );

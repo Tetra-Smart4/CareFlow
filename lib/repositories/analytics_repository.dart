@@ -22,13 +22,37 @@ class AnalyticsRepository {
     } catch (_) {}
 
     try {
-      final clinicsRes = await client.from('clinics').select('id, status');
-      totalClinics = clinicsRes.length;
+      final clinicsRes =
+          await client.from('clinics').select('id, status, is_approved');
+      final countedIds = <String>{};
+      final pendingIds = <String>{};
       for (final c in clinicsRes) {
-        final s = (c['status'] ?? '').toString().toLowerCase();
-        if (s == 'approved') approvedClinics++;
-        if (s == 'pending') pendingClinics++;
+        final id = (c['id'] ?? '').toString();
+        if (id.isNotEmpty) countedIds.add(id);
+        final s = (c['status'] ?? 'pending').toString().trim().toLowerCase();
+        final isApp = c['is_approved'] == true;
+        if (s == 'approved' || isApp) {
+          approvedClinics++;
+        } else if (s == 'pending' || (s != 'rejected' && s != 'suspended')) {
+          if (id.isNotEmpty) pendingIds.add(id);
+        }
       }
+      try {
+        final pendingProfiles = await client
+            .from('profiles')
+            .select('id')
+            .eq('role', 'clinic')
+            .eq('status', 'pending');
+        for (final p in pendingProfiles) {
+          final id = (p['id'] ?? '').toString();
+          if (id.isNotEmpty && !countedIds.contains(id)) {
+            countedIds.add(id);
+            pendingIds.add(id);
+          }
+        }
+      } catch (_) {}
+      totalClinics = countedIds.length;
+      pendingClinics = pendingIds.length;
     } catch (_) {}
 
     try {

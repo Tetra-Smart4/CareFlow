@@ -11,11 +11,15 @@ import '../../../widgets/common/careflow_brand_title.dart';
 class PlatformAdminDashboard extends StatefulWidget {
   final bool? skipInitialLoadForTesting;
   final String logoutRoute;
+  final List<Map<String, dynamic>>? initialPendingClinicsForTesting;
+  final List<Map<String, dynamic>>? initialNotificationsForTesting;
 
   const PlatformAdminDashboard({
     super.key,
     this.skipInitialLoadForTesting,
     this.logoutRoute = '/auth/roles',
+    this.initialPendingClinicsForTesting,
+    this.initialNotificationsForTesting,
   });
 
   @override
@@ -49,6 +53,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
   List<Map<String, dynamic>> _doctors = [];
   List<Map<String, dynamic>> _pendingDoctors = [];
   List<Map<String, dynamic>> _patients = [];
+  List<Map<String, dynamic>> _notifications = [];
 
   String _searchQuery = '';
 
@@ -58,6 +63,21 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
   void initState() {
     super.initState();
     _tabController = TabController(length: 5, vsync: this);
+    if (widget.initialPendingClinicsForTesting != null) {
+      _pendingClinics = List<Map<String, dynamic>>.from(
+        widget.initialPendingClinicsForTesting!,
+      );
+      _stats = {
+        ..._stats,
+        'pendingClinics': _pendingClinics.length,
+        'pendingApprovals': _pendingClinics.length,
+      };
+    }
+    if (widget.initialNotificationsForTesting != null) {
+      _notifications = List<Map<String, dynamic>>.from(
+        widget.initialNotificationsForTesting!,
+      );
+    }
     if (widget.skipInitialLoadForTesting == true) {
       _isLoading = false;
     } else {
@@ -80,6 +100,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
         _clinicRepo.getPendingClinics(),
         _doctorRepo.list(),
         _patientRepo.list(),
+        _clinicRepo.getPendingClinicNotifications(),
       ]);
 
       final stats = results[0] as Map<String, int>;
@@ -87,6 +108,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
       final pendingClinics = results[2] as List<Map<String, dynamic>>;
       final doctors = results[3] as List<Map<String, dynamic>>;
       final patients = results[4] as List<Map<String, dynamic>>;
+      final notifications = results[5] as List<Map<String, dynamic>>;
 
       final pendingDoctors = doctors.where((d) {
         final s = (d['approval_status'] ?? d['link_status'] ?? d['status'] ?? '')
@@ -95,19 +117,163 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
         return s == 'pending' || s == 'pending_admin' || s == 'invited';
       }).toList();
 
+      final pendingTotalCount = pendingClinics.length + pendingDoctors.length;
+      final mergedStats = <String, int>{
+        ...stats,
+        'pendingClinics': pendingClinics.length,
+        'pendingDoctors': pendingDoctors.length,
+        'pendingApprovals': pendingTotalCount > (stats['pendingApprovals'] ?? 0)
+            ? pendingTotalCount
+            : (stats['pendingApprovals'] ?? pendingTotalCount),
+      };
+
       if (mounted) {
         setState(() {
-          _stats = stats;
+          _stats = mergedStats;
           _allClinics = allClinics;
           _pendingClinics = pendingClinics;
           _doctors = doctors;
           _pendingDoctors = pendingDoctors;
           _patients = patients;
+          _notifications = notifications;
           _isLoading = false;
         });
       }
     } catch (_) {
       if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _approveClinicRequest(String id, String name) async {
+    if (_actionInProgress) return;
+    setState(() => _actionInProgress = true);
+    try {
+      var doneViaEdge = false;
+      try {
+        final res = await _client.functions.invoke(
+          'admin-manage-user',
+          body: {'action': 'approve_clinic', 'target_id': id},
+        );
+        final data = res.data;
+        if (data is Map && data['error'] == null) {
+          doneViaEdge = true;
+        }
+      } catch (_) {}
+
+      if (!doneViaEdge) {
+        await _clinicRepo.approveClinic(id);
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: ColorTokens.careGreen,
+            content: Text('Clinic "$name" accepted and approved.'),
+          ),
+        );
+      }
+      await _loadAllData();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: ColorTokens.error,
+            content: Text('Failed to accept clinic: $e'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _actionInProgress = false);
+    }
+  }
+
+  Future<void> _rejectClinicRequest(String id, String name) async {
+    final reasonCtrl = TextEditingController();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Reject Clinic "$name"'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Provide an administrative reason (optional):'),
+            const SizedBox(height: 10),
+            TextField(
+              controller: reasonCtrl,
+              decoration: const InputDecoration(
+                hintText: 'Reason for rejection',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: ColorTokens.error,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Reject'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+    final reason = reasonCtrl.text.trim();
+
+    if (_actionInProgress) return;
+    setState(() => _actionInProgress = true);
+    try {
+      var doneViaEdge = false;
+      try {
+        final res = await _client.functions.invoke(
+          'admin-manage-user',
+          body: {
+            'action': 'reject_clinic',
+            'target_id': id,
+            if (reason.isNotEmpty) 'reason': reason,
+          },
+        );
+        final data = res.data;
+        if (data is Map && data['error'] == null) {
+          doneViaEdge = true;
+        }
+      } catch (_) {}
+
+      if (!doneViaEdge) {
+        await _clinicRepo.rejectClinic(
+          id,
+          reason: reason.isNotEmpty ? reason : null,
+        );
+      }
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: ColorTokens.careGreen,
+            content: Text('Clinic "$name" rejected.'),
+          ),
+        );
+      }
+      await _loadAllData();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: ColorTokens.error,
+            content: Text('Failed to reject clinic: $e'),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _actionInProgress = false);
     }
   }
 
@@ -446,6 +612,77 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
     );
   }
 
+  Widget _buildPendingClinicNotificationBanner() {
+    final unreadNotifs = _notifications
+        .where((n) => n['is_read'] != true)
+        .toList();
+    final pendingCount = _pendingClinics.length;
+    if (pendingCount == 0 && unreadNotifs.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final latestMsg = unreadNotifs.isNotEmpty
+        ? (unreadNotifs.first['body'] ??
+                unreadNotifs.first['message'] ??
+                unreadNotifs.first['title'] ??
+                '')
+            .toString()
+        : '$pendingCount new clinic registration request(s) awaiting approval.';
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: ColorTokens.warning.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: ColorTokens.warning.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Badge(
+            isLabelVisible: pendingCount > 0 || unreadNotifs.isNotEmpty,
+            label: Text('${pendingCount > 0 ? pendingCount : unreadNotifs.length}'),
+            child: const Icon(
+              Icons.notifications_active_rounded,
+              color: ColorTokens.warning,
+              size: 24,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Pending Clinic Requests ($pendingCount)',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: ColorTokens.darkNavy,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  latestMsg,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: ColorTokens.darkNavy,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_tabController.index != 1)
+            TextButton(
+              onPressed: () => _tabController.animateTo(1),
+              child: const Text('Review'),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildOverviewTab() {
     final pendingTotal = _stats['pendingApprovals'] ??
         (_pendingClinics.length + _pendingDoctors.length);
@@ -455,6 +692,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          _buildPendingClinicNotificationBanner(),
           const Text(
             'Platform Control Summary',
             style: TextStyle(
@@ -571,6 +809,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          _buildPendingClinicNotificationBanner(),
           Text(
             'Pending Clinics (${_pendingClinics.length})',
             style: const TextStyle(
@@ -614,13 +853,26 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
   }
 
   Widget _buildPendingClinicCard(Map<String, dynamic> clinic) {
-    final id = clinic['id'].toString();
+    final id = (clinic['id'] ?? clinic['owner_id'] ?? clinic['user_id'] ?? '').toString();
     final name = (clinic['name'] ?? clinic['clinic_name'] ?? 'CareFlow Clinic').toString();
+    final contactPerson = (clinic['contact_person'] ?? clinic['full_name'] ?? '').toString();
     final email = (clinic['email'] ?? '').toString();
     final phone = (clinic['phone'] ?? '').toString();
-    final address = (clinic['address'] ?? clinic['city'] ?? 'Address not specified').toString();
+    final license = (clinic['registration_number'] ?? '').toString();
+    final specialties = (clinic['specialties'] ?? '').toString();
+    final city = (clinic['city'] ?? '').toString();
+    final address = (clinic['address'] ?? '').toString();
+    final lat = clinic['latitude'];
+    final lng = clinic['longitude'];
+
+    final locationDisplay = [
+      if (city.isNotEmpty) city,
+      if (address.isNotEmpty && address != city) address,
+      if (lat != null && lng != null) 'GPS: ${(lat as num).toStringAsFixed(4)}, ${(lng as num).toStringAsFixed(4)}',
+    ].join(' • ');
 
     return Card(
+      key: Key('pending_clinic_card_$id'),
       margin: const EdgeInsets.only(bottom: 12),
       elevation: 0,
       shape: RoundedRectangleBorder(
@@ -644,6 +896,11 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(name, style: const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w800)),
+                      if (contactPerson.isNotEmpty)
+                        Text(
+                          'Contact Person: $contactPerson',
+                          style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ColorTokens.darkNavy),
+                        ),
                       if (email.isNotEmpty || phone.isNotEmpty)
                         Text(
                           [if (email.isNotEmpty) email, if (phone.isNotEmpty) phone].join(' • '),
@@ -653,43 +910,62 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                   ),
                 ),
                 const Chip(
-                  label: Text('CLINIC PENDING', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700)),
+                  label: Text('PENDING', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700)),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Text('Location: $address', style: const TextStyle(fontSize: 12.5, color: ColorTokens.textSecondary)),
+            const SizedBox(height: 10),
+            if (license.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  'License / Registration No.: $license',
+                  style: const TextStyle(fontSize: 12.5, color: ColorTokens.darkNavy),
+                ),
+              ),
+            if (specialties.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  'Specialties: $specialties',
+                  style: const TextStyle(fontSize: 12.5, color: ColorTokens.textSecondary),
+                ),
+              ),
+            Text(
+              'City / Location: ${locationDisplay.isNotEmpty ? locationDisplay : 'Not specified'}',
+              style: const TextStyle(fontSize: 12.5, color: ColorTokens.textSecondary),
+            ),
             const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(foregroundColor: ColorTokens.error),
-                  onPressed: () => _promptReasonAndRun(
-                    title: 'Reject Clinic "$name"',
-                    hint: 'Reason for rejection',
-                    confirmLabel: 'Reject',
-                    action: 'reject_clinic',
-                    targetId: id,
-                    successMessage: 'Clinic "$name" rejected.',
+            Align(
+              alignment: Alignment.centerRight,
+              child: Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: Key('reject_clinic_$id'),
+                    style: OutlinedButton.styleFrom(foregroundColor: ColorTokens.error),
+                    onPressed: _actionInProgress
+                        ? null
+                        : () => _rejectClinicRequest(id, name),
+                    icon: const Icon(Icons.close, size: 16),
+                    label: const Text('Reject'),
                   ),
-                  icon: const Icon(Icons.close, size: 16),
-                  label: const Text('Reject'),
-                ),
-                const SizedBox(width: 10),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: ColorTokens.careGreen,
-                    foregroundColor: Colors.white,
+                  ElevatedButton.icon(
+                    key: Key('accept_clinic_$id'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: ColorTokens.careGreen,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _actionInProgress
+                        ? null
+                        : () => _approveClinicRequest(id, name),
+                    icon: const Icon(Icons.check, size: 16),
+                    label: const Text('Accept'),
                   ),
-                  onPressed: () => _invokeAdminAction(
-                    {'action': 'approve_clinic', 'target_id': id},
-                    successMessage: 'Clinic "$name" approved.',
-                  ),
-                  icon: const Icon(Icons.check, size: 16),
-                  label: const Text('Approve'),
-                ),
-              ],
+                ],
+              ),
             ),
           ],
         ),
@@ -871,11 +1147,10 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                               children: [
                                 if (status == 'pending' || status == 'rejected')
                                   OutlinedButton(
-                                    onPressed: () => _invokeAdminAction(
-                                      {'action': 'approve_clinic', 'target_id': id},
-                                      successMessage: 'Clinic "$name" approved.',
-                                    ),
-                                    child: const Text('Approve'),
+                                    onPressed: _actionInProgress
+                                        ? null
+                                        : () => _approveClinicRequest(id, name),
+                                    child: const Text('Accept'),
                                   )
                                 else if (status == 'suspended')
                                   OutlinedButton(

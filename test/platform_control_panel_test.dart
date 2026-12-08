@@ -130,5 +130,65 @@ void main() {
       expect(find.byType(PlatformAdminDashboard), findsNothing);
       expect(find.byType(RoleSelectionScreen), findsOneWidget);
     });
+
+    for (final size in [const Size(360, 800), const Size(1280, 800)]) {
+      testWidgets('PlatformAdminDashboard shows Pending Clinic banner, full clinic details, Accept & Reject at ${size.width.toInt()}x${size.height.toInt()}', (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: PlatformAdminDashboard(
+              skipInitialLoadForTesting: true,
+              initialPendingClinicsForTesting: [
+                {
+                  'id': 'clinic-1',
+                  'name': 'Apollo Care Clinic',
+                  'contact_person': 'Dr. Priya Nair',
+                  'email': 'contact@apollocare.in',
+                  'phone': '98480 12345',
+                  'registration_number': 'TS-MED-2026-1042',
+                  'specialties': 'General Physician, Pediatrics',
+                  'city': 'Banjara Hills, Hyderabad',
+                  'latitude': 17.4156,
+                  'longitude': 78.4347,
+                  'status': 'pending',
+                  'is_approved': false,
+                },
+              ],
+              initialNotificationsForTesting: [
+                {
+                  'id': 'notif-1',
+                  'title': 'New Clinic Registration Request',
+                  'body': 'Apollo Care Clinic (Banjara Hills, Hyderabad) registered and awaits your approval.',
+                  'type': 'clinic_registration',
+                  'reference_id': 'clinic-1',
+                  'is_read': false,
+                },
+              ],
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('Pending Clinic Requests (1)'), findsOneWidget);
+        final acceptFinder = find.byKey(const Key('accept_clinic_clinic-1'));
+        await tester.scrollUntilVisible(
+          acceptFinder,
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.textContaining('Apollo Care Clinic'), findsWidgets);
+        expect(find.textContaining('Dr. Priya Nair'), findsOneWidget);
+        expect(find.textContaining('TS-MED-2026-1042'), findsOneWidget);
+        expect(find.textContaining('General Physician, Pediatrics'), findsOneWidget);
+        expect(find.textContaining('City / Location: Banjara Hills, Hyderabad'), findsOneWidget);
+        expect(acceptFinder, findsOneWidget);
+        expect(find.byKey(const Key('reject_clinic_clinic-1')), findsOneWidget);
+      });
+    }
   });
 }

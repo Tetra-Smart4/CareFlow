@@ -108,8 +108,7 @@ class AuthService {
         await _client.auth.signOut();
         return const AuthResult(
           success: false,
-          error:
-              'Your account profile was not found. Please contact the clinic or platform administrator.',
+          error: 'Your account profile was not found. Please contact the clinic or platform administrator.',
         );
       }
 
@@ -118,18 +117,26 @@ class AuthService {
         await _client.auth.signOut();
         return const AuthResult(
           success: false,
-          error:
-              'Platform Administrator sign-in is disabled in the public CareFlow app.',
+          error: 'Platform Administrator sign-in is disabled in the public CareFlow app.',
         );
       }
 
-      final normalizedDbRole =
-          databaseRole == 'admin' ? 'clinic' : databaseRole;
-      final normalizedExpected =
-          expectedRole == 'admin' ? 'clinic' : expectedRole?.trim().toLowerCase();
+      final normalizedDbRole = databaseRole == 'admin'
+          ? 'clinic'
+          : databaseRole;
+      final normalizedExpected = expectedRole == 'admin'
+          ? 'clinic'
+          : expectedRole?.trim().toLowerCase();
 
-      const validPublicRoles = {'patient', 'doctor', 'clinic', 'family', 'staff'};
-      if (normalizedDbRole == null || !validPublicRoles.contains(normalizedDbRole)) {
+      const validPublicRoles = {
+        'patient',
+        'doctor',
+        'clinic',
+        'family',
+        'staff',
+      };
+      if (normalizedDbRole == null ||
+          !validPublicRoles.contains(normalizedDbRole)) {
         await _client.auth.signOut();
         return const AuthResult(
           success: false,
@@ -146,7 +153,8 @@ class AuthService {
         final expectedLabel = _roleDisplayLabel(normalizedExpected);
         return AuthResult(
           success: false,
-          error: 'This account is registered as $actualLabel, not $expectedLabel.',
+          error:
+              'This account is registered as $actualLabel, not $expectedLabel.',
         );
       }
 
@@ -163,8 +171,7 @@ class AuthService {
           }
           return const AuthResult(
             success: false,
-            error:
-                'Your doctor account is awaiting Platform Admin approval. You can log in once approved.',
+            error: 'Your doctor account is awaiting Platform Admin approval. You can log in once approved.',
           );
         }
       }
@@ -198,8 +205,7 @@ class AuthService {
           if (reason != null && reason.isNotEmpty) {
             destinationArgs = reason;
           } else if (status == 'suspended') {
-            destinationArgs =
-                'Your clinic account has been suspended by platform administration.';
+            destinationArgs = 'Your clinic account has been suspended by platform administration.';
           }
         } catch (_) {}
       }
@@ -266,11 +272,15 @@ class AuthService {
         clinicName: (clinicName != null && clinicName.isNotEmpty)
             ? clinicName
             : fullName,
-        contactName: fullName,
+        contactName: meta['contact_person']?.toString().trim().isNotEmpty == true
+            ? meta['contact_person'].toString().trim()
+            : fullName,
         phone: phone ?? '',
         address: address,
         city: city,
         clinicType: meta['clinic_type']?.toString(),
+        licenseNumber: (meta['registration_number'] ?? meta['license_number'])?.toString(),
+        specialties: meta['specialties']?.toString(),
         about: meta['description']?.toString(),
         latitude: (meta['latitude'] as num?)?.toDouble(),
         longitude: (meta['longitude'] as num?)?.toDouble(),
@@ -299,7 +309,8 @@ class AuthService {
       final cleanEmail = normalizeEmail(email);
       final cleanFullName = fullName.trim();
       final cleanPhone = phone.trim();
-      final effectiveAddress = (locationSummary != null && locationSummary.trim().isNotEmpty)
+      final effectiveAddress =
+          (locationSummary != null && locationSummary.trim().isNotEmpty)
           ? locationSummary.trim()
           : address?.trim();
 
@@ -383,10 +394,12 @@ class AuthService {
       if (phone.trim().isNotEmpty) 'phone': phone.trim(),
       'date_of_birth': ?dobStr,
       if (gender != null && gender.trim().isNotEmpty) 'gender': gender.trim(),
-      if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
+      if (address != null && address.trim().isNotEmpty)
+        'address': address.trim(),
       if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
       if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-      if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
+      if (pincode != null && pincode.trim().isNotEmpty)
+        'pincode': pincode.trim(),
     };
 
     try {
@@ -435,7 +448,8 @@ class AuthService {
       final cleanClinic = clinicName.trim();
       final cleanContact = contactName.trim();
       final cleanPhone = phone.trim();
-      final effectiveAddress = (locationSummary != null &&
+      final effectiveAddress =
+          (locationSummary != null &&
               locationSummary.trim().isNotEmpty &&
               (address == null || address.trim().isEmpty))
           ? locationSummary.trim()
@@ -457,12 +471,17 @@ class AuthService {
         password,
         data: {
           'full_name': cleanContact,
+          'contact_person': cleanContact,
           'clinic_name': cleanClinic,
           'role': 'clinic',
           if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
           if (effectiveAddress != null && effectiveAddress.isNotEmpty)
             'address': effectiveAddress,
+          if (licenseNumber != null && licenseNumber.trim().isNotEmpty)
+            'registration_number': licenseNumber.trim(),
+          if (specialties != null && specialties.trim().isNotEmpty)
+            'specialties': specialties.trim(),
           if (clinicType != null && clinicType.trim().isNotEmpty)
             'clinic_type': clinicType.trim(),
           if (combinedDescription.isNotEmpty)
@@ -492,6 +511,8 @@ class AuthService {
           state: state,
           pincode: pincode,
           clinicType: clinicType,
+          licenseNumber: licenseNumber,
+          specialties: specialties,
           about: combinedDescription,
           latitude: latitude,
           longitude: longitude,
@@ -510,6 +531,11 @@ class AuthService {
       );
     } on AuthException catch (e) {
       return AuthResult(success: false, error: friendlyAuthError(e));
+    } on PostgrestException catch (e) {
+      return AuthResult(
+        success: false,
+        error: 'Failed to save clinic profile: ${e.message}',
+      );
     } catch (e) {
       return AuthResult(success: false, error: e.toString());
     }
@@ -526,48 +552,65 @@ class AuthService {
     String? state,
     String? pincode,
     String? clinicType,
+    String? licenseNumber,
+    String? specialties,
     String? about,
     double? latitude,
     double? longitude,
   }) async {
+    final cleanContact = contactName.trim();
+    final cleanClinic = clinicName.trim();
+    final cleanPhone = phone.trim();
+
+    final profilePayload = <String, dynamic>{
+      'id': userId,
+      'full_name': cleanContact,
+      'email': email,
+      'role': 'clinic',
+      'clinic_name': cleanClinic,
+      'status': 'pending',
+      if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
+      if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+      if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
+      if (pincode != null && pincode.trim().isNotEmpty)
+        'pincode': pincode.trim(),
+    };
+
     try {
+      await _client.from('profiles').upsert(profilePayload);
+    } on PostgrestException catch (_) {
+      // Fallback if optional profile columns aren't present on an older schema
       await _client.from('profiles').upsert({
         'id': userId,
-        'full_name': contactName.trim(),
+        'full_name': cleanContact,
         'email': email,
         'role': 'clinic',
-        'clinic_name': clinicName.trim(),
-        'status': 'active',
-        if (phone.trim().isNotEmpty) 'phone': phone.trim(),
-        if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
-        if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-        if (pincode != null && pincode.trim().isNotEmpty)
-          'pincode': pincode.trim(),
+        'clinic_name': cleanClinic,
+        'status': 'pending',
+        if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
       });
-    } catch (_) {
-      try {
-        await _client.from('profiles').upsert({
-          'id': userId,
-          'full_name': contactName.trim(),
-          'email': email,
-          'role': 'clinic',
-          'clinic_name': clinicName.trim(),
-          'status': 'active',
-          if (phone.trim().isNotEmpty) 'phone': phone.trim(),
-        });
-      } catch (_) {}
     }
 
     final clinicPayload = <String, dynamic>{
       'id': userId,
-      'name': clinicName.trim(),
+      'owner_id': userId,
+      'user_id': userId,
+      'name': cleanClinic,
+      'contact_person': cleanContact,
       'email': email,
-      'phone': phone.trim(),
+      'phone': cleanPhone,
       'status': 'pending',
-      if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
+      'is_approved': false,
+      if (address != null && address.trim().isNotEmpty)
+        'address': address.trim(),
       if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
       if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-      if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
+      if (pincode != null && pincode.trim().isNotEmpty)
+        'pincode': pincode.trim(),
+      if (licenseNumber != null && licenseNumber.trim().isNotEmpty)
+        'registration_number': licenseNumber.trim(),
+      if (specialties != null && specialties.trim().isNotEmpty)
+        'specialties': specialties.trim(),
       if (clinicType != null && clinicType.trim().isNotEmpty)
         'clinic_type': clinicType.trim(),
       if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
@@ -577,22 +620,30 @@ class AuthService {
 
     try {
       await _client.from('clinics').upsert(clinicPayload);
+    } on PostgrestException catch (_) {
+      // Fallback if newer optional columns haven't been pushed yet, still surfacing any real RLS/DB error
+      await _client.from('clinics').upsert({
+        'id': userId,
+        'name': cleanClinic,
+        'email': email,
+        'phone': cleanPhone,
+        'status': 'pending',
+        if (address != null && address.trim().isNotEmpty)
+          'address': address.trim(),
+        if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+        if (clinicType != null && clinicType.trim().isNotEmpty)
+          'clinic_type': clinicType.trim(),
+        if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
+        'latitude': ?latitude,
+        'longitude': ?longitude,
+      });
+    }
+
+    // Best-effort notification insert for platform_admin accounts (primary trigger also handles this atomically)
+    try {
+      await _client.rpc('careflow_notify_pending_clinic', params: {'p_clinic_id': userId});
     } catch (_) {
-      try {
-        await _client.from('clinics').upsert({
-          'id': userId,
-          'name': clinicName.trim(),
-          'email': email,
-          'phone': phone.trim(),
-          'status': 'pending',
-          if (address != null && address.trim().isNotEmpty)
-            'address': address.trim(),
-          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
-          if (clinicType != null && clinicType.trim().isNotEmpty)
-            'clinic_type': clinicType.trim(),
-          if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
-        });
-      } catch (_) {}
+      // Non-fatal: PostgreSQL AFTER INSERT trigger already inserts notifications under SECURITY DEFINER
     }
   }
 
@@ -601,11 +652,16 @@ class AuthService {
     try {
       final clinic = await _client
           .from('clinics')
-          .select('status')
+          .select('status, is_approved')
           .eq('id', userId)
           .maybeSingle();
-      final status = clinic?['status']?.toString().trim().toLowerCase();
-      if (status != null && status.isNotEmpty) return status;
+      if (clinic != null) {
+        final status = clinic['status']?.toString().trim().toLowerCase();
+        if (clinic['is_approved'] == true || status == 'approved') {
+          return 'approved';
+        }
+        if (status != null && status.isNotEmpty) return status;
+      }
     } catch (_) {}
     return 'pending';
   }
@@ -618,7 +674,10 @@ class AuthService {
           .select('approval_status')
           .eq('id', userId)
           .maybeSingle();
-      final docStatus = doc?['approval_status']?.toString().trim().toLowerCase();
+      final docStatus = doc?['approval_status']
+          ?.toString()
+          .trim()
+          .toLowerCase();
       if (docStatus != null && docStatus.isNotEmpty) {
         if (docStatus == 'active') return 'approved';
         return docStatus;
