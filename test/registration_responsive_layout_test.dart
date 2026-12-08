@@ -3,163 +3,101 @@ import 'package:careflow/screens/auth/login_screen.dart';
 import 'package:careflow/screens/auth/patient_registration_screen.dart';
 import 'package:careflow/screens/auth/platform_admin_login_screen.dart';
 import 'package:careflow/screens/auth/role_selection_screen.dart';
+import 'package:careflow/screens/clinic/doctors/add_doctor_screen.dart';
 import 'package:careflow/screens/doctor/profile/doctor_profile_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  group('Patient Registration Responsive Layout Tests', () {
-    testWidgets('Renders simplified form + Use Current Location on 360x800 mobile without overflow', (tester) async {
-      tester.view.physicalSize = const Size(360, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
+  group('Centered Window Responsive Layout Tests (360x800 & 1280x800)', () {
+    for (final size in [const Size(360, 800), const Size(1280, 800)]) {
+      final label = '${size.width.toInt()}x${size.height.toInt()}';
+
+      testWidgets('PatientRegistrationScreen renders clean centered card at $label', (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        await tester.pumpWidget(const MaterialApp(home: PatientRegistrationScreen()));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Create Patient Account'), findsWidgets);
+        expect(find.byKey(const Key('patient_name_field')), findsOneWidget);
+        expect(find.byKey(const Key('patient_email_field')), findsOneWidget);
+        expect(find.byKey(const Key('patient_phone_field')), findsOneWidget);
+        expect(find.byKey(const Key('patient_city_field')), findsOneWidget);
+        expect(find.byKey(const Key('patient_use_location_button')), findsOneWidget);
+        expect(find.byKey(const Key('patient_password_field')), findsOneWidget);
+        expect(find.byKey(const Key('patient_confirm_password_field')), findsOneWidget);
+        expect(find.byKey(const Key('submit_patient_registration_button')), findsOneWidget);
+
+        if (size.width >= 1000) {
+          final cardRect = tester.getRect(find.byType(Card).first);
+          expect(cardRect.width, lessThanOrEqualTo(460.0));
+        }
       });
 
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: PatientRegistrationScreen(),
-        ),
-      );
-      await tester.pumpAndSettle();
+      testWidgets('ClinicRegistrationScreen renders clean centered card at $label', (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
-      expect(find.text('1. Account Details'), findsOneWidget);
-      expect(find.text('2. Location (Optional)'), findsOneWidget);
+        await tester.pumpWidget(const MaterialApp(home: ClinicRegistrationScreen()));
+        await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('patient_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_email_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_phone_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_city_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_password_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_confirm_password_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_use_location_button')), findsOneWidget);
-      expect(find.text('Use Current Location'), findsOneWidget);
-      expect(find.byKey(const Key('submit_patient_registration_button')), findsOneWidget);
+        expect(find.text('Register Your Clinic'), findsOneWidget);
+        expect(find.byKey(const Key('clinic_name_field')), findsOneWidget);
+        expect(find.byKey(const Key('contact_name_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_email_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_phone_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_license_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_specialties_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_city_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_use_location_button')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_password_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_confirm_password_field')), findsOneWidget);
+        expect(find.byKey(const Key('submit_clinic_registration_button')), findsOneWidget);
 
-      // Legacy bulky fields are removed
-      expect(find.byKey(const Key('patient_dob_field')), findsNothing);
-      expect(find.byKey(const Key('patient_pincode_field')), findsNothing);
-    });
-
-    testWidgets('Renders simplified form in row-wise arrangement on wide screens (800x1000)', (tester) async {
-      tester.view.physicalSize = const Size(800, 1000);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
+        if (size.width >= 1000) {
+          final cardRect = tester.getRect(find.byType(Card).first);
+          expect(cardRect.width, lessThanOrEqualTo(460.0));
+        }
       });
 
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: PatientRegistrationScreen(),
-        ),
-      );
-      await tester.pumpAndSettle();
+      testWidgets('AddDoctorScreen renders clean centered card at $label', (tester) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
 
-      // Row 1: Full Name and Email Address are horizontally aligned
-      final nameTop = tester.getTopLeft(find.byKey(const Key('patient_name_field'))).dy;
-      final emailTop = tester.getTopLeft(find.byKey(const Key('patient_email_field'))).dy;
-      expect((nameTop - emailTop).abs(), lessThan(4.0));
+        await tester.pumpWidget(
+          const MaterialApp(home: AddDoctorScreen(isClinicApprovedForTesting: true)),
+        );
+        await tester.pumpAndSettle();
 
-      // Row 2: Phone Number and City are horizontally aligned
-      final phoneTop = tester.getTopLeft(find.byKey(const Key('patient_phone_field'))).dy;
-      final cityTop = tester.getTopLeft(find.byKey(const Key('patient_city_field'))).dy;
-      expect((phoneTop - cityTop).abs(), lessThan(4.0));
+        expect(find.text('Add Doctor'), findsOneWidget);
+        expect(find.byKey(const Key('doctor_name_field')), findsOneWidget);
+        expect(find.byKey(const Key('doctor_specialization_field')), findsOneWidget);
+        expect(find.byKey(const Key('doctor_email_field')), findsOneWidget);
+        expect(find.byKey(const Key('doctor_phone_field')), findsOneWidget);
+        expect(find.byKey(const Key('doctor_password_field')), findsOneWidget);
+        expect(find.byKey(const Key('create_doctor_submit_button')), findsOneWidget);
 
-      // Row 3: Password and Confirm Password are horizontally aligned
-      final pwdTop = tester.getTopLeft(find.byKey(const Key('patient_password_field'))).dy;
-      final confirmTop = tester.getTopLeft(find.byKey(const Key('patient_confirm_password_field'))).dy;
-      expect((pwdTop - confirmTop).abs(), lessThan(4.0));
-
-      // Location capture box appears cleanly below Password row
-      final locationTop = tester.getTopLeft(find.byKey(const Key('patient_use_location_button'))).dy;
-      expect(locationTop, greaterThan(pwdTop));
-    });
-  });
-
-  group('Clinic Registration Responsive Layout Tests', () {
-    testWidgets('Renders structured clinic fields + Use Current Location on 360x800 mobile without overflow', (tester) async {
-      tester.view.physicalSize = const Size(360, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
+        if (size.width >= 1000) {
+          final cardRect = tester.getRect(find.byType(Card).first);
+          expect(cardRect.width, lessThanOrEqualTo(460.0));
+        }
       });
 
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: ClinicRegistrationScreen(),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('1. Clinic Details'), findsOneWidget);
-      expect(find.text('2. Authorized Account Contact'), findsOneWidget);
-
-      expect(find.byKey(const Key('clinic_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_type_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_license_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_hours_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_specialties_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_city_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_address_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_use_location_button')), findsOneWidget);
-      expect(find.byKey(const Key('contact_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_email_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_phone_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_password_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_confirm_password_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_about_field')), findsOneWidget);
-
-      expect(find.textContaining('PENDING status'), findsOneWidget);
-      expect(find.byKey(const Key('submit_clinic_registration_button')), findsOneWidget);
-    });
-
-    testWidgets('Renders structured clinic fields in row-wise arrangement on wide screens (800x1100)', (tester) async {
-      tester.view.physicalSize = const Size(800, 1100);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(() {
-        tester.view.resetPhysicalSize();
-        tester.view.resetDevicePixelRatio();
-      });
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: ClinicRegistrationScreen(),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Row 1: Clinic Name and Clinic Type
-      final clinicNameTop = tester.getTopLeft(find.byKey(const Key('clinic_name_field'))).dy;
-      final clinicTypeTop = tester.getTopLeft(find.byKey(const Key('clinic_type_field'))).dy;
-      expect((clinicNameTop - clinicTypeTop).abs(), lessThan(4.0));
-
-      // Row 2: License Number and Operating Hours
-      final licenseTop = tester.getTopLeft(find.byKey(const Key('clinic_license_field'))).dy;
-      final hoursTop = tester.getTopLeft(find.byKey(const Key('clinic_hours_field'))).dy;
-      expect((licenseTop - hoursTop).abs(), lessThan(4.0));
-
-      // Row 3: Specialties and City
-      final specsTop = tester.getTopLeft(find.byKey(const Key('clinic_specialties_field'))).dy;
-      final cityTop = tester.getTopLeft(find.byKey(const Key('clinic_city_field'))).dy;
-      expect((specsTop - cityTop).abs(), lessThan(4.0));
-
-      // Row 4: Street Address below Row 3
-      final addrTop = tester.getTopLeft(find.byKey(const Key('clinic_address_field'))).dy;
-      expect(addrTop, greaterThan(cityTop));
-
-      // Section 2 Contact Row: Contact Name and Clinic Email aligned
-      final contactTop = tester.getTopLeft(find.byKey(const Key('contact_name_field'))).dy;
-      final emailTop = tester.getTopLeft(find.byKey(const Key('clinic_email_field'))).dy;
-      expect((contactTop - emailTop).abs(), lessThan(4.0));
-    });
-  });
-
-  group('Auth & Doctor Profile Mobile/Web Viewport Checks', () {
-    for (final size in [const Size(360, 800), const Size(1200, 900)]) {
-      testWidgets('RoleSelectionScreen & LoginScreen render cleanly at ${size.width.toInt()}x${size.height.toInt()}', (tester) async {
+      testWidgets('RoleSelection, Login & PlatformAdminLogin render cleanly at $label', (tester) async {
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1.0;
         addTearDown(() {

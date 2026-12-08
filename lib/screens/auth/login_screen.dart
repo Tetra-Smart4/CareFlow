@@ -63,18 +63,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   String get _roleDescription {
-    switch (_selectedRole) {
-      case LoginRole.patient:
-        return 'Access your appointments, medical records and health information.';
-      case LoginRole.doctor:
-        return 'Manage appointments, patients and consultations.';
-      case LoginRole.clinic:
-        return 'Manage your clinic, doctors, patients and daily operations.';
-      case LoginRole.family:
-        return 'Monitor authorized family medication adherence and alerts.';
-      case LoginRole.staff:
-        return 'Manage check-ins, front desk operations, and patient queue.';
-    }
+    return 'Sign in to continue to your CareFlow account.';
   }
 
   String get _loginButtonText {
@@ -297,9 +286,11 @@ class _LoginScreenState extends State<LoginScreen> {
 
                           Text(
                             _roleDescription,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 14,
-                              height: 1.5,
+                              fontSize: 13.5,
+                              height: 1.4,
                               color: textSecondary,
                             ),
                           ),
@@ -408,7 +399,7 @@ class _LoginScreenState extends State<LoginScreen> {
                               AutofillHints.email,
                             ],
                             decoration: _inputDecoration(
-                              hintText: 'Enter your email',
+                              hintText: 'e.g., aarav.sharma@gmail.com',
                               prefixIcon:
                                   Icons.email_outlined,
                               primaryBlue: primaryBlue,
@@ -463,7 +454,7 @@ class _LoginScreenState extends State<LoginScreen> {
                             },
                             decoration: _inputDecoration(
                               hintText:
-                                  'Enter your password',
+                                  'e.g., Min. 6 characters',
                               prefixIcon:
                                   Icons.lock_outline,
                               primaryBlue: primaryBlue,

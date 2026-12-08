@@ -27,8 +27,8 @@ void main() {
       expect(find.text('Create Doctor Account'), findsNothing);
     });
 
-    testWidgets('Renders all required initial doctor fields & clinic-set password guidance', (tester) async {
-      tester.view.physicalSize = const Size(1200, 2000);
+    testWidgets('Renders simplified 5 doctor fields, hints & clinic-set password guidance', (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
 
@@ -39,24 +39,33 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Form fields
-      expect(find.text('Doctor Full Name *'), findsOneWidget);
-      expect(find.text('Doctor Login Email *'), findsOneWidget);
-      expect(find.text('Initial Login Password *'), findsOneWidget);
-      expect(find.text('Contact Phone'), findsOneWidget);
-      expect(find.text('Specialization *'), findsOneWidget);
-      expect(find.text('Qualification'), findsOneWidget);
-      expect(find.text('Medical Council Registration Number'), findsOneWidget);
-      expect(find.text('Years of Experience'), findsOneWidget);
-      expect(find.text('Initial Consultation Fee (₹)'), findsOneWidget);
+      // Simplified 5 fields
+      expect(find.text('Doctor Full Name'), findsOneWidget);
+      expect(find.text('Specialization'), findsOneWidget);
+      expect(find.text('Email Address'), findsOneWidget);
+      expect(find.text('Phone Number'), findsOneWidget);
+      expect(find.text('Initial Password'), findsOneWidget);
+
+      // Clear everyday hints
+      expect(find.text('e.g., Dr. Rohan Verma'), findsOneWidget);
+      expect(find.text('e.g., General Medicine'), findsOneWidget);
+      expect(find.text('e.g., dr.rohan@clinic.in'), findsOneWidget);
+      expect(find.text('e.g., 91234 56789'), findsOneWidget);
+      expect(find.text('e.g., Welcome@123'), findsOneWidget);
+
+      // Extra unnecessary fields removed
+      expect(find.text('Qualification'), findsNothing);
+      expect(find.text('Medical Council Registration Number'), findsNothing);
+      expect(find.text('Years of Experience'), findsNothing);
+      expect(find.text('Initial Consultation Fee (₹)'), findsNothing);
 
       // Platform Admin approval & password guidance
       expect(find.textContaining('pending until approved by the Platform Admin'), findsOneWidget);
-      expect(find.text('Create Doctor Account'), findsWidgets);
+      expect(find.text('Create Doctor Account'), findsOneWidget);
     });
 
     testWidgets('Validates required fields on submission', (tester) async {
-      tester.view.physicalSize = const Size(1200, 2000);
+      tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
 
@@ -74,8 +83,10 @@ void main() {
 
       await tester.ensureVisible(find.text('Doctor full name is required'));
       expect(find.text('Doctor full name is required'), findsOneWidget);
-      expect(find.text('Email is required'), findsOneWidget);
       expect(find.text('Specialization is required'), findsOneWidget);
+      expect(find.text('Email is required'), findsOneWidget);
+      expect(find.text('Phone number is required'), findsOneWidget);
+      expect(find.text('Initial password is required'), findsOneWidget);
     });
   });
 

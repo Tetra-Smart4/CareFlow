@@ -109,7 +109,7 @@ class _PlatformAdminLoginScreenState extends State<PlatformAdminLoginScreen> {
           child: SingleChildScrollView(
             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 440),
+              constraints: const BoxConstraints(maxWidth: 460),
               child: Card(
                 elevation: 0,
                 color: Colors.white,
@@ -165,6 +165,7 @@ class _PlatformAdminLoginScreenState extends State<PlatformAdminLoginScreen> {
                           keyboardType: TextInputType.emailAddress,
                           decoration: const InputDecoration(
                             labelText: 'Administrator Email',
+                            hintText: 'e.g., admin@careflow.in',
                             prefixIcon: Icon(Icons.email_outlined),
                             border: OutlineInputBorder(),
                           ),

@@ -3,6 +3,7 @@ import 'package:careflow/repositories/auth_repository.dart';
 import 'package:careflow/screens/auth/clinic_registration_screen.dart';
 import 'package:careflow/screens/auth/login_screen.dart';
 import 'package:careflow/screens/auth/patient_registration_screen.dart';
+import 'package:careflow/screens/auth/register_screen.dart';
 import 'package:careflow/screens/auth/role_selection_screen.dart';
 import 'package:careflow/screens/patient/emergency/emergency_contact_screen.dart';
 import 'package:careflow/services/auth_service.dart';
@@ -70,7 +71,6 @@ void main() {
       expect(find.text('Register as Patient'), findsOneWidget);
       expect(find.text('Register as Clinic'), findsOneWidget);
 
-      // Must NOT show unauthorized public registration options
       expect(find.text('Register as Doctor'), findsNothing);
       expect(find.text('Register as Admin'), findsNothing);
       expect(find.text('Platform Admin'), findsNothing);
@@ -78,7 +78,7 @@ void main() {
   });
 
   group('Login Screen Validation & Fields', () {
-    testWidgets('Has role tabs, email, password, show password toggle, forgot password', (tester) async {
+    testWidgets('Has role tabs, email, password, hints, show password toggle, forgot password', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: LoginScreen(),
@@ -89,6 +89,8 @@ void main() {
       expect(find.byKey(const Key('email_field')), findsOneWidget);
       expect(find.byKey(const Key('password_field')), findsOneWidget);
       expect(find.byKey(const Key('submit_login_button')), findsOneWidget);
+      expect(find.text('e.g., aarav.sharma@gmail.com'), findsOneWidget);
+      expect(find.text('e.g., Min. 6 characters'), findsOneWidget);
       expect(find.text('Forgot password?'), findsOneWidget);
       expect(find.text('Patient'), findsOneWidget);
       expect(find.text('Doctor'), findsOneWidget);
@@ -114,7 +116,7 @@ void main() {
   });
 
   group('Simplified Patient Registration Form', () {
-    testWidgets('Collects minimal fields + Use Current Location and excludes medical questions', (tester) async {
+    testWidgets('Collects ONLY essential fields + Use Current Location and excludes clutter', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: PatientRegistrationScreen(),
@@ -122,8 +124,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('1. Account Details'), findsOneWidget);
-      expect(find.text('2. Location (Optional)'), findsOneWidget);
+      expect(find.text('Create Patient Account'), findsWidgets);
       expect(find.byKey(const Key('patient_name_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_email_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_phone_field')), findsOneWidget);
@@ -132,15 +133,28 @@ void main() {
       expect(find.byKey(const Key('patient_confirm_password_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_use_location_button')), findsOneWidget);
 
-      expect(find.text('Emergency Contact Name'), findsNothing);
+      expect(find.text('e.g., Aarav Sharma'), findsOneWidget);
+      expect(find.text('e.g., aarav.sharma@gmail.com'), findsOneWidget);
+      expect(find.text('e.g., 98765 43210'), findsOneWidget);
+      expect(find.text('e.g., Hyderabad'), findsOneWidget);
+      expect(find.text('e.g., Min. 6 characters'), findsOneWidget);
+      expect(find.text('e.g., Re-enter password'), findsOneWidget);
+
       expect(find.text('Medical History'), findsNothing);
-      expect(find.text('Diagnosis'), findsNothing);
-      expect(find.text('Prescription'), findsNothing);
+      expect(find.byKey(const Key('patient_dob_field')), findsNothing);
+      expect(find.byKey(const Key('patient_pincode_field')), findsNothing);
+    });
+
+    testWidgets('RegisterScreen delegates cleanly to PatientRegistrationScreen', (tester) async {
+      await tester.pumpWidget(const MaterialApp(home: RegisterScreen()));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('patient_name_field')), findsOneWidget);
+      expect(find.byKey(const Key('patient_use_location_button')), findsOneWidget);
     });
   });
 
-  group('Clinic Registration Form', () {
-    testWidgets('Collects clinic license, hours, specialties, contact person, location & pending notice', (tester) async {
+  group('Simplified Clinic Registration Form', () {
+    testWidgets('Collects 9 simple clinic fields, hints, location & pending notice', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: ClinicRegistrationScreen(),
@@ -148,25 +162,32 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('1. Clinic Details'), findsOneWidget);
+      expect(find.text('Register Your Clinic'), findsOneWidget);
       expect(find.byKey(const Key('clinic_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_type_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_license_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_hours_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_specialties_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_city_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_address_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_use_location_button')), findsOneWidget);
-
-      expect(find.text('2. Authorized Account Contact'), findsOneWidget);
       expect(find.byKey(const Key('contact_name_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_email_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_phone_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_about_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_license_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_specialties_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_city_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_use_location_button')), findsOneWidget);
       expect(find.byKey(const Key('clinic_password_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_confirm_password_field')), findsOneWidget);
 
-      expect(find.textContaining('PENDING status'), findsOneWidget);
+      expect(find.text('e.g., Apollo Care Clinic'), findsOneWidget);
+      expect(find.text('e.g., Dr. Priya Nair'), findsOneWidget);
+      expect(find.text('e.g., contact@apollocare.in'), findsOneWidget);
+      expect(find.text('e.g., 98480 12345'), findsOneWidget);
+      expect(find.text('e.g., TS-MED-2026-1042'), findsOneWidget);
+      expect(find.text('e.g., General Physician, Pediatrics'), findsOneWidget);
+      expect(find.text('e.g., Banjara Hills, Hyderabad'), findsOneWidget);
+
+      // Extra unnecessary fields removed
+      expect(find.byKey(const Key('clinic_about_field')), findsNothing);
+      expect(find.byKey(const Key('clinic_hours_field')), findsNothing);
+      expect(find.byKey(const Key('clinic_type_field')), findsNothing);
+
+      expect(find.textContaining('PENDING'), findsOneWidget);
     });
   });
 

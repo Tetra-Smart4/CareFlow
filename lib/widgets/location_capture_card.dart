@@ -20,7 +20,7 @@ class LocationCaptureCard extends StatelessWidget {
     this.accentColor = ColorTokens.primaryBlue,
     required this.onUseCurrentLocation,
     this.onClear,
-    this.helperText = 'Automatically attach your current coordinates without typing full address lines.',
+    this.helperText = 'Tap to automatically fill your current location.',
   });
 
   @override
@@ -42,67 +42,65 @@ class LocationCaptureCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            alignment: WrapAlignment.spaceBetween,
+          Row(
             children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    hasLocation
-                        ? Icons.my_location_rounded
-                        : Icons.location_searching_rounded,
-                    size: 18,
-                    color: accentColor,
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    hasLocation ? 'Location Captured' : 'Current Location',
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      color: ColorTokens.darkNavy,
-                    ),
-                  ),
-                ],
+              Icon(
+                hasLocation
+                    ? Icons.my_location_rounded
+                    : Icons.location_searching_rounded,
+                size: 18,
+                color: accentColor,
               ),
-              OutlinedButton.icon(
-                key: buttonKey,
-                onPressed: isCapturing ? null : onUseCurrentLocation,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: accentColor,
-                  side: BorderSide(color: accentColor.withValues(alpha: 0.5)),
-                  backgroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
-                  ),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                icon: isCapturing
-                    ? SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          valueColor: AlwaysStoppedAnimation<Color>(accentColor),
-                        ),
-                      )
-                    : const Icon(Icons.my_location_rounded, size: 17),
-                label: Text(
-                  isCapturing ? 'Detecting...' : 'Use Current Location',
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  hasLocation ? 'Location Captured' : 'Current Location',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                    fontSize: 13,
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w700,
+                    color: ColorTokens.darkNavy,
                   ),
                 ),
               ),
             ],
+          ),
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            key: buttonKey,
+            onPressed: isCapturing ? null : onUseCurrentLocation,
+            style: OutlinedButton.styleFrom(
+              foregroundColor: accentColor,
+              side: BorderSide(color: accentColor.withValues(alpha: 0.5)),
+              backgroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 12,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            icon: isCapturing
+                ? SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+                    ),
+                  )
+                : const Icon(Icons.my_location_rounded, size: 17),
+            label: Text(
+              isCapturing ? 'Detecting location...' : 'Use Current Location',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
           ),
           const SizedBox(height: 8),
           if (hasLocation)
