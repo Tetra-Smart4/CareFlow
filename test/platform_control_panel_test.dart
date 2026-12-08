@@ -1,5 +1,8 @@
+import 'package:careflow/core/routing/app_router.dart';
 import 'package:careflow/screens/admin/platform/platform_admin_dashboard.dart';
 import 'package:careflow/screens/auth/login_screen.dart';
+import 'package:careflow/screens/auth/platform_admin_login_screen.dart';
+import 'package:careflow/screens/auth/role_selection_screen.dart';
 import 'package:careflow/screens/patient/dashboard/patient_dashboard.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -84,6 +87,48 @@ void main() {
       expect(find.text('Current Care Status & Health Overview'), findsOneWidget);
       expect(find.text('Medications'), findsOneWidget);
       expect(find.text('Emergency Contacts'), findsOneWidget);
+    });
+
+    testWidgets('Public RoleSelectionScreen hides all Platform Admin entry points', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: RoleSelectionScreen(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('Platform Admin'), findsNothing);
+      expect(find.textContaining('Control Panel'), findsNothing);
+      expect(find.text('Patient'), findsOneWidget);
+      expect(find.text('Doctor'), findsOneWidget);
+      expect(find.text('Clinic'), findsOneWidget);
+    });
+
+    testWidgets('PlatformAdminLoginScreen renders restricted administrator portal without registration links', (tester) async {
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: PlatformAdminLoginScreen(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('CareFlow Platform Control'), findsOneWidget);
+      expect(find.text('Sign In to Control Panel'), findsOneWidget);
+      expect(find.text('Register as Patient'), findsNothing);
+      expect(find.text('Register as Clinic'), findsNothing);
+    });
+
+    testWidgets('Direct navigation to /admin/platform without platform_admin session is blocked and redirected', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          initialRoute: '/admin/platform',
+          routes: AppRouter.routes,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PlatformAdminDashboard), findsNothing);
+      expect(find.byType(RoleSelectionScreen), findsOneWidget);
     });
   });
 }

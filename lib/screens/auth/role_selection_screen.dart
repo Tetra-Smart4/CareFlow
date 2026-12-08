@@ -31,7 +31,7 @@ class RoleSelectionScreen extends StatelessWidget {
               maxWidth: 520,
             ),
 
-            child: ListView(
+            child: SingleChildScrollView(
               padding: const EdgeInsets.fromLTRB(
                 24,
                 45,
@@ -39,7 +39,9 @@ class RoleSelectionScreen extends StatelessWidget {
                 30,
               ),
 
-              children: [
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
                 // ------------------------------------------------
                 // CareFlow logo
                 // ------------------------------------------------
@@ -205,56 +207,79 @@ class RoleSelectionScreen extends StatelessWidget {
                   height: 12,
                 ),
 
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () {
-                          Navigator.pushNamed(
-                            context,
-                            '/auth/register-patient',
-                          );
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: primaryBlue,
-                          side: const BorderSide(color: border),
-                          backgroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final patientBtn = OutlinedButton(
+                      onPressed: () {
+                        Navigator.pushNamed(
+                          context,
+                          '/auth/register-patient',
+                        );
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: primaryBlue,
+                        side: const BorderSide(color: border),
+                        backgroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 14,
                         ),
-                        child: const Text(
-                          'Register as Patient',
-                          style: TextStyle(fontWeight: FontWeight.w700),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () {
-                          Navigator.pushNamed(
-                            context,
-                            '/auth/register-clinic',
-                          );
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: const Color(0xFF0D9488),
-                          side: const BorderSide(color: border),
-                          backgroundColor: Colors.white,
-                          padding: const EdgeInsets.symmetric(vertical: 14),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(14),
-                          ),
+                      child: const Text(
+                        'Register as Patient',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    );
+
+                    final clinicBtn = OutlinedButton(
+                      onPressed: () {
+                        Navigator.pushNamed(
+                          context,
+                          '/auth/register-clinic',
+                        );
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF0D9488),
+                        side: const BorderSide(color: border),
+                        backgroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 14,
                         ),
-                        child: const Text(
-                          'Register as Clinic',
-                          style: TextStyle(fontWeight: FontWeight.w700),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
                         ),
                       ),
-                    ),
-                  ],
+                      child: const Text(
+                        'Register as Clinic',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    );
+
+                    if (constraints.maxWidth < 330) {
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          patientBtn,
+                          const SizedBox(height: 10),
+                          clinicBtn,
+                        ],
+                      );
+                    }
+
+                    return Row(
+                      children: [
+                        Expanded(child: patientBtn),
+                        const SizedBox(width: 12),
+                        Expanded(child: clinicBtn),
+                      ],
+                    );
+                  },
                 ),
 
                 const SizedBox(
@@ -281,13 +306,14 @@ class RoleSelectionScreen extends StatelessWidget {
                       width: 7,
                     ),
 
-                    Text(
-                      'Secure healthcare access',
-
-                      style: const TextStyle(
-                        fontSize: 12,
-
-                        color: textGrey,
+                    const Flexible(
+                      child: Text(
+                        'Secure healthcare access',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: textGrey,
+                        ),
                       ),
                     ),
                   ],
@@ -311,6 +337,7 @@ class RoleSelectionScreen extends StatelessWidget {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ),

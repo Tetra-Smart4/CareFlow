@@ -1,15 +1,59 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:careflow/screens/auth/role_selection_screen.dart';
+import 'package:careflow/models/emergency_contact.dart';
+import 'package:careflow/repositories/auth_repository.dart';
+import 'package:careflow/screens/auth/clinic_registration_screen.dart';
 import 'package:careflow/screens/auth/login_screen.dart';
 import 'package:careflow/screens/auth/patient_registration_screen.dart';
-import 'package:careflow/screens/auth/clinic_registration_screen.dart';
+import 'package:careflow/screens/auth/role_selection_screen.dart';
 import 'package:careflow/screens/patient/emergency/emergency_contact_screen.dart';
-import 'package:careflow/models/emergency_contact.dart';
+import 'package:careflow/services/auth_service.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 void main() {
-  group('Section 2: Final Public Authentication Screen', () {
-    testWidgets('Displays brand header, LOGIN button, and exactly 2 public registration options', (tester) async {
+  group('Auth Normalization & Error Messaging', () {
+    test('normalizeEmail trims whitespace and converts to lowercase consistently', () {
+      expect(
+        AuthService.normalizeEmail('  Doctor.Test@CareFlow.IN  '),
+        'doctor.test@careflow.in',
+      );
+      expect(
+        AuthRepository.normalizeEmail('  CLINIC.ADMIN@Hospital.ORG\n'),
+        'clinic.admin@hospital.org',
+      );
+    });
+
+    test('friendlyAuthError clarifies email confirmation and invalid credentials clearly', () {
+      final unconfirmed = AuthService.friendlyAuthError(
+        const AuthException('Email not confirmed'),
+      );
+      expect(unconfirmed.toLowerCase(), contains('not confirmed'));
+
+      final invalid = AuthService.friendlyAuthError(
+        const AuthException('Invalid login credentials'),
+      );
+      expect(invalid.toLowerCase(), contains('invalid email or password'));
+      expect(invalid.toLowerCase(), contains('invalid login credentials'));
+    });
+
+    test('AuthResult tracks requiresEmailConfirmation clearly', () {
+      const pendingConfirm = AuthResult(
+        success: true,
+        destinationRoute: '/auth/patient-login',
+        requiresEmailConfirmation: true,
+      );
+      expect(pendingConfirm.requiresEmailConfirmation, isTrue);
+
+      const signedIn = AuthResult(
+        success: true,
+        destinationRoute: '/patient/dashboard',
+      );
+      expect(signedIn.requiresEmailConfirmation, isFalse);
+    });
+  });
+
+  group('Public Auth & Role Entry Screen', () {
+    testWidgets('Displays role options and exactly 2 public registration buttons', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: RoleSelectionScreen(),
@@ -17,34 +61,24 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Brand Title and Tagline
-      expect(find.text('CAREFLOW'), findsOneWidget);
-      expect(find.text('Better care begins with better connections.'), findsOneWidget);
+      expect(find.text('Welcome to CareFlow'), findsOneWidget);
+      expect(find.text('Patient'), findsOneWidget);
+      expect(find.text('Doctor'), findsOneWidget);
+      expect(find.text('Clinic'), findsOneWidget);
 
-      // Prominent LOGIN button
-      expect(find.byKey(const Key('login_button')), findsOneWidget);
-      expect(find.text('LOGIN'), findsOneWidget);
-
-      // Section label
       expect(find.text('New to CareFlow?'), findsOneWidget);
-
-      // Exactly 2 public registration options
-      expect(find.byKey(const Key('register_patient_button')), findsOneWidget);
       expect(find.text('Register as Patient'), findsOneWidget);
-
-      expect(find.byKey(const Key('register_clinic_button')), findsOneWidget);
       expect(find.text('Register as Clinic'), findsOneWidget);
 
       // Must NOT show unauthorized public registration options
       expect(find.text('Register as Doctor'), findsNothing);
       expect(find.text('Register as Admin'), findsNothing);
-      expect(find.text('Register as Staff'), findsNothing);
-      expect(find.text('Register as Family'), findsNothing);
+      expect(find.text('Platform Admin'), findsNothing);
     });
   });
 
-  group('Section 24 & 25: Common Login Screen', () {
-    testWidgets('Has email, password, show password toggle, forgot password, and NO role selector', (tester) async {
+  group('Login Screen Validation & Fields', () {
+    testWidgets('Has role tabs, email, password, show password toggle, forgot password', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: LoginScreen(),
@@ -52,18 +86,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Email and password fields
       expect(find.byKey(const Key('email_field')), findsOneWidget);
       expect(find.byKey(const Key('password_field')), findsOneWidget);
       expect(find.byKey(const Key('submit_login_button')), findsOneWidget);
-      expect(find.text('Forgot Password?'), findsOneWidget);
-
-      // Must NOT prompt for role selection during login
-      expect(find.text('Login as Patient'), findsNothing);
-      expect(find.text('Login as Doctor'), findsNothing);
-      expect(find.text('Login as Clinic'), findsNothing);
-      expect(find.text('Login as Admin'), findsNothing);
-      expect(find.text('Select Role'), findsNothing);
+      expect(find.text('Forgot password?'), findsOneWidget);
+      expect(find.text('Patient'), findsOneWidget);
+      expect(find.text('Doctor'), findsOneWidget);
+      expect(find.text('Clinic'), findsOneWidget);
     });
 
     testWidgets('Shows validation errors on empty submission', (tester) async {
@@ -74,16 +103,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('submit_login_button')));
+      final submitBtn = find.byKey(const Key('submit_login_button'));
+      await tester.ensureVisible(submitBtn);
+      await tester.tap(submitBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Please enter your email address.'), findsOneWidget);
-      expect(find.text('Please enter your password.'), findsOneWidget);
+      expect(find.text('Please enter your email'), findsOneWidget);
+      expect(find.text('Please enter your password'), findsOneWidget);
     });
   });
 
-  group('Section 3 & 5: Patient Registration Form', () {
-    testWidgets('Collects account and personal details, and excludes emergency contacts and medical questions', (tester) async {
+  group('Simplified Patient Registration Form', () {
+    testWidgets('Collects minimal fields + Use Current Location and excludes medical questions', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: PatientRegistrationScreen(),
@@ -91,36 +122,25 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Account Details
       expect(find.text('1. Account Details'), findsOneWidget);
+      expect(find.text('2. Location (Optional)'), findsOneWidget);
       expect(find.byKey(const Key('patient_name_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_email_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_phone_field')), findsOneWidget);
+      expect(find.byKey(const Key('patient_city_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_password_field')), findsOneWidget);
       expect(find.byKey(const Key('patient_confirm_password_field')), findsOneWidget);
+      expect(find.byKey(const Key('patient_use_location_button')), findsOneWidget);
 
-      // Personal Details
-      expect(find.text('2. Personal Details'), findsOneWidget);
-      expect(find.byKey(const Key('patient_dob_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_gender_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_address_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_city_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_state_field')), findsOneWidget);
-      expect(find.byKey(const Key('patient_pincode_field')), findsOneWidget);
-
-      // Explicit prohibition: MUST NOT collect emergency contact or medical info during registration
       expect(find.text('Emergency Contact Name'), findsNothing);
-      expect(find.text('Emergency Contact Phone'), findsNothing);
-      expect(find.text('Emergency Contact Relationship'), findsNothing);
       expect(find.text('Medical History'), findsNothing);
-      expect(find.text('Symptoms'), findsNothing);
       expect(find.text('Diagnosis'), findsNothing);
       expect(find.text('Prescription'), findsNothing);
     });
   });
 
-  group('Section 14 & 16: Clinic Registration Form', () {
-    testWidgets('Collects clinic details and authorized contact person, explains pending approval', (tester) async {
+  group('Clinic Registration Form', () {
+    testWidgets('Collects clinic license, hours, specialties, contact person, location & pending notice', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: ClinicRegistrationScreen(),
@@ -128,32 +148,29 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Clinic details
       expect(find.text('1. Clinic Details'), findsOneWidget);
       expect(find.byKey(const Key('clinic_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_email_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_phone_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_type_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_address_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_license_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_hours_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_specialties_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_city_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_state_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_pincode_field')), findsOneWidget);
-      expect(find.byKey(const Key('clinic_about_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_address_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_use_location_button')), findsOneWidget);
 
-      // Authorized contact details
       expect(find.text('2. Authorized Account Contact'), findsOneWidget);
       expect(find.byKey(const Key('contact_name_field')), findsOneWidget);
-      expect(find.byKey(const Key('contact_email_field')), findsOneWidget);
-      expect(find.byKey(const Key('contact_phone_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_email_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_phone_field')), findsOneWidget);
+      expect(find.byKey(const Key('clinic_about_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_password_field')), findsOneWidget);
       expect(find.byKey(const Key('clinic_confirm_password_field')), findsOneWidget);
 
-      // Status notice
       expect(find.textContaining('PENDING status'), findsOneWidget);
     });
   });
 
-  group('Section 9-12: Emergency Contacts Model & Screen', () {
+  group('Emergency Contacts Model & Screen', () {
     test('EmergencyContact model serializes and deserializes properly', () {
       final model = EmergencyContact(
         id: 'ec-123',
@@ -180,7 +197,7 @@ void main() {
       expect(fromJson.relationship, 'Spouse');
     });
 
-    testWidgets('Emergency Contact Screen displays network info and Add Contact action', (tester) async {
+    testWidgets('Emergency Contact Screen displays empty network info and Add Contact action', (tester) async {
       await tester.pumpWidget(
         const MaterialApp(
           home: EmergencyContactScreen(),
@@ -189,8 +206,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Emergency Contacts'), findsOneWidget);
-      expect(find.text('Patient Emergency Network'), findsOneWidget);
-      expect(find.byKey(const Key('add_emergency_contact_button')), findsOneWidget);
+      expect(find.text('No Emergency Contacts'), findsOneWidget);
+      expect(find.text('Add Contact'), findsOneWidget);
     });
   });
 }

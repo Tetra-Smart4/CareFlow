@@ -739,10 +739,14 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
           const SizedBox(width: 8),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _loadData,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: RefreshIndicator(
+              onRefresh: _loadData,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
           children: [
             // Clinic Header
             Row(
@@ -779,9 +783,13 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                         children: [
                           const Icon(Icons.calendar_today_rounded, size: 13, color: ColorTokens.muted),
                           const SizedBox(width: 5),
-                          Text(
-                            _formatCurrentDate(),
-                            style: const TextStyle(fontSize: 12.5, color: ColorTokens.muted, fontWeight: FontWeight.w500),
+                          Expanded(
+                            child: Text(
+                              _formatCurrentDate(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12.5, color: ColorTokens.muted, fontWeight: FontWeight.w500),
+                            ),
                           ),
                         ],
                       ),
@@ -1048,9 +1056,13 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  'Quick Actions',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: ColorTokens.darkNavy),
+                const Expanded(
+                  child: Text(
+                    'Quick Actions',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: ColorTokens.darkNavy),
+                  ),
                 ),
                 TextButton(
                   onPressed: () => widget.onTabSelected(4), // More tab
@@ -1059,71 +1071,78 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
               ],
             ),
             const SizedBox(height: 8),
-            GridView.count(
-              crossAxisCount: 4,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisSpacing: 8,
-              mainAxisSpacing: 8,
-              childAspectRatio: 0.78,
-              children: [
-                _buildQuickActionItem(
-                  icon: Icons.qr_code_scanner_rounded,
-                  label: 'QR Check-in',
-                  color: ColorTokens.primaryBlue,
-                  bgColor: ColorTokens.lightBlue,
-                  onTap: _handleScanQr,
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.person_search_rounded,
-                  label: 'Find / Walk-in',
-                  color: ColorTokens.careGreen,
-                  bgColor: ColorTokens.lightGreen,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/patients/find'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.edit_calendar_rounded,
-                  label: 'Book Appt',
-                  color: ColorTokens.primaryBlue,
-                  bgColor: ColorTokens.lightBlue,
-                  onTap: () => Navigator.pushNamed(context, '/patient/appointments/book'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.upload_file_rounded,
-                  label: 'Upload Report',
-                  color: ColorTokens.careGreen,
-                  bgColor: ColorTokens.lightGreen,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/reports/upload'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.receipt_long_rounded,
-                  label: 'Create Bill',
-                  color: ColorTokens.navy,
-                  bgColor: ColorTokens.lightBlue,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/billing/create'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.inventory_2_rounded,
-                  label: 'Inventory',
-                  color: ColorTokens.warning,
-                  bgColor: ColorTokens.lightWarning,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/inventory'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.bar_chart_rounded,
-                  label: 'Analytics',
-                  color: ColorTokens.primaryBlue,
-                  bgColor: ColorTokens.lightBlue,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/analytics'),
-                ),
-                _buildQuickActionItem(
-                  icon: Icons.medical_services_rounded,
-                  label: 'Doctors',
-                  color: ColorTokens.navy,
-                  bgColor: ColorTokens.lightBlue,
-                  onTap: () => Navigator.pushNamed(context, '/clinic/doctors'),
-                ),
-              ],
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final w = constraints.maxWidth;
+                final cols = w < 340 ? 2 : 4;
+                final ratio = w < 340 ? 1.45 : (w >= 580 ? 1.15 : 0.72);
+                return GridView.count(
+                  crossAxisCount: cols,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  childAspectRatio: ratio,
+                  children: [
+                    _buildQuickActionItem(
+                      icon: Icons.qr_code_scanner_rounded,
+                      label: 'QR Check-in',
+                      color: ColorTokens.primaryBlue,
+                      bgColor: ColorTokens.lightBlue,
+                      onTap: _handleScanQr,
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.person_search_rounded,
+                      label: 'Find / Walk-in',
+                      color: ColorTokens.careGreen,
+                      bgColor: ColorTokens.lightGreen,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/patients/find'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.edit_calendar_rounded,
+                      label: 'Book Appt',
+                      color: ColorTokens.primaryBlue,
+                      bgColor: ColorTokens.lightBlue,
+                      onTap: () => Navigator.pushNamed(context, '/patient/appointments/book'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.upload_file_rounded,
+                      label: 'Upload Report',
+                      color: ColorTokens.careGreen,
+                      bgColor: ColorTokens.lightGreen,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/reports/upload'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.receipt_long_rounded,
+                      label: 'Create Bill',
+                      color: ColorTokens.navy,
+                      bgColor: ColorTokens.lightBlue,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/billing/create'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.inventory_2_rounded,
+                      label: 'Inventory',
+                      color: ColorTokens.warning,
+                      bgColor: ColorTokens.lightWarning,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/inventory'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.bar_chart_rounded,
+                      label: 'Analytics',
+                      color: ColorTokens.primaryBlue,
+                      bgColor: ColorTokens.lightBlue,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/analytics'),
+                    ),
+                    _buildQuickActionItem(
+                      icon: Icons.medical_services_rounded,
+                      label: 'Doctors',
+                      color: ColorTokens.navy,
+                      bgColor: ColorTokens.lightBlue,
+                      onTap: () => Navigator.pushNamed(context, '/clinic/doctors'),
+                    ),
+                  ],
+                );
+              },
             ),
             const SizedBox(height: 22),
 
@@ -1131,9 +1150,13 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Text(
-                  "Today's Work & Appointments",
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: ColorTokens.darkNavy),
+                const Expanded(
+                  child: Text(
+                    "Today's Work & Appointments",
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: ColorTokens.darkNavy),
+                  ),
                 ),
                 TextButton(
                   onPressed: () => widget.onTabSelected(1),
@@ -1224,7 +1247,10 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
               }),
           ],
         ),
-      ),
-    );
+              ),
+            ),
+          ),
+        ),
+      );
   }
 }

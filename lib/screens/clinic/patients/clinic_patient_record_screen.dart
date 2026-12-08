@@ -286,12 +286,10 @@ class _ClinicPatientRecordScreenState extends State<ClinicPatientRecordScreen>
                             await _client
                                 .from('careflow_consultation_vitals')
                                 .insert({
-                              if (consultationId != null)
-                                'consultation_id': consultationId,
+                              'consultation_id': ?consultationId,
                               'patient_id': widget.patientId,
-                              if (_clinicId != null) 'clinic_id': _clinicId,
-                              if (selectedDoctorId != null)
-                                'doctor_id': selectedDoctorId,
+                              'clinic_id': ?_clinicId,
+                              'doctor_id': ?selectedDoctorId,
                               if (bpCtrl.text.trim().isNotEmpty)
                                 'blood_pressure': bpCtrl.text.trim(),
                               if (hrCtrl.text.trim().isNotEmpty)

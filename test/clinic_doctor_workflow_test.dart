@@ -52,7 +52,7 @@ void main() {
 
       // Platform Admin approval & password guidance
       expect(find.textContaining('pending until approved by the Platform Admin'), findsOneWidget);
-      expect(find.text('Create Doctor Account'), findsOneWidget);
+      expect(find.text('Create Doctor Account'), findsWidgets);
     });
 
     testWidgets('Validates required fields on submission', (tester) async {
@@ -67,9 +67,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Create Doctor Account'));
+      final submitFinder = find.byKey(const Key('create_doctor_submit_button'));
+      await tester.ensureVisible(submitFinder);
+      await tester.tap(submitFinder);
       await tester.pumpAndSettle();
 
+      await tester.ensureVisible(find.text('Doctor full name is required'));
       expect(find.text('Doctor full name is required'), findsOneWidget);
       expect(find.text('Email is required'), findsOneWidget);
       expect(find.text('Specialization is required'), findsOneWidget);

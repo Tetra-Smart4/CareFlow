@@ -234,7 +234,6 @@ class AppRouter {
     RoleConstants.clinic,
     RoleConstants.admin,
     RoleConstants.staff,
-    RoleConstants.platformAdmin,
   };
   static const Set<String> _platformAdminRoles = {
     RoleConstants.platformAdmin,
@@ -707,6 +706,11 @@ class AppRouter {
     // PLATFORM ADMIN
     // ==========================================================
 
+    '/admin/platform': _guarded(
+      _platformAdminRoles,
+      (_) => const PlatformAdminDashboard(),
+    ),
+
     '/admin/platform-dashboard': _guarded(
       _platformAdminRoles,
       (_) => const PlatformAdminDashboard(),
@@ -1035,7 +1039,13 @@ class _GuardedRouteState extends State<_GuardedRoute> {
     try {
       client = Supabase.instance.client;
     } catch (_) {
-      // Allow rendering in isolated widget test harnesses where Supabase is not initialized.
+      final isStrictAdminRoute = widget.allowedRoles.length == 1 &&
+          widget.allowedRoles.contains(RoleConstants.platformAdmin);
+      if (isStrictAdminRoute) {
+        _redirectTo('/auth/roles');
+        return;
+      }
+      // Allow rendering non-admin screens in isolated widget test harnesses.
       if (mounted) {
         setState(() {
           _authorized = true;

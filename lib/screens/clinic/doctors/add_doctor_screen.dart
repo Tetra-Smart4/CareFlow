@@ -464,9 +464,11 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
       ),
       body: Form(
         key: _formKey,
-        child: ListView(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(16),
-          children: [
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
             // Informational Banner
             Container(
               padding: const EdgeInsets.all(14),
@@ -649,6 +651,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
             SizedBox(
               height: 52,
               child: ElevatedButton.icon(
+                key: const Key('create_doctor_submit_button'),
                 onPressed: _isSaving ? null : _saveDoctor,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primaryBlue,
@@ -680,6 +683,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 }

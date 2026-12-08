@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/color_tokens.dart';
 import '../../services/auth_service.dart';
+import '../../services/location_helper.dart';
+import '../../widgets/location_capture_card.dart';
 
 class ClinicRegistrationScreen extends StatefulWidget {
   const ClinicRegistrationScreen({super.key});
@@ -14,21 +16,26 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
 
   // CLINIC DETAILS
   final TextEditingController _clinicNameController = TextEditingController();
-  final TextEditingController _clinicEmailController = TextEditingController();
-  final TextEditingController _clinicPhoneController = TextEditingController();
+  final TextEditingController _licenseNumberController = TextEditingController();
+  final TextEditingController _operatingHoursController = TextEditingController();
+  final TextEditingController _specialtiesController = TextEditingController();
   final TextEditingController _addressController = TextEditingController();
   final TextEditingController _cityController = TextEditingController();
-  final TextEditingController _stateController = TextEditingController();
-  final TextEditingController _pincodeController = TextEditingController();
   String _selectedClinicType = 'Multi-Specialty Clinic';
   final TextEditingController _aboutController = TextEditingController();
 
-  // AUTHORIZED ACCOUNT CONTACT
+  // AUTHORIZED ACCOUNT CONTACT & LOGIN CREDENTIALS
   final TextEditingController _contactNameController = TextEditingController();
-  final TextEditingController _contactEmailController = TextEditingController();
-  final TextEditingController _contactPhoneController = TextEditingController();
+  final TextEditingController _clinicEmailController = TextEditingController();
+  final TextEditingController _clinicPhoneController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _confirmPasswordController = TextEditingController();
+
+  double? _latitude;
+  double? _longitude;
+  String? _locationSummary;
+  bool _capturingLocation = false;
+  String? _locationError;
 
   bool _obscurePassword = true;
   bool _obscureConfirmPassword = true;
@@ -39,19 +46,41 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
   @override
   void dispose() {
     _clinicNameController.dispose();
+    _licenseNumberController.dispose();
+    _operatingHoursController.dispose();
+    _specialtiesController.dispose();
     _clinicEmailController.dispose();
     _clinicPhoneController.dispose();
     _addressController.dispose();
     _cityController.dispose();
-    _stateController.dispose();
-    _pincodeController.dispose();
     _aboutController.dispose();
     _contactNameController.dispose();
-    _contactEmailController.dispose();
-    _contactPhoneController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
     super.dispose();
+  }
+
+  Future<void> _captureLocation() async {
+    if (_capturingLocation) return;
+    setState(() {
+      _capturingLocation = true;
+      _locationError = null;
+    });
+
+    final res = await LocationHelper.captureCurrentLocation();
+    if (!mounted) return;
+
+    setState(() {
+      _capturingLocation = false;
+      if (res.location != null) {
+        _latitude = res.location!.latitude;
+        _longitude = res.location!.longitude;
+        _locationSummary = res.location!.displaySummary;
+        _errorMessage = null;
+      } else {
+        _locationError = res.error;
+      }
+    });
   }
 
   Future<void> _handleRegister() async {
@@ -75,28 +104,28 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
     });
 
     try {
-      final contactEmail = _contactEmailController.text.trim().isNotEmpty
-          ? _contactEmailController.text.trim()
-          : _clinicEmailController.text.trim();
-      final contactPhone = _contactPhoneController.text.trim().isNotEmpty
-          ? _contactPhoneController.text.trim()
-          : _clinicPhoneController.text.trim();
+      final email = _clinicEmailController.text.trim();
+      final phone = _clinicPhoneController.text.trim();
       final contactName = _contactNameController.text.trim().isNotEmpty
           ? _contactNameController.text.trim()
           : 'Clinic Administrator';
 
       final result = await AuthService().registerClinic(
-        email: contactEmail,
+        email: email,
         password: _passwordController.text,
         clinicName: _clinicNameController.text.trim(),
         contactName: contactName,
-        phone: contactPhone,
+        phone: phone,
         address: _addressController.text.trim(),
         city: _cityController.text.trim(),
-        state: _stateController.text.trim(),
-        pincode: _pincodeController.text.trim(),
         clinicType: _selectedClinicType,
         about: _aboutController.text.trim(),
+        licenseNumber: _licenseNumberController.text.trim(),
+        operatingHours: _operatingHoursController.text.trim(),
+        specialties: _specialtiesController.text.trim(),
+        latitude: _latitude,
+        longitude: _longitude,
+        locationSummary: _locationSummary,
       );
 
       if (!mounted) return;
@@ -110,10 +139,14 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           backgroundColor: ColorTokens.careGreen,
-          content: Text('Clinic registration submitted successfully for review.'),
-          duration: Duration(seconds: 2),
+          content: Text(
+            result.requiresEmailConfirmation
+                ? 'Clinic application submitted! Confirm your email inbox first, then log in to view approval status.'
+                : 'Clinic registration submitted successfully for review.',
+          ),
+          duration: Duration(seconds: result.requiresEmailConfirmation ? 5 : 2),
         ),
       );
 
@@ -262,17 +295,17 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                             ],
 
                             // ==========================================
-                            // SECTION 1: CLINIC DETAILS
+                            // SECTION 1: CLINIC / HOSPITAL DETAILS
                             // ==========================================
                             _buildSectionHeader('1. Clinic Details', Icons.business_rounded),
                             const SizedBox(height: 16),
 
-                            // ROW 1: Clinic Name | Email Address
+                            // ROW 1: Clinic Name | Clinic Type
                             _buildResponsiveRow(
                               isWide,
                               [
                                 _buildField(
-                                  'Clinic Name *',
+                                  'Clinic / Hospital *',
                                   TextFormField(
                                     key: const Key('clinic_name_field'),
                                     controller: _clinicNameController,
@@ -283,117 +316,6 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                                     ),
                                     validator: (v) =>
                                         (v == null || v.trim().isEmpty) ? 'Clinic Name is required.' : null,
-                                  ),
-                                ),
-                                _buildField(
-                                  'Email Address *',
-                                  TextFormField(
-                                    key: const Key('clinic_email_field'),
-                                    controller: _clinicEmailController,
-                                    keyboardType: TextInputType.emailAddress,
-                                    decoration: _inputDecoration(
-                                      'clinic@example.com',
-                                      Icons.email_outlined,
-                                    ),
-                                    onChanged: (val) {
-                                      if (_contactEmailController.text.isEmpty) {
-                                        _contactEmailController.text = val;
-                                      }
-                                    },
-                                    validator: (v) {
-                                      if (v == null || v.trim().isEmpty) return 'Clinic email is required.';
-                                      if (!v.contains('@') || !v.contains('.')) {
-                                        return 'Please enter a valid email address.';
-                                      }
-                                      return null;
-                                    },
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-
-                            // ROW 2: Phone Number | Password
-                            _buildResponsiveRow(
-                              isWide,
-                              [
-                                _buildField(
-                                  'Phone Number *',
-                                  TextFormField(
-                                    key: const Key('clinic_phone_field'),
-                                    controller: _clinicPhoneController,
-                                    keyboardType: TextInputType.phone,
-                                    decoration: _inputDecoration(
-                                      '+91 9876543210',
-                                      Icons.phone_outlined,
-                                    ),
-                                    onChanged: (val) {
-                                      if (_contactPhoneController.text.isEmpty) {
-                                        _contactPhoneController.text = val;
-                                      }
-                                    },
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'Clinic phone required.' : null,
-                                  ),
-                                ),
-                                _buildField(
-                                  'Password *',
-                                  TextFormField(
-                                    key: const Key('clinic_password_field'),
-                                    controller: _passwordController,
-                                    obscureText: _obscurePassword,
-                                    decoration: _inputDecoration(
-                                      'Min 6 chars',
-                                      Icons.lock_outline,
-                                      suffix: IconButton(
-                                        icon: Icon(
-                                          _obscurePassword ? Icons.visibility_off : Icons.visibility,
-                                          size: 18,
-                                        ),
-                                        onPressed: () =>
-                                            setState(() => _obscurePassword = !_obscurePassword),
-                                      ),
-                                    ),
-                                    validator: (v) {
-                                      if (v == null || v.isEmpty) return 'Password required.';
-                                      if (v.length < 6) return 'Min 6 characters.';
-                                      return null;
-                                    },
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-
-                            // ROW 3: Confirm Password | Clinic Type
-                            _buildResponsiveRow(
-                              isWide,
-                              [
-                                _buildField(
-                                  'Confirm Password *',
-                                  TextFormField(
-                                    key: const Key('clinic_confirm_password_field'),
-                                    controller: _confirmPasswordController,
-                                    obscureText: _obscureConfirmPassword,
-                                    decoration: _inputDecoration(
-                                      'Repeat password',
-                                      Icons.lock_outline,
-                                      suffix: IconButton(
-                                        icon: Icon(
-                                          _obscureConfirmPassword
-                                              ? Icons.visibility_off
-                                              : Icons.visibility,
-                                          size: 18,
-                                        ),
-                                        onPressed: () => setState(
-                                            () => _obscureConfirmPassword = !_obscureConfirmPassword),
-                                      ),
-                                    ),
-                                    validator: (v) {
-                                      if (v == null || v.isEmpty) return 'Confirm password.';
-                                      if (v != _passwordController.text) return 'Passwords do not match.';
-                                      return null;
-                                    },
                                   ),
                                 ),
                                 _buildField(
@@ -411,6 +333,10 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                                       DropdownMenuItem(
                                         value: 'General Practice',
                                         child: Text('General Practice'),
+                                      ),
+                                      DropdownMenuItem(
+                                        value: 'Hospital',
+                                        child: Text('Hospital'),
                                       ),
                                       DropdownMenuItem(
                                         value: 'Dental Clinic',
@@ -438,68 +364,112 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                             ),
                             const SizedBox(height: 14),
 
-                            // ROW 4: Street Address — full width
-                            _buildField(
-                              'Street Address *',
-                              TextFormField(
-                                key: const Key('clinic_address_field'),
-                                controller: _addressController,
-                                decoration: _inputDecoration(
-                                  'Street Address, Building, Floor',
-                                  Icons.location_on_outlined,
-                                ),
-                                validator: (v) =>
-                                    (v == null || v.trim().isEmpty) ? 'Address is required.' : null,
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-
-                            // ROW 5: City | State | Pincode
+                            // ROW 2: License / Registration Number | Operating Hours
                             _buildResponsiveRow(
                               isWide,
                               [
                                 _buildField(
-                                  'City *',
+                                  'License / Reg. No. *',
+                                  TextFormField(
+                                    key: const Key('clinic_license_field'),
+                                    controller: _licenseNumberController,
+                                    decoration: _inputDecoration(
+                                      'e.g. REG-KA-2026-1042',
+                                      Icons.verified_user_outlined,
+                                    ),
+                                    validator: (v) =>
+                                        (v == null || v.trim().isEmpty)
+                                            ? 'License or registration number required.'
+                                            : null,
+                                  ),
+                                ),
+                                _buildField(
+                                  'Operating Hours *',
+                                  TextFormField(
+                                    key: const Key('clinic_hours_field'),
+                                    controller: _operatingHoursController,
+                                    decoration: _inputDecoration(
+                                      'e.g. Mon–Sat, 9 AM – 8 PM',
+                                      Icons.access_time_outlined,
+                                    ),
+                                    validator: (v) =>
+                                        (v == null || v.trim().isEmpty)
+                                            ? 'Operating hours required.'
+                                            : null,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+
+                            // ROW 3: Specialties | City / Area
+                            _buildResponsiveRow(
+                              isWide,
+                              [
+                                _buildField(
+                                  'Specialties',
+                                  TextFormField(
+                                    key: const Key('clinic_specialties_field'),
+                                    controller: _specialtiesController,
+                                    decoration: _inputDecoration(
+                                      'e.g. General Medicine, Pediatrics',
+                                      Icons.medical_services_outlined,
+                                    ),
+                                  ),
+                                ),
+                                _buildField(
+                                  'City / Area *',
                                   TextFormField(
                                     key: const Key('clinic_city_field'),
                                     controller: _cityController,
                                     decoration: _inputDecoration(
-                                      'City',
+                                      'e.g. Bengaluru',
                                       Icons.location_city_outlined,
                                     ),
                                     validator: (v) =>
                                         (v == null || v.trim().isEmpty) ? 'City required.' : null,
                                   ),
                                 ),
-                                _buildField(
-                                  'State *',
-                                  TextFormField(
-                                    key: const Key('clinic_state_field'),
-                                    controller: _stateController,
-                                    decoration: _inputDecoration(
-                                      'State',
-                                      Icons.map_outlined,
-                                    ),
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'State required.' : null,
-                                  ),
-                                ),
-                                _buildField(
-                                  'Pincode *',
-                                  TextFormField(
-                                    key: const Key('clinic_pincode_field'),
-                                    controller: _pincodeController,
-                                    keyboardType: TextInputType.number,
-                                    decoration: _inputDecoration(
-                                      'Pincode',
-                                      Icons.pin_drop_outlined,
-                                    ),
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'Pincode required.' : null,
-                                  ),
-                                ),
                               ],
-                              spacing: 12.0,
+                            ),
+                            const SizedBox(height: 14),
+
+                            // ROW 4: Street Address (optional if GPS captured)
+                            _buildField(
+                              'Clinic Address / Landmark',
+                              TextFormField(
+                                key: const Key('clinic_address_field'),
+                                controller: _addressController,
+                                decoration: _inputDecoration(
+                                  'Street / Landmark (optional if using GPS)',
+                                  Icons.location_on_outlined,
+                                ),
+                                validator: (v) {
+                                  if ((v == null || v.trim().isEmpty) &&
+                                      _latitude == null) {
+                                    return 'Enter address or tap Use Current Location.';
+                                  }
+                                  return null;
+                                },
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+
+                            // Location Capture Card
+                            LocationCaptureCard(
+                              buttonKey: const Key('clinic_use_location_button'),
+                              isCapturing: _capturingLocation,
+                              capturedSummary: _locationSummary,
+                              errorText: _locationError,
+                              accentColor: ColorTokens.careGreen,
+                              onUseCurrentLocation: _captureLocation,
+                              onClear: () => setState(() {
+                                _latitude = null;
+                                _longitude = null;
+                                _locationSummary = null;
+                              }),
+                              helperText:
+                                  'Capture clinic GPS coordinates automatically for nearby patient discovery.',
                             ),
                             const SizedBox(height: 24),
 
@@ -509,7 +479,7 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                             _buildSectionHeader('2. Authorized Account Contact', Icons.badge_outlined),
                             const SizedBox(height: 16),
 
-                            // ROW 6: Contact Person Full Name | Contact Email
+                            // ROW 5: Contact Person Full Name | Email (Login ID)
                             _buildResponsiveRow(
                               isWide,
                               [
@@ -528,20 +498,23 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                                   ),
                                 ),
                                 _buildField(
-                                  'Contact Email (Login ID) *',
+                                  'Email Address (Login ID) *',
                                   TextFormField(
-                                    key: const Key('contact_email_field'),
-                                    controller: _contactEmailController,
+                                    key: const Key('clinic_email_field'),
+                                    controller: _clinicEmailController,
                                     keyboardType: TextInputType.emailAddress,
                                     decoration: _inputDecoration(
-                                      'contact@example.com',
+                                      'clinic@example.com',
                                       Icons.email_outlined,
                                     ),
                                     validator: (v) {
                                       if (v == null || v.trim().isEmpty) {
-                                        return 'Contact email is required.';
+                                        return 'Clinic email is required.';
                                       }
-                                      if (!v.contains('@')) return 'Invalid email.';
+                                      final email = v.trim();
+                                      if (!email.contains('@') || !email.contains('.')) {
+                                        return 'Please enter a valid email address.';
+                                      }
                                       return null;
                                     },
                                   ),
@@ -550,34 +523,96 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                             ),
                             const SizedBox(height: 14),
 
-                            // ROW 7: Contact Phone | About / Description
+                            // ROW 6: Phone Number | About / Overview
                             _buildResponsiveRow(
                               isWide,
                               [
                                 _buildField(
-                                  'Contact Phone *',
+                                  'Phone Number *',
                                   TextFormField(
-                                    key: const Key('contact_phone_field'),
-                                    controller: _contactPhoneController,
+                                    key: const Key('clinic_phone_field'),
+                                    controller: _clinicPhoneController,
                                     keyboardType: TextInputType.phone,
                                     decoration: _inputDecoration(
                                       '+91 9876543210',
                                       Icons.phone_outlined,
                                     ),
                                     validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'Contact phone required.' : null,
+                                        (v == null || v.trim().isEmpty) ? 'Clinic phone required.' : null,
                                   ),
                                 ),
                                 _buildField(
-                                  'About / Description',
+                                  'About / Overview',
                                   TextFormField(
                                     key: const Key('clinic_about_field'),
                                     controller: _aboutController,
                                     maxLines: 1,
                                     decoration: _inputDecoration(
-                                      'Facilities & specialties overview',
+                                      'Brief overview of your facility',
                                       Icons.info_outline,
                                     ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+
+                            // ROW 7: Password | Confirm Password
+                            _buildResponsiveRow(
+                              isWide,
+                              [
+                                _buildField(
+                                  'Password *',
+                                  TextFormField(
+                                    key: const Key('clinic_password_field'),
+                                    controller: _passwordController,
+                                    obscureText: _obscurePassword,
+                                    decoration: _inputDecoration(
+                                      'Min 6 chars',
+                                      Icons.lock_outline,
+                                      suffix: IconButton(
+                                        icon: Icon(
+                                          _obscurePassword ? Icons.visibility_off : Icons.visibility,
+                                          size: 18,
+                                        ),
+                                        onPressed: () =>
+                                            setState(() => _obscurePassword = !_obscurePassword),
+                                      ),
+                                    ),
+                                    validator: (v) {
+                                      if (v == null || v.isEmpty) return 'Password required.';
+                                      if (v.length < 6) return 'Min 6 characters.';
+                                      return null;
+                                    },
+                                  ),
+                                ),
+                                _buildField(
+                                  'Confirm Password *',
+                                  TextFormField(
+                                    key: const Key('clinic_confirm_password_field'),
+                                    controller: _confirmPasswordController,
+                                    obscureText: _obscureConfirmPassword,
+                                    decoration: _inputDecoration(
+                                      'Repeat password',
+                                      Icons.lock_outline,
+                                      suffix: IconButton(
+                                        icon: Icon(
+                                          _obscureConfirmPassword
+                                              ? Icons.visibility_off
+                                              : Icons.visibility,
+                                          size: 18,
+                                        ),
+                                        onPressed: () => setState(
+                                            () => _obscureConfirmPassword = !_obscureConfirmPassword),
+                                      ),
+                                    ),
+                                    validator: (v) {
+                                      if (v == null || v.isEmpty) return 'Confirm password.';
+                                      if (v != _passwordController.text) {
+                                        return 'Passwords do not match.';
+                                      }
+                                      return null;
+                                    },
                                   ),
                                 ),
                               ],
@@ -753,6 +788,8 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
       padding: const EdgeInsets.only(bottom: 6),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: const TextStyle(
           fontSize: 13,
           fontWeight: FontWeight.w700,

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../services/auth_service.dart';
+import '../../services/location_helper.dart';
+import '../../widgets/location_capture_card.dart';
 
 class RegisterScreen extends StatefulWidget {
   const RegisterScreen({
@@ -23,11 +25,20 @@ class _RegisterScreenState
   final TextEditingController emailController =
       TextEditingController();
 
+  final TextEditingController phoneController =
+      TextEditingController();
+
   final TextEditingController passwordController =
       TextEditingController();
 
   final TextEditingController confirmPasswordController =
       TextEditingController();
+
+  double? latitude;
+  double? longitude;
+  String? locationSummary;
+  bool capturingLocation = false;
+  String? locationError;
 
   bool loading = false;
   bool obscurePassword = true;
@@ -53,10 +64,33 @@ class _RegisterScreenState
   void dispose() {
     nameController.dispose();
     emailController.dispose();
+    phoneController.dispose();
     passwordController.dispose();
     confirmPasswordController.dispose();
 
     super.dispose();
+  }
+
+  Future<void> captureLocation() async {
+    if (capturingLocation) return;
+    setState(() {
+      capturingLocation = true;
+      locationError = null;
+    });
+
+    final res = await LocationHelper.captureCurrentLocation();
+    if (!mounted) return;
+
+    setState(() {
+      capturingLocation = false;
+      if (res.location != null) {
+        latitude = res.location!.latitude;
+        longitude = res.location!.longitude;
+        locationSummary = res.location!.displaySummary;
+      } else {
+        locationError = res.error;
+      }
+    });
   }
 
   // ============================================================
@@ -88,6 +122,10 @@ class _RegisterScreenState
         fullName: nameController.text.trim().isNotEmpty
             ? nameController.text.trim()
             : 'Patient',
+        phone: phoneController.text.trim(),
+        latitude: latitude,
+        longitude: longitude,
+        locationSummary: locationSummary,
       );
 
       if (!mounted) {
@@ -100,9 +138,11 @@ class _RegisterScreenState
       }
 
       _showMessage(
-        result.destinationRoute == '/patient/dashboard'
-            ? 'Account created! Welcome to CareFlow.'
-            : 'Account created successfully. Please sign in.',
+        result.requiresEmailConfirmation
+            ? 'Account created! Please check your email inbox to confirm before signing in.'
+            : (result.destinationRoute == '/patient/dashboard'
+                ? 'Account created! Welcome to CareFlow.'
+                : 'Account created successfully. Please sign in.'),
       );
 
       Navigator.pushNamedAndRemoveUntil(
@@ -440,6 +480,32 @@ class _RegisterScreenState
                   const SizedBox(height: 16),
 
                   // ------------------------------------------------
+                  // PHONE NUMBER
+                  // ------------------------------------------------
+
+                  TextFormField(
+                    controller: phoneController,
+                    keyboardType: TextInputType.phone,
+                    textInputAction: TextInputAction.next,
+                    decoration: inputDecoration(
+                      label: 'Phone Number',
+                      icon: Icons.phone_outlined,
+                    ),
+                    validator: (value) {
+                      final String phone = value?.trim() ?? '';
+                      if (phone.isEmpty) {
+                        return 'Please enter your phone number.';
+                      }
+                      if (phone.length < 8) {
+                        return 'Please enter a valid phone number.';
+                      }
+                      return null;
+                    },
+                  ),
+
+                  const SizedBox(height: 16),
+
+                  // ------------------------------------------------
                   // PASSWORD
                   // ------------------------------------------------
 
@@ -560,7 +626,21 @@ class _RegisterScreenState
                     },
                   ),
 
-                  const SizedBox(height: 18),
+                  const SizedBox(height: 16),
+
+                  LocationCaptureCard(
+                    isCapturing: capturingLocation,
+                    capturedSummary: locationSummary,
+                    errorText: locationError,
+                    onUseCurrentLocation: captureLocation,
+                    onClear: () => setState(() {
+                      latitude = null;
+                      longitude = null;
+                      locationSummary = null;
+                    }),
+                  ),
+
+                  const SizedBox(height: 16),
 
                   // ------------------------------------------------
                   // TERMS

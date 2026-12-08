@@ -7,7 +7,6 @@ enum LoginRole {
   patient,
   doctor,
   clinic,
-  platformAdmin,
   family,
   staff,
 }
@@ -56,8 +55,6 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'Doctor';
       case LoginRole.clinic:
         return 'Clinic';
-      case LoginRole.platformAdmin:
-        return 'Platform Admin';
       case LoginRole.family:
         return 'Family';
       case LoginRole.staff:
@@ -73,8 +70,6 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'Manage appointments, patients and consultations.';
       case LoginRole.clinic:
         return 'Manage your clinic, doctors, patients and daily operations.';
-      case LoginRole.platformAdmin:
-        return 'Review clinic approvals and govern the CareFlow platform.';
       case LoginRole.family:
         return 'Monitor authorized family medication adherence and alerts.';
       case LoginRole.staff:
@@ -94,32 +89,10 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'doctor';
       case LoginRole.clinic:
         return 'clinic';
-      case LoginRole.platformAdmin:
-        return 'platform_admin';
       case LoginRole.family:
         return 'family';
       case LoginRole.staff:
         return 'staff';
-    }
-  }
-
-  LoginRole? _databaseRoleToLoginRole(String? role) {
-    switch (role?.trim().toLowerCase()) {
-      case 'patient':
-        return LoginRole.patient;
-      case 'doctor':
-        return LoginRole.doctor;
-      case 'clinic':
-      case 'admin':
-        return LoginRole.clinic;
-      case 'platform_admin':
-        return LoginRole.platformAdmin;
-      case 'family':
-        return LoginRole.family;
-      case 'staff':
-        return LoginRole.staff;
-      default:
-        return null;
     }
   }
 
@@ -134,7 +107,7 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    final email = _emailController.text.trim();
+    final email = AuthService.normalizeEmail(_emailController.text);
     final password = _passwordController.text;
 
     FocusScope.of(context).unfocus();
@@ -146,168 +119,44 @@ class _LoginScreenState extends State<LoginScreen> {
     bool loginCompleted = false;
 
     try {
-      final authResponse = await Supabase.instance.client.auth
-          .signInWithPassword(
+      final result = await AuthService().login(
         email: email,
         password: password,
+        expectedRole: _roleToDatabaseValue(_selectedRole),
       );
-
-      final user = authResponse.user;
-
-      if (user == null) {
-        throw const AuthException(
-          'Login succeeded, but no authenticated user was returned.',
-        );
-      }
 
       if (!mounted) {
         return;
       }
 
-      final profile = await Supabase.instance.client
-          .from('profiles')
-          .select('id, full_name, role, clinic_name')
-          .eq('id', user.id)
-          .maybeSingle();
-
-      if (!mounted) {
-        return;
-      }
-
-      if (profile == null) {
-        await Supabase.instance.client.auth.signOut();
-
+      if (!result.success) {
         _showError(
-          'Your account profile was not found. Please contact the clinic administrator.',
+          result.error ?? 'Unable to sign in with these credentials.',
         );
-
         return;
-      }
-
-      final databaseRole = profile['role']?.toString().trim().toLowerCase();
-
-      final actualRole = _databaseRoleToLoginRole(databaseRole);
-
-      if (actualRole == null) {
-        await Supabase.instance.client.auth.signOut();
-
-        _showError(
-          'This account has an invalid role. Please contact the administrator.',
-        );
-
-        return;
-      }
-
-      final selectedDatabaseRole =
-          _roleToDatabaseValue(_selectedRole);
-
-      final actualDatabaseRole =
-          _roleToDatabaseValue(actualRole);
-
-      // Platform admins may sign in from the Clinic/Admin login portal seamlessly.
-      final isCompatibleAdmin = _selectedRole == LoginRole.clinic &&
-          actualRole == LoginRole.platformAdmin;
-
-      if (selectedDatabaseRole != actualDatabaseRole && !isCompatibleAdmin) {
-        await Supabase.instance.client.auth.signOut();
-
-        final actualRoleName = actualRole == LoginRole.platformAdmin
-            ? 'Platform Admin'
-            : actualRole == LoginRole.clinic
-                ? 'Clinic'
-                : actualRole == LoginRole.doctor
-                    ? 'Doctor'
-                    : actualRole == LoginRole.family
-                        ? 'Family'
-                        : actualRole == LoginRole.staff
-                            ? 'Staff'
-                            : 'Patient';
-
-        _showError(
-          'This account is registered as $actualRoleName, not $_roleTitle.',
-        );
-
-        return;
-      }
-
-      if (actualRole == LoginRole.doctor) {
-        final docStatus = await AuthService().getDoctorApprovalStatus(user.id);
-        if (docStatus != 'approved') {
-          await Supabase.instance.client.auth.signOut();
-          if (!mounted) return;
-          if (docStatus == 'rejected' || docStatus == 'suspended') {
-            _showError(
-              'Your doctor account is $docStatus by Platform Administration. Please contact support.',
-            );
-          } else {
-            _showError(
-              'Your doctor account is awaiting Platform Admin approval. You can log in once approved.',
-            );
-          }
-          return;
-        }
-      }
-
-      if (actualRole == LoginRole.patient) {
-        final pStatus = await AuthService().getProfileStatus(user.id);
-        if (pStatus == 'suspended' || pStatus == 'rejected') {
-          await Supabase.instance.client.auth.signOut();
-          if (!mounted) return;
-          _showError(
-            'Your account has been $pStatus by Platform Administration.',
-          );
-          return;
-        }
-      }
-
-      final destination = await AuthService().resolveRouteForRole(
-        userId: user.id,
-        role: databaseRole,
-      );
-
-      Object? destinationArgs;
-      if (destination == '/clinic/rejected') {
-        try {
-          final clinic = await Supabase.instance.client
-              .from('clinics')
-              .select('status, rejection_reason')
-              .eq('id', user.id)
-              .maybeSingle();
-          final reason = clinic?['rejection_reason']?.toString().trim();
-          final status = clinic?['status']?.toString().trim().toLowerCase();
-          if (reason != null && reason.isNotEmpty) {
-            destinationArgs = reason;
-          } else if (status == 'suspended') {
-            destinationArgs = 'Your clinic account has been suspended by platform administration.';
-          }
-        } catch (_) {}
       }
 
       loginCompleted = true;
 
-      if (!mounted) {
-        return;
-      }
-
       Navigator.pushNamedAndRemoveUntil(
         context,
-        destination,
+        result.destinationRoute ?? '/patient/dashboard',
         (route) => false,
-        arguments: destinationArgs,
+        arguments: result.destinationArgs,
       );
     } on AuthException catch (error) {
       if (!mounted) {
         return;
       }
 
-      _showError(error.message);
+      _showError(AuthService.friendlyAuthError(error));
     } catch (error) {
       if (!mounted) {
         return;
       }
 
       _showError(
-        'Unable to login right now. Please try again.',
+        'Unable to login right now: ${error.toString()}',
       );
     } finally {
       if (mounted && !loginCompleted) {
@@ -548,6 +397,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           const SizedBox(height: 8),
 
                           TextFormField(
+                            key: const Key('email_field'),
                             controller: _emailController,
                             enabled: !_isLoading,
                             keyboardType:
@@ -597,6 +447,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           const SizedBox(height: 8),
 
                           TextFormField(
+                            key: const Key('password_field'),
                             controller: _passwordController,
                             enabled: !_isLoading,
                             obscureText: _obscurePassword,
@@ -671,6 +522,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           SizedBox(
                             height: 54,
                             child: ElevatedButton(
+                              key: const Key('submit_login_button'),
                               onPressed:
                                   _isLoading ? null : _login,
                               style:
@@ -716,17 +568,16 @@ class _LoginScreenState extends State<LoginScreen> {
 
                           if (_selectedRole == LoginRole.patient ||
                               _selectedRole == LoginRole.clinic)
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                            Wrap(
+                              alignment: WrapAlignment.center,
+                              crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                Flexible(
-                                  child: Text(
-                                    _selectedRole == LoginRole.clinic
-                                        ? 'New clinic? '
-                                        : "Don't have an account? ",
-                                    style: const TextStyle(
-                                      color: textSecondary,
-                                    ),
+                                Text(
+                                  _selectedRole == LoginRole.clinic
+                                      ? 'New clinic? '
+                                      : "Don't have an account? ",
+                                  style: const TextStyle(
+                                    color: textSecondary,
                                   ),
                                 ),
                                 TextButton(

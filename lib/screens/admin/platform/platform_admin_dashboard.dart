@@ -10,10 +10,12 @@ import '../../../widgets/common/careflow_brand_title.dart';
 
 class PlatformAdminDashboard extends StatefulWidget {
   final bool? skipInitialLoadForTesting;
+  final String logoutRoute;
 
   const PlatformAdminDashboard({
     super.key,
     this.skipInitialLoadForTesting,
+    this.logoutRoute = '/auth/roles',
   });
 
   @override
@@ -198,7 +200,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
         {
           'action': action,
           'target_id': targetId,
-          if (clinicId != null) 'clinic_id': clinicId,
+          'clinic_id': ?clinicId,
           if (reasonCtrl.text.trim().isNotEmpty) 'reason': reasonCtrl.text.trim(),
         },
         successMessage: successMessage,
@@ -352,7 +354,11 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
   Future<void> _logout() async {
     await AuthService().signOut();
     if (mounted) {
-      Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (route) => false);
+      Navigator.pushNamedAndRemoveUntil(
+        context,
+        widget.logoutRoute,
+        (route) => false,
+      );
     }
   }
 
@@ -509,12 +515,16 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text(
-                'Pending Approvals Preview',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
-                  color: ColorTokens.darkNavy,
+              const Expanded(
+                child: Text(
+                  'Pending Approvals Preview',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: ColorTokens.darkNavy,
+                  ),
                 ),
               ),
               TextButton(
@@ -767,7 +777,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                     {
                       'action': 'approve_doctor',
                       'target_id': id,
-                      if (clinicId != null) 'clinic_id': clinicId,
+                      'clinic_id': ?clinicId,
                     },
                     successMessage: 'Doctor "Dr. $name" approved & activated.',
                   ),
@@ -1016,7 +1026,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                                       {
                                         'action': 'approve_doctor',
                                         'target_id': id,
-                                        if (clinicId != null) 'clinic_id': clinicId,
+                                        'clinic_id': ?clinicId,
                                       },
                                       successMessage: 'Doctor "Dr. $name" approved.',
                                     ),

@@ -7,11 +7,15 @@ class AuthResult {
   final bool success;
   final String? error;
   final String? destinationRoute;
+  final Object? destinationArgs;
+  final bool requiresEmailConfirmation;
 
   const AuthResult({
     required this.success,
     this.error,
     this.destinationRoute,
+    this.destinationArgs,
+    this.requiresEmailConfirmation = false,
   });
 }
 
@@ -19,6 +23,27 @@ class AuthService {
   final AuthRepository _repo = AuthRepository();
 
   SupabaseClient get _client => Supabase.instance.client;
+
+  static String normalizeEmail(String email) => email.trim().toLowerCase();
+
+  static String friendlyAuthError(AuthException e) {
+    final raw = e.message.trim();
+    final lower = raw.toLowerCase();
+    if (lower.contains('email not confirmed')) {
+      return 'Your email is not confirmed yet. Please verify your email inbox first, then log in.';
+    }
+    if (lower.contains('invalid login credentials') ||
+        lower.contains('invalid_credentials')) {
+      return 'Invalid email or password ($raw). Please double-check your email/password or confirm your email if you just signed up.';
+    }
+    if (lower.contains('user already registered')) {
+      return 'An account with this email is already registered. Please log in instead.';
+    }
+    if (lower.contains('rate limit') || lower.contains('too many requests')) {
+      return 'Too many attempts ($raw). Please wait a moment and try again.';
+    }
+    return raw.isNotEmpty ? raw : 'Authentication failed. Please try again.';
+  }
 
   Future<bool> signIn(String email, String password) async {
     if (!SupabaseConfig.isConfigured) return true;
@@ -45,8 +70,216 @@ class AuthService {
     }
   }
 
+  /// Signs in a user cleanly with normalized email, strict role validation,
+  /// Platform Admin approval checks, and first-login metadata provisioning fallback.
+  Future<AuthResult> login({
+    required String email,
+    required String password,
+    String? expectedRole,
+  }) async {
+    try {
+      final cleanEmail = normalizeEmail(email);
+      final authResponse = await _repo.signIn(cleanEmail, password);
+      final user = authResponse.user;
+
+      if (user == null) {
+        return const AuthResult(
+          success: false,
+          error: 'Login succeeded, but no authenticated user was returned.',
+        );
+      }
+
+      var profile = await _client
+          .from('profiles')
+          .select('id, full_name, role, clinic_name, status')
+          .eq('id', user.id)
+          .maybeSingle();
+
+      if (profile == null) {
+        await _provisionProfileFromMetadata(user);
+        profile = await _client
+            .from('profiles')
+            .select('id, full_name, role, clinic_name, status')
+            .eq('id', user.id)
+            .maybeSingle();
+      }
+
+      if (profile == null) {
+        await _client.auth.signOut();
+        return const AuthResult(
+          success: false,
+          error:
+              'Your account profile was not found. Please contact the clinic or platform administrator.',
+        );
+      }
+
+      final databaseRole = profile['role']?.toString().trim().toLowerCase();
+      if (databaseRole == 'platform_admin') {
+        await _client.auth.signOut();
+        return const AuthResult(
+          success: false,
+          error:
+              'Platform Administrator sign-in is disabled in the public CareFlow app.',
+        );
+      }
+
+      final normalizedDbRole =
+          databaseRole == 'admin' ? 'clinic' : databaseRole;
+      final normalizedExpected =
+          expectedRole == 'admin' ? 'clinic' : expectedRole?.trim().toLowerCase();
+
+      const validPublicRoles = {'patient', 'doctor', 'clinic', 'family', 'staff'};
+      if (normalizedDbRole == null || !validPublicRoles.contains(normalizedDbRole)) {
+        await _client.auth.signOut();
+        return const AuthResult(
+          success: false,
+          error:
+              'This account has an unrecognized role. Please contact support.',
+        );
+      }
+
+      if (normalizedExpected != null &&
+          normalizedExpected.isNotEmpty &&
+          normalizedExpected != normalizedDbRole) {
+        await _client.auth.signOut();
+        final actualLabel = _roleDisplayLabel(normalizedDbRole);
+        final expectedLabel = _roleDisplayLabel(normalizedExpected);
+        return AuthResult(
+          success: false,
+          error: 'This account is registered as $actualLabel, not $expectedLabel.',
+        );
+      }
+
+      if (normalizedDbRole == 'doctor') {
+        final docStatus = await getDoctorApprovalStatus(user.id);
+        if (docStatus != 'approved') {
+          await _client.auth.signOut();
+          if (docStatus == 'rejected' || docStatus == 'suspended') {
+            return AuthResult(
+              success: false,
+              error:
+                  'Your doctor account is $docStatus by Platform Administration. Please contact support.',
+            );
+          }
+          return const AuthResult(
+            success: false,
+            error:
+                'Your doctor account is awaiting Platform Admin approval. You can log in once approved.',
+          );
+        }
+      }
+
+      if (normalizedDbRole == 'patient') {
+        final pStatus = await getProfileStatus(user.id);
+        if (pStatus == 'suspended' || pStatus == 'rejected') {
+          await _client.auth.signOut();
+          return AuthResult(
+            success: false,
+            error: 'Your account has been $pStatus by Platform Administration.',
+          );
+        }
+      }
+
+      final destination = await resolveRouteForRole(
+        userId: user.id,
+        role: databaseRole,
+      );
+
+      Object? destinationArgs;
+      if (destination == '/clinic/rejected') {
+        try {
+          final clinic = await _client
+              .from('clinics')
+              .select('status, rejection_reason')
+              .eq('id', user.id)
+              .maybeSingle();
+          final reason = clinic?['rejection_reason']?.toString().trim();
+          final status = clinic?['status']?.toString().trim().toLowerCase();
+          if (reason != null && reason.isNotEmpty) {
+            destinationArgs = reason;
+          } else if (status == 'suspended') {
+            destinationArgs =
+                'Your clinic account has been suspended by platform administration.';
+          }
+        } catch (_) {}
+      }
+
+      return AuthResult(
+        success: true,
+        destinationRoute: destination,
+        destinationArgs: destinationArgs,
+      );
+    } on AuthException catch (e) {
+      return AuthResult(success: false, error: friendlyAuthError(e));
+    } catch (e) {
+      return AuthResult(
+        success: false,
+        error: 'Unable to sign in: ${e.toString()}',
+      );
+    }
+  }
+
+  String _roleDisplayLabel(String role) {
+    switch (role) {
+      case 'clinic':
+        return 'Clinic';
+      case 'doctor':
+        return 'Doctor';
+      case 'family':
+        return 'Family';
+      case 'staff':
+        return 'Staff';
+      default:
+        return 'Patient';
+    }
+  }
+
+  Future<void> _provisionProfileFromMetadata(User user) async {
+    final meta = user.userMetadata ?? const <String, dynamic>{};
+    final metaRole = meta['role']?.toString().trim().toLowerCase() ?? '';
+    if (metaRole != 'patient' && metaRole != 'clinic') {
+      return;
+    }
+
+    final cleanEmail = normalizeEmail(user.email ?? '');
+    final fullName = (meta['full_name']?.toString().trim().isNotEmpty == true)
+        ? meta['full_name'].toString().trim()
+        : (metaRole == 'clinic' ? 'Clinic Administrator' : 'Patient');
+    final phone = meta['phone']?.toString().trim();
+    final city = meta['city']?.toString().trim();
+    final address = meta['address']?.toString().trim();
+    final clinicName = meta['clinic_name']?.toString().trim();
+
+    if (metaRole == 'patient') {
+      await _upsertPatientRecords(
+        userId: user.id,
+        email: cleanEmail,
+        fullName: fullName,
+        phone: phone ?? '',
+        address: address,
+        city: city,
+      );
+    } else if (metaRole == 'clinic') {
+      await _upsertClinicRecords(
+        userId: user.id,
+        email: cleanEmail,
+        clinicName: (clinicName != null && clinicName.isNotEmpty)
+            ? clinicName
+            : fullName,
+        contactName: fullName,
+        phone: phone ?? '',
+        address: address,
+        city: city,
+        clinicType: meta['clinic_type']?.toString(),
+        about: meta['description']?.toString(),
+        latitude: (meta['latitude'] as num?)?.toDouble(),
+        longitude: (meta['longitude'] as num?)?.toDouble(),
+      );
+    }
+  }
+
   /// Registers a patient account and immediately provisions `profiles` (role='patient')
-  /// and `patients` rows.
+  /// and `patients` rows when an active session is returned.
   Future<AuthResult> registerPatient({
     required String email,
     required String password,
@@ -58,15 +291,30 @@ class AuthService {
     String? city,
     String? state,
     String? pincode,
+    double? latitude,
+    double? longitude,
+    String? locationSummary,
   }) async {
     try {
-      final cleanEmail = email.trim().toLowerCase();
-      final res = await _client.auth.signUp(
-        email: cleanEmail,
-        password: password,
+      final cleanEmail = normalizeEmail(email);
+      final cleanFullName = fullName.trim();
+      final cleanPhone = phone.trim();
+      final effectiveAddress = (locationSummary != null && locationSummary.trim().isNotEmpty)
+          ? locationSummary.trim()
+          : address?.trim();
+
+      final res = await _repo.signUp(
+        cleanEmail,
+        password,
         data: {
-          'full_name': fullName.trim(),
+          'full_name': cleanFullName,
           'role': 'patient',
+          if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
+          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+          if (effectiveAddress != null && effectiveAddress.isNotEmpty)
+            'address': effectiveAddress,
+          'latitude': ?latitude,
+          'longitude': ?longitude,
         },
       );
 
@@ -79,55 +327,87 @@ class AuthService {
       }
 
       if (res.session != null) {
-        final dobStr = dateOfBirth == null
-            ? null
-            : '${dateOfBirth.year.toString().padLeft(4, '0')}-${dateOfBirth.month.toString().padLeft(2, '0')}-${dateOfBirth.day.toString().padLeft(2, '0')}';
-
-        final profilePayload = <String, dynamic>{
-          'id': user.id,
-          'full_name': fullName.trim(),
-          'email': cleanEmail,
-          'role': 'patient',
-          'status': 'active',
-          if (phone.trim().isNotEmpty) 'phone': phone.trim(),
-          if (dobStr != null) 'date_of_birth': dobStr,
-          if (gender != null && gender.trim().isNotEmpty) 'gender': gender.trim(),
-          if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
-          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
-          if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-          if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
-        };
-
-        try {
-          await _client.from('profiles').upsert(profilePayload);
-        } catch (_) {
-          // Minimal fallback if optional columns differ on older schema
-          try {
-            await _client.from('profiles').upsert({
-              'id': user.id,
-              'full_name': fullName.trim(),
-              'email': cleanEmail,
-              'role': 'patient',
-              if (phone.trim().isNotEmpty) 'phone': phone.trim(),
-            });
-          } catch (_) {}
-        }
-
-        try {
-          await _client.from('patients').upsert({'id': user.id});
-        } catch (_) {}
+        await _upsertPatientRecords(
+          userId: user.id,
+          email: cleanEmail,
+          fullName: cleanFullName,
+          phone: cleanPhone,
+          dateOfBirth: dateOfBirth,
+          gender: gender,
+          address: effectiveAddress,
+          city: city,
+          state: state,
+          pincode: pincode,
+        );
+        return const AuthResult(
+          success: true,
+          destinationRoute: '/patient/dashboard',
+          requiresEmailConfirmation: false,
+        );
       }
 
-      return AuthResult(
+      return const AuthResult(
         success: true,
-        destinationRoute:
-            res.session != null ? '/patient/dashboard' : '/auth/patient-login',
+        destinationRoute: '/auth/patient-login',
+        requiresEmailConfirmation: true,
       );
     } on AuthException catch (e) {
-      return AuthResult(success: false, error: e.message);
+      return AuthResult(success: false, error: friendlyAuthError(e));
     } catch (e) {
       return AuthResult(success: false, error: e.toString());
     }
+  }
+
+  Future<void> _upsertPatientRecords({
+    required String userId,
+    required String email,
+    required String fullName,
+    String phone = '',
+    DateTime? dateOfBirth,
+    String? gender,
+    String? address,
+    String? city,
+    String? state,
+    String? pincode,
+  }) async {
+    final dobStr = dateOfBirth == null
+        ? null
+        : '${dateOfBirth.year.toString().padLeft(4, '0')}-${dateOfBirth.month.toString().padLeft(2, '0')}-${dateOfBirth.day.toString().padLeft(2, '0')}';
+
+    final profilePayload = <String, dynamic>{
+      'id': userId,
+      'full_name': fullName.trim(),
+      'email': email,
+      'role': 'patient',
+      'status': 'active',
+      if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+      'date_of_birth': ?dobStr,
+      if (gender != null && gender.trim().isNotEmpty) 'gender': gender.trim(),
+      if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
+      if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+      if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
+      if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
+    };
+
+    try {
+      await _client.from('profiles').upsert(profilePayload);
+    } catch (_) {
+      try {
+        await _client.from('profiles').upsert({
+          'id': userId,
+          'full_name': fullName.trim(),
+          'email': email,
+          'role': 'patient',
+          'status': 'active',
+          if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+        });
+      } catch (_) {}
+    }
+
+    try {
+      await _client.from('patients').upsert({'id': userId});
+    } catch (_) {}
   }
 
   /// Registers a clinic account with `clinics.status = 'pending'` awaiting platform admin approval.
@@ -143,16 +423,52 @@ class AuthService {
     String? pincode,
     String? clinicType,
     String? about,
+    String? licenseNumber,
+    String? operatingHours,
+    String? specialties,
+    double? latitude,
+    double? longitude,
+    String? locationSummary,
   }) async {
     try {
-      final cleanEmail = email.trim().toLowerCase();
-      final res = await _client.auth.signUp(
-        email: cleanEmail,
-        password: password,
+      final cleanEmail = normalizeEmail(email);
+      final cleanClinic = clinicName.trim();
+      final cleanContact = contactName.trim();
+      final cleanPhone = phone.trim();
+      final effectiveAddress = (locationSummary != null &&
+              locationSummary.trim().isNotEmpty &&
+              (address == null || address.trim().isEmpty))
+          ? locationSummary.trim()
+          : address?.trim();
+
+      final detailsParts = <String>[
+        if (licenseNumber != null && licenseNumber.trim().isNotEmpty)
+          'License: ${licenseNumber.trim()}',
+        if (operatingHours != null && operatingHours.trim().isNotEmpty)
+          'Hours: ${operatingHours.trim()}',
+        if (specialties != null && specialties.trim().isNotEmpty)
+          'Specialties: ${specialties.trim()}',
+        if (about != null && about.trim().isNotEmpty) about.trim(),
+      ];
+      final combinedDescription = detailsParts.join(' | ');
+
+      final res = await _repo.signUp(
+        cleanEmail,
+        password,
         data: {
-          'full_name': contactName.trim(),
-          'clinic_name': clinicName.trim(),
+          'full_name': cleanContact,
+          'clinic_name': cleanClinic,
           'role': 'clinic',
+          if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
+          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+          if (effectiveAddress != null && effectiveAddress.isNotEmpty)
+            'address': effectiveAddress,
+          if (clinicType != null && clinicType.trim().isNotEmpty)
+            'clinic_type': clinicType.trim(),
+          if (combinedDescription.isNotEmpty)
+            'description': combinedDescription,
+          'latitude': ?latitude,
+          'longitude': ?longitude,
         },
       );
 
@@ -165,48 +481,118 @@ class AuthService {
       }
 
       if (res.session != null) {
-        try {
-          await _client.from('profiles').upsert({
-            'id': user.id,
-            'full_name': contactName.trim(),
-            'email': cleanEmail,
-            'role': 'clinic',
-            'clinic_name': clinicName.trim(),
-            'status': 'active',
-            if (phone.trim().isNotEmpty) 'phone': phone.trim(),
-            if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
-            if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-            if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
-          });
-        } catch (_) {}
-
-        try {
-          await _client.from('clinics').upsert({
-            'id': user.id,
-            'name': clinicName.trim(),
-            'email': cleanEmail,
-            'phone': phone.trim(),
-            'status': 'pending',
-            if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
-            if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
-            if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
-            if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
-            if (clinicType != null && clinicType.trim().isNotEmpty)
-              'clinic_type': clinicType.trim(),
-            if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
-          });
-        } catch (_) {}
+        await _upsertClinicRecords(
+          userId: user.id,
+          email: cleanEmail,
+          clinicName: cleanClinic,
+          contactName: cleanContact,
+          phone: cleanPhone,
+          address: effectiveAddress,
+          city: city,
+          state: state,
+          pincode: pincode,
+          clinicType: clinicType,
+          about: combinedDescription,
+          latitude: latitude,
+          longitude: longitude,
+        );
+        return const AuthResult(
+          success: true,
+          destinationRoute: '/clinic/pending',
+          requiresEmailConfirmation: false,
+        );
       }
 
-      return AuthResult(
+      return const AuthResult(
         success: true,
-        destinationRoute:
-            res.session != null ? '/clinic/pending' : '/auth/admin-login',
+        destinationRoute: '/auth/admin-login',
+        requiresEmailConfirmation: true,
       );
     } on AuthException catch (e) {
-      return AuthResult(success: false, error: e.message);
+      return AuthResult(success: false, error: friendlyAuthError(e));
     } catch (e) {
       return AuthResult(success: false, error: e.toString());
+    }
+  }
+
+  Future<void> _upsertClinicRecords({
+    required String userId,
+    required String email,
+    required String clinicName,
+    required String contactName,
+    required String phone,
+    String? address,
+    String? city,
+    String? state,
+    String? pincode,
+    String? clinicType,
+    String? about,
+    double? latitude,
+    double? longitude,
+  }) async {
+    try {
+      await _client.from('profiles').upsert({
+        'id': userId,
+        'full_name': contactName.trim(),
+        'email': email,
+        'role': 'clinic',
+        'clinic_name': clinicName.trim(),
+        'status': 'active',
+        if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+        if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+        if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
+        if (pincode != null && pincode.trim().isNotEmpty)
+          'pincode': pincode.trim(),
+      });
+    } catch (_) {
+      try {
+        await _client.from('profiles').upsert({
+          'id': userId,
+          'full_name': contactName.trim(),
+          'email': email,
+          'role': 'clinic',
+          'clinic_name': clinicName.trim(),
+          'status': 'active',
+          if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+        });
+      } catch (_) {}
+    }
+
+    final clinicPayload = <String, dynamic>{
+      'id': userId,
+      'name': clinicName.trim(),
+      'email': email,
+      'phone': phone.trim(),
+      'status': 'pending',
+      if (address != null && address.trim().isNotEmpty) 'address': address.trim(),
+      if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+      if (state != null && state.trim().isNotEmpty) 'state': state.trim(),
+      if (pincode != null && pincode.trim().isNotEmpty) 'pincode': pincode.trim(),
+      if (clinicType != null && clinicType.trim().isNotEmpty)
+        'clinic_type': clinicType.trim(),
+      if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
+      'latitude': ?latitude,
+      'longitude': ?longitude,
+    };
+
+    try {
+      await _client.from('clinics').upsert(clinicPayload);
+    } catch (_) {
+      try {
+        await _client.from('clinics').upsert({
+          'id': userId,
+          'name': clinicName.trim(),
+          'email': email,
+          'phone': phone.trim(),
+          'status': 'pending',
+          if (address != null && address.trim().isNotEmpty)
+            'address': address.trim(),
+          if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+          if (clinicType != null && clinicType.trim().isNotEmpty)
+            'clinic_type': clinicType.trim(),
+          if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
+        });
+      } catch (_) {}
     }
   }
 
@@ -269,13 +655,22 @@ class AuthService {
 
   /// Resolves the destination route for an authenticated user ID and DB role,
   /// enforcing clinic and doctor Platform Admin approval status.
+  /// Platform Admin routing is isolated strictly to [forAdminApp] = true.
   Future<String> resolveRouteForRole({
     required String userId,
     required String? role,
+    bool forAdminApp = false,
   }) async {
     final normalized = role?.trim().toLowerCase();
+    if (forAdminApp) {
+      if (normalized == 'platform_admin') {
+        return '/admin/platform';
+      }
+      return '/admin/login';
+    }
+
     if (normalized == 'platform_admin') {
-      return '/admin/platform-dashboard';
+      return '/auth/roles';
     }
     if (normalized == 'doctor') {
       final docStatus = await getDoctorApprovalStatus(userId);
@@ -307,9 +702,9 @@ class AuthService {
 
   /// Returns the appropriate dashboard route for the currently authenticated
   /// user based on their persistent session and role in `profiles`.
-  Future<String> getInitialRoute() async {
+  Future<String> getInitialRoute({bool forAdminApp = false}) async {
     final user = currentUser;
-    if (user == null) return '/auth/roles';
+    if (user == null) return forAdminApp ? '/admin/login' : '/auth/roles';
     try {
       final profile = await _client
           .from('profiles')
@@ -317,9 +712,13 @@ class AuthService {
           .eq('id', user.id)
           .maybeSingle();
       final role = profile?['role']?.toString().toLowerCase().trim();
-      return await resolveRouteForRole(userId: user.id, role: role);
+      return await resolveRouteForRole(
+        userId: user.id,
+        role: role,
+        forAdminApp: forAdminApp,
+      );
     } catch (_) {
-      return '/patient/dashboard';
+      return forAdminApp ? '/admin/login' : '/patient/dashboard';
     }
   }
 }

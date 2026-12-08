@@ -15,7 +15,14 @@ class PatientDashboard extends StatefulWidget {
 }
 
 class _PatientDashboardState extends State<PatientDashboard> {
-  final SupabaseClient _supabase = Supabase.instance.client;
+  SupabaseClient? get _safeSupabase {
+    try {
+      return Supabase.instance.client;
+    } catch (_) {
+      return null;
+    }
+  }
+
   final ProfileService _profileService = ProfileService();
   final EmergencyRepository _emergencyRepo = EmergencyRepository();
   final ReportAnalysisService _reportService = ReportAnalysisService();
@@ -50,9 +57,10 @@ class _PatientDashboardState extends State<PatientDashboard> {
     }
 
     try {
-      final user = _supabase.auth.currentUser;
+      final client = _safeSupabase;
+      final user = client?.auth.currentUser;
 
-      if (user != null) {
+      if (client != null && user != null) {
         _upcomingAppointment = null;
         _activeMedications = [];
         _latestVitals = null;
@@ -79,7 +87,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         // Live appointment status
         try {
-          final appts = await _supabase
+          final appts = await client
               .from('careflow_appointments')
               .select()
               .eq('patient_id', user.id)
@@ -93,7 +101,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         // Live medications (scheduled doses first, fallback to active prescriptions)
         try {
-          final doses = await _supabase
+          final doses = await client
               .from('careflow_scheduled_doses')
               .select()
               .eq('patient_id', user.id)
@@ -103,7 +111,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
           if (doses.isNotEmpty) {
             _activeMedications = List<Map<String, dynamic>>.from(doses);
           } else {
-            final prescriptions = await _supabase
+            final prescriptions = await client
                 .from('careflow_prescriptions')
                 .select()
                 .eq('patient_id', user.id)
@@ -115,7 +123,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
         // Live latest vitals
         try {
-          final vitals = await _supabase
+          final vitals = await client
               .from('careflow_consultation_vitals')
               .select()
               .eq('patient_id', user.id)
@@ -143,7 +151,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
   }
 
   Future<void> _uploadReportDirectly() async {
-    final user = _supabase.auth.currentUser;
+    final user = _safeSupabase?.auth.currentUser;
     if (user == null || _uploadingReport) return;
 
     try {
@@ -232,34 +240,39 @@ class _PatientDashboardState extends State<PatientDashboard> {
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
-        child: RefreshIndicator(
-          color: AppColors.primaryBlue,
-          onRefresh: _loadPatient,
-          child: CustomScrollView(
-            controller: _scrollController,
-            physics: const AlwaysScrollableScrollPhysics(),
-            slivers: [
-              SliverToBoxAdapter(
-                child: _buildHeader(),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
-                sliver: SliverList(
-                  delegate: SliverChildListDelegate(
-                    [
-                      _buildQuickActionsSection(),
-                      const SizedBox(height: 16),
-                      _buildCareStatusAndHealthCard(),
-                      const SizedBox(height: 16),
-                      _buildMedicationCard(),
-                      const SizedBox(height: 16),
-                      _buildEmergencyContactsCard(),
-                      const SizedBox(height: 12),
-                    ],
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 960),
+            child: RefreshIndicator(
+              color: AppColors.primaryBlue,
+              onRefresh: _loadPatient,
+              child: CustomScrollView(
+                controller: _scrollController,
+                physics: const AlwaysScrollableScrollPhysics(),
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: _buildHeader(),
                   ),
-                ),
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 28),
+                    sliver: SliverList(
+                      delegate: SliverChildListDelegate(
+                        [
+                          _buildQuickActionsSection(),
+                          const SizedBox(height: 16),
+                          _buildCareStatusAndHealthCard(),
+                          const SizedBox(height: 16),
+                          _buildMedicationCard(),
+                          const SizedBox(height: 16),
+                          _buildEmergencyContactsCard(),
+                          const SizedBox(height: 12),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -659,14 +672,20 @@ class _PatientDashboardState extends State<PatientDashboard> {
                             arguments: _upcomingAppointment,
                           ),
                           icon: const Icon(Icons.qr_code_rounded, size: 16),
-                          label: const Text('Ticket & QR', style: TextStyle(fontSize: 12)),
+                          label: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text('Ticket & QR', style: TextStyle(fontSize: 12)),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: OutlinedButton(
                           onPressed: () => _open('/patient/queue/live'),
-                          child: const Text('Live Queue', style: TextStyle(fontSize: 12)),
+                          child: const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text('Live Queue', style: TextStyle(fontSize: 12)),
+                          ),
                         ),
                       ),
                     ],
@@ -1363,11 +1382,13 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
               const SizedBox(height: 3),
 
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
 
                   color: selected
 
@@ -1383,6 +1404,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
                 ),
 
+              ),
               ),
 
             ],

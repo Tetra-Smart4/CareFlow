@@ -287,10 +287,14 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
           ),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _loadDoctorData,
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 920),
+            child: RefreshIndicator(
+              onRefresh: _loadDoctorData,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
           children: [
             const Text(
               'Good morning,',
@@ -353,6 +357,8 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
                             const SizedBox(height: 2),
                             const Text(
                               "Today's Appointments",
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 10,
                                 color: AppColors.muted,
@@ -436,22 +442,29 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
               style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 10),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                crossAxisSpacing: 9,
-                mainAxisSpacing: 9,
-                childAspectRatio: .86,
-              ),
-              itemCount: modules.length,
-              itemBuilder: (context, i) => ModuleCard(
-                icon: iconFor(modules[i]['icon']!),
-                title: modules[i]['title']!,
-                subtitle: modules[i]['subtitle']!,
-                onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
-              ),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final w = constraints.maxWidth;
+                final cols = w < 340 ? 2 : (w >= 680 ? 4 : 3);
+                final aspect = w < 340 ? 1.1 : (w >= 680 ? 1.08 : 0.86);
+                return GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: cols,
+                    crossAxisSpacing: 9,
+                    mainAxisSpacing: 9,
+                    childAspectRatio: aspect,
+                  ),
+                  itemCount: modules.length,
+                  itemBuilder: (context, i) => ModuleCard(
+                    icon: iconFor(modules[i]['icon']!),
+                    title: modules[i]['title']!,
+                    subtitle: modules[i]['subtitle']!,
+                    onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
+                  ),
+                );
+              },
             ),
             const SizedBox(height: 18),
             Card(
@@ -469,6 +482,9 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
               ),
             ),
           ],
+        ),
+            ),
+          ),
         ),
       ),
       bottomNavigationBar: NavigationBar(

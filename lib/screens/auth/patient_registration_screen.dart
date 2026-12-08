@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/color_tokens.dart';
 import '../../services/auth_service.dart';
+import '../../services/location_helper.dart';
+import '../../widgets/location_capture_card.dart';
 
 class PatientRegistrationScreen extends StatefulWidget {
   const PatientRegistrationScreen({super.key});
@@ -16,17 +18,15 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
   final TextEditingController _fullNameController = TextEditingController();
   final TextEditingController _emailController = TextEditingController();
   final TextEditingController _phoneController = TextEditingController();
+  final TextEditingController _cityController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
   final TextEditingController _confirmPasswordController = TextEditingController();
 
-  // PERSONAL & ADDRESS DETAILS
-  final TextEditingController _dobController = TextEditingController();
-  DateTime? _selectedDob;
-  String _selectedGender = 'Male';
-  final TextEditingController _addressController = TextEditingController();
-  final TextEditingController _cityController = TextEditingController();
-  final TextEditingController _stateController = TextEditingController();
-  final TextEditingController _pincodeController = TextEditingController();
+  double? _latitude;
+  double? _longitude;
+  String? _locationSummary;
+  bool _capturingLocation = false;
+  String? _locationError;
 
   bool _obscurePassword = true;
   bool _obscureConfirmPassword = true;
@@ -39,44 +39,32 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
     _fullNameController.dispose();
     _emailController.dispose();
     _phoneController.dispose();
+    _cityController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
-    _dobController.dispose();
-    _addressController.dispose();
-    _cityController.dispose();
-    _stateController.dispose();
-    _pincodeController.dispose();
     super.dispose();
   }
 
-  Future<void> _pickDateOfBirth() async {
-    final now = DateTime.now();
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: _selectedDob ?? DateTime(now.year - 25, 1, 1),
-      firstDate: DateTime(1900),
-      lastDate: now,
-      builder: (context, child) {
-        return Theme(
-          data: Theme.of(context).copyWith(
-            colorScheme: const ColorScheme.light(
-              primary: ColorTokens.primaryBlue,
-              onPrimary: Colors.white,
-              onSurface: ColorTokens.darkNavy,
-            ),
-          ),
-          child: child!,
-        );
-      },
-    );
+  Future<void> _captureLocation() async {
+    if (_capturingLocation) return;
+    setState(() {
+      _capturingLocation = true;
+      _locationError = null;
+    });
 
-    if (picked != null) {
-      setState(() {
-        _selectedDob = picked;
-        _dobController.text =
-            '${picked.year}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
-      });
-    }
+    final res = await LocationHelper.captureCurrentLocation();
+    if (!mounted) return;
+
+    setState(() {
+      _capturingLocation = false;
+      if (res.location != null) {
+        _latitude = res.location!.latitude;
+        _longitude = res.location!.longitude;
+        _locationSummary = res.location!.displaySummary;
+      } else {
+        _locationError = res.error;
+      }
+    });
   }
 
   Future<void> _handleRegister() async {
@@ -105,12 +93,10 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
         password: _passwordController.text,
         fullName: _fullNameController.text.trim(),
         phone: _phoneController.text.trim(),
-        dateOfBirth: _selectedDob,
-        gender: _selectedGender,
-        address: _addressController.text.trim(),
         city: _cityController.text.trim(),
-        state: _stateController.text.trim(),
-        pincode: _pincodeController.text.trim(),
+        latitude: _latitude,
+        longitude: _longitude,
+        locationSummary: _locationSummary,
       );
 
       if (!mounted) return;
@@ -124,10 +110,14 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
       }
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
+        SnackBar(
           backgroundColor: ColorTokens.careGreen,
-          content: Text('Registration successful! Welcome to CareFlow.'),
-          duration: Duration(seconds: 2),
+          content: Text(
+            result.requiresEmailConfirmation
+                ? 'Account created! Please open the confirmation link in your email before signing in.'
+                : 'Registration successful! Welcome to CareFlow.',
+          ),
+          duration: Duration(seconds: result.requiresEmailConfirmation ? 5 : 2),
         ),
       );
 
@@ -323,7 +313,7 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                             ),
                             const SizedBox(height: 14),
 
-                            // ROW 2: Phone Number | Date of Birth
+                            // ROW 2: Phone Number | City / Area (Optional)
                             _buildResponsiveRow(
                               isWide,
                               [
@@ -338,26 +328,25 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                                       Icons.phone_outlined,
                                     ),
                                     validator: (v) {
-                                      if (v == null || v.trim().isEmpty) return 'Phone number is required.';
-                                      if (v.trim().length < 8) return 'Please enter a valid phone number.';
+                                      if (v == null || v.trim().isEmpty) {
+                                        return 'Phone number is required.';
+                                      }
+                                      if (v.trim().length < 8) {
+                                        return 'Please enter a valid phone number.';
+                                      }
                                       return null;
                                     },
                                   ),
                                 ),
                                 _buildField(
-                                  'Date of Birth *',
+                                  'City (Optional)',
                                   TextFormField(
-                                    key: const Key('patient_dob_field'),
-                                    controller: _dobController,
-                                    readOnly: true,
-                                    onTap: _pickDateOfBirth,
+                                    key: const Key('patient_city_field'),
+                                    controller: _cityController,
                                     decoration: _inputDecoration(
-                                      'YYYY-MM-DD',
-                                      Icons.calendar_today_outlined,
-                                      suffix: const Icon(Icons.arrow_drop_down),
+                                      'e.g. Bengaluru',
+                                      Icons.location_city_outlined,
                                     ),
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'DOB is required.' : null,
                                   ),
                                 ),
                               ],
@@ -415,106 +404,41 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                                     ),
                                     validator: (v) {
                                       if (v == null || v.isEmpty) return 'Confirm password.';
-                                      if (v != _passwordController.text) return 'Passwords do not match.';
+                                      if (v != _passwordController.text) {
+                                        return 'Passwords do not match.';
+                                      }
                                       return null;
                                     },
                                   ),
                                 ),
                               ],
-                            ),
-                            const SizedBox(height: 24),
-
-                            // ==========================================
-                            // SECTION 2: PERSONAL DETAILS
-                            // ==========================================
-                            _buildSectionHeader('2. Personal Details', Icons.badge_outlined),
-                            const SizedBox(height: 16),
-
-                            // ROW 4: Gender | City
-                            _buildResponsiveRow(
-                              isWide,
-                              [
-                                _buildField(
-                                  'Gender *',
-                                  DropdownButtonFormField<String>(
-                                    key: const Key('patient_gender_field'),
-                                    initialValue: _selectedGender,
-                                    isExpanded: true,
-                                    decoration: _inputDecoration('', Icons.people_outline),
-                                    items: const [
-                                      DropdownMenuItem(value: 'Male', child: Text('Male')),
-                                      DropdownMenuItem(value: 'Female', child: Text('Female')),
-                                      DropdownMenuItem(value: 'Other', child: Text('Other')),
-                                    ],
-                                    onChanged: (val) {
-                                      if (val != null) setState(() => _selectedGender = val);
-                                    },
-                                  ),
-                                ),
-                                _buildField(
-                                  'City *',
-                                  TextFormField(
-                                    key: const Key('patient_city_field'),
-                                    controller: _cityController,
-                                    decoration: _inputDecoration(
-                                      'City',
-                                      Icons.location_city_outlined,
-                                    ),
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'City required.' : null,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-
-                            // ROW 5: State | Pincode
-                            _buildResponsiveRow(
-                              isWide,
-                              [
-                                _buildField(
-                                  'State *',
-                                  TextFormField(
-                                    key: const Key('patient_state_field'),
-                                    controller: _stateController,
-                                    decoration: _inputDecoration('State', Icons.map_outlined),
-                                    validator: (v) =>
-                                        (v == null || v.trim().isEmpty) ? 'State required.' : null,
-                                  ),
-                                ),
-                                _buildField(
-                                  'Pincode *',
-                                  TextFormField(
-                                    key: const Key('patient_pincode_field'),
-                                    controller: _pincodeController,
-                                    keyboardType: TextInputType.number,
-                                    decoration: _inputDecoration('Pincode', Icons.pin_drop_outlined),
-                                    validator: (v) {
-                                      if (v == null || v.trim().isEmpty) return 'Pincode required.';
-                                      if (v.trim().length < 4) return 'Invalid pincode.';
-                                      return null;
-                                    },
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 14),
-
-                            // ROW 6: Street Address — full width
-                            _buildField(
-                              'Street Address *',
-                              TextFormField(
-                                key: const Key('patient_address_field'),
-                                controller: _addressController,
-                                decoration: _inputDecoration(
-                                  'House / Flat, Street name',
-                                  Icons.home_outlined,
-                                ),
-                                validator: (v) =>
-                                    (v == null || v.trim().isEmpty) ? 'Address is required.' : null,
-                              ),
                             ),
                             const SizedBox(height: 20),
+
+                            // ==========================================
+                            // SECTION 2: LOCATION (USE CURRENT LOCATION)
+                            // ==========================================
+                            _buildSectionHeader(
+                              '2. Location (Optional)',
+                              Icons.my_location_rounded,
+                            ),
+                            const SizedBox(height: 12),
+
+                            LocationCaptureCard(
+                              buttonKey: const Key('patient_use_location_button'),
+                              isCapturing: _capturingLocation,
+                              capturedSummary: _locationSummary,
+                              errorText: _locationError,
+                              onUseCurrentLocation: _captureLocation,
+                              onClear: () => setState(() {
+                                _latitude = null;
+                                _longitude = null;
+                                _locationSummary = null;
+                              }),
+                              helperText:
+                                  'Tap "Use Current Location" to help match nearby doctors and clinics.',
+                            ),
+                            const SizedBox(height: 18),
 
                             // Important UX Notice (Emergency contacts configured post-login)
                             Container(
@@ -679,6 +603,8 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
       padding: const EdgeInsets.only(bottom: 6),
       child: Text(
         text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
         style: const TextStyle(
           fontSize: 13,
           fontWeight: FontWeight.w700,

@@ -72,7 +72,7 @@ class DoctorRepository {
           if (d['consultation_fee'] != null) 'consultation_fee': d['consultation_fee'],
           'approval_status': (d['approval_status'] ?? p['status'] ?? 'pending_admin').toString(),
           if (d['rejection_reason'] != null) 'rejection_reason': d['rejection_reason'],
-          if (cid != null) 'clinic_id': cid,
+          'clinic_id': ?cid,
           if (cid != null) 'clinic_name': clinicNameById[cid] ?? 'Clinic',
           if (l['status'] != null) 'link_status': l['status'],
         };
