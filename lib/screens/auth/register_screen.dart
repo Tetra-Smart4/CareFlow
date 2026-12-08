@@ -82,22 +82,33 @@ class _RegisterScreenState
     });
 
     try {
-      await AuthService().signUp(
-        emailController.text.trim(),
-        passwordController.text,
+      final result = await AuthService().registerPatient(
+        email: emailController.text.trim(),
+        password: passwordController.text,
+        fullName: nameController.text.trim().isNotEmpty
+            ? nameController.text.trim()
+            : 'Patient',
       );
 
       if (!mounted) {
         return;
       }
 
+      if (!result.success) {
+        _showMessage(result.error ?? 'Unable to create account.');
+        return;
+      }
+
       _showMessage(
-        'Account created successfully. Please sign in.',
+        result.destinationRoute == '/patient/dashboard'
+            ? 'Account created! Welcome to CareFlow.'
+            : 'Account created successfully. Please sign in.',
       );
 
-      Navigator.pushReplacementNamed(
+      Navigator.pushNamedAndRemoveUntil(
         context,
-        '/auth/patient-login',
+        result.destinationRoute ?? '/auth/patient-login',
+        (_) => false,
       );
     } catch (e) {
       if (!mounted) {

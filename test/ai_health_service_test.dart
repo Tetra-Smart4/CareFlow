@@ -1,0 +1,173 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'package:careflow/repositories/ai_daily_log_repository.dart';
+import 'package:careflow/services/ai_health_service.dart';
+
+void main() {
+  group('AiHealthService & AiDailyLogRepository careflow-health-chat handling', () {
+    test('logs AuthSessionMissingException and status 401 when no active session exists', () async {
+      final logs = <String>[];
+      final client = SupabaseClient(
+        'http://127.0.0.1:59999',
+        'sb_publishable_test_key',
+      );
+      addTearDown(client.dispose);
+
+      final repo = AiDailyLogRepository(client: client, logger: logs.add);
+      final service = AiHealthService(repository: repo, logger: logs.add);
+
+      final res = await service.sendMessage(message: 'Hello');
+
+      expect(res['is_error'], isTrue);
+      expect(res['error_status'], equals(401));
+      expect(res['error_type'], equals('AuthSessionMissingException'));
+      expect(
+        logs.any((l) => l.contains('status: 401') && l.contains('AuthSessionMissingException')),
+        isTrue,
+      );
+      expect(
+        logs.any((l) => l.contains('[AiHealthService]') && l.contains('status: 401')),
+        isTrue,
+      );
+    });
+
+    test('logs exact HTTP status code and FunctionException details on 401/500 failure', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final capturedHeaders = <Map<String, String>>[];
+      server.listen((HttpRequest req) async {
+        final headerMap = <String, String>{};
+        req.headers.forEach((name, values) {
+          headerMap[name.toLowerCase()] = values.join(', ');
+        });
+        capturedHeaders.add(headerMap);
+
+        final body = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        final msg = decoded['message']?.toString() ?? '';
+
+        req.response.headers.contentType = ContentType.json;
+        if (msg == 'trigger_401') {
+          req.response.statusCode = 401;
+          req.response.write(jsonEncode({'error': 'Unauthorized: Invalid or expired token'}));
+        } else if (msg == 'trigger_500') {
+          req.response.statusCode = 500;
+          req.response.write(jsonEncode({'error': 'Internal Server Error'}));
+        } else if (msg == 'trigger_empty_reply') {
+          req.response.statusCode = 200;
+          req.response.write(jsonEncode({'intent': 'general_question', 'reply': ''}));
+        } else {
+          req.response.statusCode = 200;
+          req.response.write(jsonEncode({
+            'intent': 'casual_chat',
+            'reply': 'Hi! How can I help today?',
+            'should_log_to_timeline': false,
+            'structured_tags': {
+              'symptoms': <String>[],
+              'severity': '',
+              'triggers': <String>[],
+              'meds_mentioned': <String>[],
+              'summary': '',
+            },
+            'saved_memories': <Map<String, dynamic>>[],
+            'log_date': '2026-12-04',
+            'saved_log': null,
+          }));
+        }
+        await req.response.close();
+      });
+
+      final logs = <String>[];
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final repo = AiDailyLogRepository(client: client, logger: logs.add);
+      final service = AiHealthService(repository: repo, logger: logs.add);
+
+      // 1. Verify 401 FunctionException logging
+      final res401 = await service.sendMessage(message: 'trigger_401');
+      expect(res401['is_error'], isTrue);
+      expect(res401['error_status'], equals(401));
+      expect(
+        logs.any(
+          (l) =>
+              l.contains('FunctionsHttpException') &&
+              l.contains('status: 401') &&
+              l.contains('Invalid or expired token'),
+        ),
+        isTrue,
+      );
+
+      // 2. Verify 500 FunctionException logging
+      logs.clear();
+      final res500 = await service.sendMessage(message: 'trigger_500');
+      expect(res500['is_error'], isTrue);
+      expect(res500['error_status'], equals(500));
+      expect(
+        logs.any(
+          (l) =>
+              l.contains('FunctionsHttpException') &&
+              l.contains('status: 500') &&
+              l.contains('Internal Server Error'),
+        ),
+        isTrue,
+      );
+
+      // 3. Verify empty reply on 200 is logged with status 200
+      logs.clear();
+      final resEmpty = await service.sendMessage(message: 'trigger_empty_reply');
+      expect(resEmpty['is_error'], isTrue);
+      expect(resEmpty['error_status'], equals(200));
+      expect(
+        logs.any((l) => l.contains('status: 200') && l.contains('invalid/empty reply')),
+        isTrue,
+      );
+
+      // 4. Verify successful call and auth headers sent by supabase-dart
+      logs.clear();
+      final resOk = await service.sendMessage(message: 'Hello');
+      expect(resOk['is_error'], isNull);
+      expect(resOk['reply'], equals('Hi! How can I help today?'));
+      expect(logs, isEmpty);
+
+      expect(capturedHeaders.last['authorization'], equals('Bearer user_jwt_token_123'));
+      expect(capturedHeaders.last['apikey'], equals('sb_publishable_test_key'));
+    });
+
+    test('logs FunctionsFetchException with status 0 on transport failure', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final closedPort = server.port;
+      await server.close(force: true);
+
+      final logs = <String>[];
+      final client = SupabaseClient(
+        'http://127.0.0.1:$closedPort',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final repo = AiDailyLogRepository(client: client, logger: logs.add);
+      final service = AiHealthService(repository: repo, logger: logs.add);
+
+      final res = await service.sendMessage(message: 'Hello');
+
+      expect(res['is_error'], isTrue);
+      expect(res['error_status'], equals(0));
+      expect(res['error_type'], equals('FunctionsFetchException'));
+      expect(
+        logs.any((l) => l.contains('FunctionsFetchException') && l.contains('status: 0')),
+        isTrue,
+      );
+    });
+  });
+}

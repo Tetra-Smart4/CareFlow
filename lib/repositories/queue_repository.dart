@@ -32,8 +32,47 @@ class QueueRepository {
     }
   }
 
-  /// Patient joins live queue.
+  /// Fetches live clinic queue counter row from `careflow_queue_counters`.
+  Future<Map<String, dynamic>> getCounter(String clinicId) async {
+    try {
+      final row = await client
+          .from('careflow_queue_counters')
+          .select()
+          .eq('clinic_id', clinicId)
+          .maybeSingle();
+      if (row != null) return Map<String, dynamic>.from(row);
+    } catch (_) {}
+    return {
+      'clinic_id': clinicId,
+      'now_serving': 0,
+      'current_token': 0,
+    };
+  }
+
+  /// Patient or clinic joins live queue (supports atomic QR scan RPC when `qr_token` & `clinic_id` are supplied).
   Future<Map<String, dynamic>> checkIn(Map<String, dynamic> values) async {
+    final qrToken = values['qr_token']?.toString().trim();
+    final clinicId = values['clinic_id']?.toString().trim();
+    if (qrToken != null &&
+        qrToken.isNotEmpty &&
+        clinicId != null &&
+        clinicId.isNotEmpty) {
+      final rpcRes = await client.rpc(
+        'careflow_clinic_scan_qr',
+        params: {
+          'p_qr_token': qrToken,
+          'p_clinic_id': clinicId,
+        },
+      );
+      final map = rpcRes is Map
+          ? Map<String, dynamic>.from(rpcRes)
+          : <String, dynamic>{'success': true};
+      if (map['success'] == true && map['appointment_id'] != null) {
+        await _syncQueueRowForAppointment(map);
+      }
+      return map;
+    }
+
     final payload = Map<String, dynamic>.from(values);
     if (!payload.containsKey('status')) {
       payload['status'] = 'WAITING';
@@ -43,7 +82,47 @@ class QueueRepository {
         .insert(payload)
         .select()
         .single();
-    return Map<String, dynamic>.from(data);
+    return {
+      ...Map<String, dynamic>.from(data),
+      'success': true,
+      if (!data.containsKey('token_number') && data['token_no'] != null)
+        'token_number': data['token_no'],
+    };
+  }
+
+  Future<void> _syncQueueRowForAppointment(Map<String, dynamic> scanResult) async {
+    try {
+      final apptId = scanResult['appointment_id']?.toString();
+      if (apptId == null || apptId.isEmpty) return;
+
+      final existing = await client
+          .from('careflow_queue')
+          .select('id')
+          .eq('appointment_id', apptId)
+          .maybeSingle();
+      if (existing != null) return;
+
+      String? patientName;
+      final pid = scanResult['patient_id']?.toString();
+      if (pid != null && pid.isNotEmpty) {
+        final prof = await client
+            .from('profiles')
+            .select('full_name')
+            .eq('id', pid)
+            .maybeSingle();
+        patientName = prof?['full_name']?.toString();
+      }
+
+      await client.from('careflow_queue').insert({
+        'appointment_id': apptId,
+        'clinic_id': scanResult['clinic_id'],
+        'doctor_id': scanResult['doctor_id'],
+        'patient_id': pid,
+        if (patientName != null) 'patient_name': patientName,
+        'token_no': scanResult['token_number'],
+        'status': 'WAITING',
+      });
+    } catch (_) {}
   }
 
   /// Update queue status: WAITING -> CALLED -> IN_CONSULTATION -> COMPLETED
@@ -63,16 +142,43 @@ class QueueRepository {
     await client.from('careflow_queue').update(updates).eq('id', id);
   }
 
+  /// Clinic-level race-safe "Call Next Patient" backed by `careflow_call_next_patient` RPC (`FOR UPDATE SKIP LOCKED`).
+  Future<Map<String, dynamic>> callNext(String clinicId) async {
+    final rpcRes = await client.rpc(
+      'careflow_call_next_patient',
+      params: {'p_clinic_id': clinicId},
+    );
+    final res = rpcRes is Map
+        ? Map<String, dynamic>.from(rpcRes)
+        : <String, dynamic>{'success': false};
+
+    if (res['success'] == true && res['appointment_id'] != null) {
+      try {
+        await client
+            .from('careflow_queue')
+            .update({'status': 'IN_CONSULTATION'})
+            .eq('appointment_id', res['appointment_id']);
+      } catch (_) {}
+    }
+
+    return res;
+  }
+
   /// Doctor's "Call Next Patient" workflow:
-  /// Completes any in-progress patient and calls the earliest WAITING patient.
+  /// Calls `careflow_call_next_patient` RPC (`FOR UPDATE SKIP LOCKED`) when a clinic context
+  /// is present and keeps `careflow_queue` synchronized for Realtime views.
   Future<Map<String, dynamic>?> callNextPatient(String doctorId) async {
     try {
+      // Mark currently active entries for this doctor as COMPLETED first
       final active = await client
           .from('careflow_queue')
-          .select('id, appointment_id')
+          .select('id, appointment_id, clinic_id')
           .eq('doctor_id', doctorId)
           .inFilter('status', ['CALLED', 'IN_CONSULTATION']);
+
+      String? clinicId;
       for (final row in active) {
+        clinicId ??= row['clinic_id']?.toString();
         await updateStatus(row['id'].toString(), 'COMPLETED');
         if (row['appointment_id'] != null) {
           await client
@@ -82,6 +188,61 @@ class QueueRepository {
         }
       }
 
+      if (clinicId == null || clinicId.isEmpty) {
+        final nextQueueRow = await client
+            .from('careflow_queue')
+            .select('clinic_id')
+            .eq('doctor_id', doctorId)
+            .eq('status', 'WAITING')
+            .order('token_no', ascending: true)
+            .limit(1)
+            .maybeSingle();
+        clinicId = nextQueueRow?['clinic_id']?.toString();
+      }
+
+      if (clinicId == null || clinicId.isEmpty) {
+        final assoc = await client
+            .from('clinic_doctors')
+            .select('clinic_id')
+            .eq('doctor_id', doctorId)
+            .eq('active', true)
+            .limit(1)
+            .maybeSingle();
+        clinicId = assoc?['clinic_id']?.toString();
+      }
+
+      if (clinicId != null && clinicId.isNotEmpty) {
+        final rpcRes = await client.rpc(
+          'careflow_call_next_patient',
+          params: {'p_clinic_id': clinicId},
+        );
+        if (rpcRes is Map && rpcRes['success'] == true) {
+          final apptId = rpcRes['appointment_id']?.toString();
+          final tokenNo = rpcRes['now_serving'];
+          if (apptId != null && apptId.isNotEmpty) {
+            final matchingQueue = await client
+                .from('careflow_queue')
+                .select()
+                .eq('appointment_id', apptId)
+                .maybeSingle();
+            if (matchingQueue != null) {
+              await updateStatus(matchingQueue['id'].toString(), 'CALLED');
+              return {
+                ...Map<String, dynamic>.from(matchingQueue),
+                'status': 'CALLED',
+                'token_no': matchingQueue['token_no'] ?? tokenNo,
+              };
+            }
+          }
+          return {
+            ...Map<String, dynamic>.from(rpcRes),
+            'token_no': tokenNo,
+            'status': 'CALLED',
+          };
+        }
+      }
+
+      // Graceful fallback for walk-in queue rows not backed by an appointment row
       final nextList = await client
           .from('careflow_queue')
           .select()

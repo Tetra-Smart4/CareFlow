@@ -18,27 +18,23 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
 
   String? doctorId;
   String doctorName = 'Select Doctor';
+  String? clinicName;
+  num? approvedFee;
 
   List<Map<String, dynamic>> _availableDoctors = [];
   bool _loadingDoctors = false;
 
   DateTime selectedDate = DateTime.now().add(const Duration(days: 1));
-  String selectedTime = '10:00 AM';
+  String selectedTime = '';
 
   bool isBooking = false;
   bool isLoadingClinic = true;
+  bool _loadingSlots = false;
 
   String? clinicId;
   String? errorMessage;
 
-  final List<String> timeSlots = const [
-    '09:00 AM',
-    '09:30 AM',
-    '10:00 AM',
-    '10:30 AM',
-    '11:00 AM',
-    '11:30 AM',
-  ];
+  List<String> timeSlots = const [];
 
   @override
   void initState() {
@@ -67,6 +63,12 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
               arguments['full_name'] ??
               arguments['name'])
           ?.toString();
+      final receivedClinicId =
+          (arguments['clinicId'] ?? arguments['clinic_id'])?.toString();
+      final receivedClinicName =
+          (arguments['clinicName'] ?? arguments['clinic_name'])?.toString();
+      final receivedFee =
+          arguments['approved_fee'] ?? arguments['consultation_fee'];
 
       if (receivedDoctorId != null && receivedDoctorId.isNotEmpty) {
         setState(() {
@@ -75,8 +77,23 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
               receivedDoctorName.trim().isNotEmpty) {
             doctorName = receivedDoctorName.trim();
           }
+          if (receivedClinicId != null && receivedClinicId.isNotEmpty) {
+            clinicId = receivedClinicId;
+          }
+          if (receivedClinicName != null &&
+              receivedClinicName.trim().isNotEmpty) {
+            clinicName = receivedClinicName.trim();
+          }
+          if (receivedFee is num) {
+            approvedFee = receivedFee;
+          }
         });
-        _loadClinicForDoctor(receivedDoctorId);
+        if (receivedClinicId != null && receivedClinicId.isNotEmpty) {
+          setState(() => isLoadingClinic = false);
+          _loadSlots();
+        } else {
+          _loadClinicForDoctor(receivedDoctorId);
+        }
         return;
       }
     }
@@ -92,7 +109,10 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     });
 
     try {
-      final docs = await doctorRepository.list();
+      var docs = await doctorRepository.discoverApprovedClinicDoctors();
+      if (docs.isEmpty) {
+        docs = await doctorRepository.list();
+      }
       if (!mounted) return;
 
       if (docs.isEmpty) {
@@ -100,7 +120,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
           _availableDoctors = [];
           _loadingDoctors = false;
           isLoadingClinic = false;
-          errorMessage = 'No doctors are available in the clinic yet.';
+          errorMessage = 'No active doctors are available in approved clinics yet.';
         });
         return;
       }
@@ -111,9 +131,17 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         _loadingDoctors = false;
         doctorId = firstDoc['id']?.toString();
         doctorName = firstDoc['full_name']?.toString() ?? 'Doctor';
+        clinicId = firstDoc['clinic_id']?.toString();
+        clinicName = firstDoc['clinic_name']?.toString();
+        approvedFee = firstDoc['approved_fee'] is num
+            ? firstDoc['approved_fee'] as num
+            : null;
       });
 
-      if (doctorId != null && doctorId!.isNotEmpty) {
+      if (clinicId != null && clinicId!.isNotEmpty) {
+        setState(() => isLoadingClinic = false);
+        await _loadSlots();
+      } else if (doctorId != null && doctorId!.isNotEmpty) {
         await _loadClinicForDoctor(doctorId!);
       } else {
         setState(() => isLoadingClinic = false);
@@ -137,21 +165,12 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     try {
       var result = await Supabase.instance.client
           .from('clinic_doctors')
-          .select('clinic_id')
+          .select('clinic_id, consultation_fee')
           .eq('doctor_id', selectedDoctorId)
+          .eq('active', true)
+          .eq('status', 'active')
           .limit(1)
           .maybeSingle();
-
-      if (result == null || result['clinic_id'] == null) {
-        final fallbackClinic = await Supabase.instance.client
-            .from('clinics')
-            .select('id')
-            .limit(1)
-            .maybeSingle();
-        if (fallbackClinic != null && fallbackClinic['id'] != null) {
-          result = {'clinic_id': fallbackClinic['id']};
-        }
-      }
 
       if (!mounted) return;
 
@@ -159,16 +178,56 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         setState(() {
           clinicId = null;
           isLoadingClinic = false;
-          errorMessage = 'No clinic is assigned to this doctor yet.';
+          timeSlots = const [];
+          selectedTime = '';
+          errorMessage = 'This doctor does not currently have an active clinic association.';
         });
         return;
       }
 
+      final resolvedCid = result['clinic_id'].toString();
+      String? resolvedClinicName = clinicName;
+      num? resolvedFee = approvedFee;
+      try {
+        final clin = await Supabase.instance.client
+            .from('clinics')
+            .select('name, status')
+            .eq('id', resolvedCid)
+            .maybeSingle();
+        if (clin != null) {
+          if ((clin['status'] ?? 'approved').toString().toLowerCase() != 'approved') {
+            setState(() {
+              clinicId = null;
+              isLoadingClinic = false;
+              timeSlots = const [];
+              selectedTime = '';
+              errorMessage = 'The assigned clinic is not currently approved for bookings.';
+            });
+            return;
+          }
+          resolvedClinicName = clin['name']?.toString();
+        }
+        final feeRow = await Supabase.instance.client
+            .from('careflow_doctor_clinic_fees')
+            .select('approved_fee, proposal_status')
+            .eq('doctor_id', selectedDoctorId)
+            .eq('clinic_id', resolvedCid)
+            .eq('proposal_status', 'approved')
+            .maybeSingle();
+        if (feeRow?['approved_fee'] is num) {
+          resolvedFee = feeRow!['approved_fee'] as num;
+        }
+      } catch (_) {}
+
+      if (!mounted) return;
       setState(() {
-        clinicId = result!['clinic_id'].toString();
+        clinicId = resolvedCid;
+        clinicName = resolvedClinicName;
+        approvedFee = resolvedFee;
         isLoadingClinic = false;
         errorMessage = null;
       });
+      await _loadSlots();
     } catch (error) {
       if (!mounted) return;
 
@@ -176,6 +235,36 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         clinicId = null;
         isLoadingClinic = false;
         errorMessage = 'Unable to load the doctor clinic.';
+      });
+    }
+  }
+
+  Future<void> _loadSlots() async {
+    if (doctorId == null || doctorId!.isEmpty) return;
+    setState(() {
+      _loadingSlots = true;
+    });
+
+    try {
+      final fetched = await appointmentService.getAvailableSlots(
+        doctorId: doctorId!,
+        date: selectedDate,
+        clinicId: clinicId,
+      );
+      if (!mounted) return;
+      setState(() {
+        timeSlots = fetched;
+        selectedTime = fetched.contains(selectedTime)
+            ? selectedTime
+            : (fetched.isNotEmpty ? fetched.first : '');
+        _loadingSlots = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        timeSlots = const [];
+        selectedTime = '';
+        _loadingSlots = false;
       });
     }
   }
@@ -202,23 +291,27 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
       return;
     }
 
+    if (selectedTime.isEmpty) {
+      _showMessage('Please choose an available time slot.');
+      return;
+    }
+
     setState(() {
       isBooking = true;
       errorMessage = null;
     });
 
     try {
-      final appointment = await appointmentService.create({
-        'patient_id': user.id,
-        'doctor_id': doctorId,
-        'clinic_id': clinicId,
-        'appointment_date': _formatDateForDatabase(selectedDate),
-        'appointment_time': _formatTimeForDatabase(selectedTime),
-        'reason': reasonController.text.trim().isEmpty
+      final appointment = await appointmentService.bookAppointment(
+        patientId: user.id,
+        doctorId: doctorId!,
+        clinicId: clinicId!,
+        appointmentDate: _formatDateForDatabase(selectedDate),
+        appointmentTime: _formatTimeForDatabase(selectedTime),
+        reason: reasonController.text.trim().isEmpty
             ? null
             : reasonController.text.trim(),
-        'status': 'confirmed',
-      });
+      );
 
       if (!mounted) return;
 
@@ -229,6 +322,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
           'appointment': appointment,
           'doctorId': doctorId,
           'doctorName': doctorName,
+          'clinicName': clinicName,
           'appointmentDate': selectedDate,
           'appointmentTime': selectedTime,
         },
@@ -335,7 +429,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     final dates = _nextSevenDays();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Book Appointment')),
+      appBar: AppBar(title: const Text('Book In-Clinic Visit')),
       body: _loadingDoctors
           ? const Center(child: CircularProgressIndicator())
           : ListView(
@@ -383,12 +477,32 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                             doctorId = newId;
                             doctorName =
                                 picked['full_name']?.toString() ?? 'Doctor';
+                            clinicName = picked['clinic_name']?.toString();
+                            approvedFee = picked['approved_fee'] is num
+                                ? picked['approved_fee'] as num
+                                : null;
                           });
-                          _loadClinicForDoctor(newId);
+                          final pickedCid = picked['clinic_id']?.toString();
+                          if (pickedCid != null && pickedCid.isNotEmpty) {
+                            setState(() {
+                              clinicId = pickedCid;
+                              isLoadingClinic = false;
+                            });
+                            _loadSlots();
+                          } else {
+                            _loadClinicForDoctor(newId);
+                          }
                         },
                       ),
                     ),
                   ),
+                  if (clinicName != null && clinicName!.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '$clinicName${approvedFee != null ? ' • Fee: ₹$approvedFee' : ''}',
+                      style: const TextStyle(fontSize: 13, color: Colors.grey),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                 ] else ...[
                   Text(
@@ -399,9 +513,15 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                     ),
                   ),
                   const SizedBox(height: 4),
-                  const Text(
-                    'CareFlow Doctor',
-                    style: TextStyle(color: Colors.grey, fontSize: 15),
+                  Text(
+                    [
+                      if (clinicName != null && clinicName!.isNotEmpty)
+                        clinicName!
+                      else
+                        'CareFlow Doctor',
+                      if (approvedFee != null) 'Fee: ₹$approvedFee',
+                    ].join(' • '),
+                    style: const TextStyle(color: Colors.grey, fontSize: 15),
                   ),
                   const SizedBox(height: 20),
                 ],
@@ -450,6 +570,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                     setState(() {
                       selectedDate = date;
                     });
+                    _loadSlots();
                   },
                 );
               },
@@ -459,27 +580,41 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
           const SizedBox(height: 24),
 
           const Text(
-            'Select Time Slot',
+            'Available Time Slots',
             style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
           ),
 
           const SizedBox(height: 10),
 
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: timeSlots.map((time) {
-              return ChoiceChip(
-                label: Text(time),
-                selected: selectedTime == time,
-                onSelected: (_) {
-                  setState(() {
-                    selectedTime = time;
-                  });
-                },
-              );
-            }).toList(),
-          ),
+          if (_loadingSlots)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (timeSlots.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text(
+                'No available time slots for this date. Please select another day.',
+                style: TextStyle(color: Colors.grey),
+              ),
+            )
+          else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: timeSlots.map((time) {
+                return ChoiceChip(
+                  label: Text(time),
+                  selected: selectedTime == time,
+                  onSelected: (_) {
+                    setState(() {
+                      selectedTime = time;
+                    });
+                  },
+                );
+              }).toList(),
+            ),
 
           const SizedBox(height: 20),
 
@@ -500,7 +635,13 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
             width: double.infinity,
             height: 52,
             child: FilledButton(
-              onPressed: isBooking || isLoadingClinic ? null : _bookAppointment,
+              onPressed: isBooking ||
+                      isLoadingClinic ||
+                      _loadingSlots ||
+                      selectedTime.isEmpty ||
+                      clinicId == null
+                  ? null
+                  : _bookAppointment,
               child: isBooking
                   ? const SizedBox(
                       width: 22,
@@ -510,7 +651,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                   : Text(
                       isLoadingClinic
                           ? 'Loading Clinic...'
-                          : 'Book Appointment',
+                          : 'Book Clinic Visit',
                     ),
             ),
           ),

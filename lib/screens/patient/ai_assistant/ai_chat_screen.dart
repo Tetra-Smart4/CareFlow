@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
@@ -8,7 +10,16 @@ import '../../../services/ai_health_service.dart';
 import '../../../services/report_analysis_service.dart';
 
 class AiChatScreen extends StatefulWidget {
-  const AiChatScreen({super.key});
+  const AiChatScreen({
+    super.key,
+    this.initialPrompt,
+    this.openUploadOnStart = false,
+    this.startVoiceOnStart = false,
+  });
+
+  final String? initialPrompt;
+  final bool openUploadOnStart;
+  final bool startVoiceOnStart;
 
   @override
   State<AiChatScreen> createState() => _AiChatScreenState();
@@ -20,9 +31,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final FocusNode _inputFocusNode = FocusNode();
+  final SpeechToText _speech = SpeechToText();
 
   bool _loading = true;
   bool _sending = false;
+  bool _listening = false;
+  bool _argsHandled = false;
   DateTime? _selectedDate;
   List<Map<String, dynamic>> _logs = [];
 
@@ -33,11 +47,122 @@ class _AiChatScreenState extends State<AiChatScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_argsHandled) return;
+    _argsHandled = true;
+
+    String? prompt = widget.initialPrompt;
+    var shouldOpenUpload = widget.openUploadOnStart;
+    var shouldStartVoice = widget.startVoiceOnStart;
+
+    final args = ModalRoute.of(context)?.settings.arguments;
+    if (args is Map) {
+      prompt ??= args['initial_prompt']?.toString() ?? args['prompt']?.toString();
+      if (args['open_upload'] == true) shouldOpenUpload = true;
+      if (args['start_voice'] == true) shouldStartVoice = true;
+    }
+
+    if (prompt != null && prompt.trim().isNotEmpty) {
+      final initialText = prompt.trim();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _prefillPrompt(initialText);
+      });
+    } else if (shouldOpenUpload) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _pickAndUploadReport();
+      });
+    } else if (shouldStartVoice) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _toggleVoiceInput();
+      });
+    }
+  }
+
+  @override
   void dispose() {
+    _speech.stop();
     _controller.dispose();
     _scrollController.dispose();
     _inputFocusNode.dispose();
     super.dispose();
+  }
+
+  Future<Map<String, dynamic>?> _tryGetLocationContext() async {
+    try {
+      final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+      if (!serviceEnabled) return null;
+      final perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        return null;
+      }
+      final pos = await Geolocator.getLastKnownPosition() ??
+          await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.low,
+              timeLimit: Duration(seconds: 3),
+            ),
+          );
+      return {'latitude': pos.latitude, 'longitude': pos.longitude};
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _toggleVoiceInput() async {
+    if (_listening) {
+      await _speech.stop();
+      if (mounted) setState(() => _listening = false);
+      return;
+    }
+
+    try {
+      final available = await _speech.initialize(
+        onStatus: (status) {
+          if (status == 'done' || status == 'notListening') {
+            if (mounted) setState(() => _listening = false);
+          }
+        },
+        onError: (_) {
+          if (mounted) setState(() => _listening = false);
+        },
+      );
+      if (!available) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Voice dictation is unavailable on this device. Please type your message.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      setState(() => _listening = true);
+      await _speech.listen(
+        onResult: (res) {
+          if (!mounted) return;
+          setState(() {
+            _controller.text = res.recognizedWords;
+            _controller.selection = TextSelection.collapsed(
+              offset: _controller.text.length,
+            );
+          });
+        },
+      );
+    } catch (_) {
+      if (mounted) {
+        setState(() => _listening = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not start microphone dictation.'),
+          ),
+        );
+      }
+    }
   }
 
   String? get _selectedDateStr {
@@ -148,18 +273,36 @@ class _AiChatScreenState extends State<AiChatScreen> {
     });
     _scrollToBottom();
 
+    final locationCtx = await _tryGetLocationContext();
     final result = await _service.sendMessage(
       message: text,
       targetDate: _selectedDateStr,
       history: history,
+      location: locationCtx,
     );
 
-    final rawReply = result['reply']?.toString().trim() ?? '';
+    final rawReply =
+        (result['response'] ?? result['reply'])?.toString().trim() ?? '';
     final replyText = rawReply.isNotEmpty
         ? rawReply
         : 'I could not get a response right now. Please try again.';
     final savedMemories = result['saved_memories'] is List
         ? (result['saved_memories'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final persistence = result['persistence'] is Map
+        ? Map<String, dynamic>.from(result['persistence'] as Map)
+        : <String, dynamic>{};
+    final recDoctors = result['recommended_doctors'] is List
+        ? (result['recommended_doctors'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final medInfo = result['medicine_info'] is List
+        ? (result['medicine_info'] as List)
             .whereType<Map>()
             .map((e) => Map<String, dynamic>.from(e))
             .toList()
@@ -173,14 +316,19 @@ class _AiChatScreenState extends State<AiChatScreen> {
           _logs[lastIdx] = {
             'raw_message': text,
             'ai_reply': replyText,
-            'intent': result['intent'],
-            'should_log_to_timeline': result['should_log_to_timeline'],
+            'intent': result['mode'] ?? result['intent'],
+            'should_log_to_timeline':
+                result['log_to_timeline'] ?? result['should_log_to_timeline'],
             'structured_tags': result['structured_tags'],
             'saved_memories': savedMemories,
+            'persistence': persistence,
+            'recommended_doctors': recDoctors,
+            'medicine_info': medInfo,
             'log_date': result['log_date'],
             'created_at':
                 result['saved_log']?['created_at'] ?? DateTime.now().toIso8601String(),
-            'is_error': result['is_error'] == true,
+            'is_error': result['is_error'] == true ||
+                persistence['db_saved'] == false,
           };
         }
       });
@@ -238,8 +386,21 @@ class _AiChatScreenState extends State<AiChatScreen> {
         mimeType: mimeType,
       );
 
+      final persistence = extraction['persistence'] is Map
+          ? Map<String, dynamic>.from(extraction['persistence'] as Map)
+          : <String, dynamic>{};
+      final isVerifiedSaved = persistence['storage_saved'] == true &&
+          persistence['db_saved'] == true;
+
+      if (!isVerifiedSaved) {
+        throw Exception(
+          persistence['error']?.toString() ??
+              'Report upload could not be verified in Storage and Database.',
+        );
+      }
+
       final summary = (extraction['plain_summary'] ??
-              'Your report "${file.name}" was analyzed and saved to your medical records.')
+              'Your report "${file.name}" was analyzed.')
           .toString()
           .trim();
       final type = (extraction['report_type'] ?? 'Medical Report').toString();
@@ -250,8 +411,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           ? '\n\nKey highlights:\n• ${flagged.join('\n• ')}'
           : '';
 
-      final aiText =
-          '$type$dateLabel\n\n$summary$flaggedSection\n\nSaved to your Multi-Year Medical Records. You can ask me about this report anytime.';
+      final aiText = '$type$dateLabel\n\n$summary$flaggedSection';
 
       if (mounted) {
         setState(() {
@@ -263,6 +423,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               'ai_reply': aiText,
               'structured_tags': null,
               'saved_memories': const <Map<String, dynamic>>[],
+              'persistence': persistence,
               'created_at': DateTime.now().toIso8601String(),
             };
           }
@@ -507,26 +668,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
               alignment: WrapAlignment.center,
               children: [
                 _buildQuickChip(
+                  Icons.healing_outlined,
+                  'How to recover from cold?',
+                  () => _sendMessage('How to recover from cold?'),
+                ),
+                _buildQuickChip(
+                  Icons.description_outlined,
+                  'Explain my last report',
+                  () => _sendMessage('Explain my last report in simple terms.'),
+                ),
+                _buildQuickChip(
+                  Icons.local_hospital_outlined,
+                  'Find a nearby doctor',
+                  () => _sendMessage('Find an approved doctor at a nearby clinic.'),
+                ),
+                _buildQuickChip(
                   Icons.edit_note_rounded,
                   'Log how I feel today',
                   () => _prefillPrompt('Today I feel '),
-                ),
-                _buildQuickChip(
-                  Icons.medication_outlined,
-                  'I just took my medicine',
-                  () => _prefillPrompt('I just took '),
-                ),
-                _buildQuickChip(
-                  Icons.history_rounded,
-                  'What happened today?',
-                  () => _sendMessage('What happened today?'),
-                ),
-                _buildQuickChip(
-                  Icons.timeline_rounded,
-                  'Summarize my medical history',
-                  () => _sendMessage(
-                    'Summarize my past medical reports and health history.',
-                  ),
                 ),
                 _buildQuickChip(
                   Icons.upload_file_rounded,
@@ -581,6 +740,21 @@ class _AiChatScreenState extends State<AiChatScreen> {
         final rawMemories = log['saved_memories'];
         final savedMemories = rawMemories is List
             ? rawMemories
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
+            : <Map<String, dynamic>>[];
+        final persistence = log['persistence'] is Map
+            ? Map<String, dynamic>.from(log['persistence'] as Map)
+            : null;
+        final recDoctors = log['recommended_doctors'] is List
+            ? (log['recommended_doctors'] as List)
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
+            : <Map<String, dynamic>>[];
+        final medInfo = log['medicine_info'] is List
+            ? (log['medicine_info'] as List)
                 .whereType<Map>()
                 .map((e) => Map<String, dynamic>.from(e))
                 .toList()
@@ -704,9 +878,19 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             _buildStructuredTags(
                               Map<String, dynamic>.from(structuredTags),
                             ),
+                          if (persistence != null)
+                            _buildPersistenceBadge(
+                              persistence,
+                              onRetry: rawMessage.isNotEmpty
+                                  ? () => _sendMessage(rawMessage)
+                                  : null,
+                            ),
                         ],
                       ),
                     ),
+                    if (medInfo.isNotEmpty) _buildMedicineCards(medInfo),
+                    if (recDoctors.isNotEmpty)
+                      _buildRecommendedDoctorCards(recDoctors),
                     if (savedMemories.isNotEmpty)
                       _buildSavedMemoriesBadges(savedMemories),
                     if (timeLabel.isNotEmpty)
@@ -903,6 +1087,271 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  Widget _buildPersistenceBadge(
+    Map<String, dynamic> persistence, {
+    VoidCallback? onRetry,
+  }) {
+    final storageSaved = persistence['storage_saved'] == true;
+    final dbSaved = persistence['db_saved'] == true;
+    final logSaved = persistence['log_saved'] == true;
+    final memoryCount = (persistence['memory_count'] as num?)?.toInt() ?? 0;
+
+    if (!dbSaved) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 10),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: const Color(0xFFFEF2F2),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: AppColors.error.withValues(alpha: 0.3)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.error_outline, size: 14, color: AppColors.error),
+              const SizedBox(width: 6),
+              const Text(
+                'Save Failed',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.error,
+                ),
+              ),
+              if (onRetry != null) ...[
+                const SizedBox(width: 8),
+                InkWell(
+                  onTap: onRetry,
+                  child: const Text(
+                    'Retry',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primaryBlue,
+                      decoration: TextDecoration.underline,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (!storageSaved && !logSaved && memoryCount == 0) {
+      return const SizedBox.shrink();
+    }
+
+    final label = storageSaved
+        ? 'Verified & Saved to Storage & Records'
+        : logSaved
+            ? 'Verified & Saved to Timeline'
+            : 'Verified & Saved to Health Memory';
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.verified_rounded, size: 14, color: Color(0xFF15803D)),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF15803D),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMedicineCards(List<Map<String, dynamic>> meds) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, right: 24),
+      child: Column(
+        children: meds.map((m) {
+          final uses = _cleanList(m['common_uses']).take(3).join(', ');
+          final sides = _cleanList(m['side_effects']).take(3).join(', ');
+          return Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 6),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF0FDF4),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: const Color(0xFFBBF7D0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.medication_rounded,
+                        size: 16, color: Color(0xFF15803D)),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '${m['name'] ?? 'Verified Medicine'}',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: const Text(
+                        'PMBI Verified',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF15803D),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${m['generic_name'] ?? ''} • ${m['strength'] ?? ''} • ${m['dosage_form'] ?? ''}',
+                  style: const TextStyle(
+                      fontSize: 11.5, color: AppColors.textSecondary),
+                ),
+                if (uses.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text('Uses: $uses', style: const TextStyle(fontSize: 11.5)),
+                ],
+                if (sides.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    'Side effects: $sides',
+                    style: const TextStyle(
+                        fontSize: 11, color: AppColors.textSecondary),
+                  ),
+                ],
+              ],
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildRecommendedDoctorCards(List<Map<String, dynamic>> docs) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 8, right: 24),
+      child: Column(
+        children: docs.map((d) {
+          final dist = d['distance_km'];
+          final rating = (d['rating'] as num?)?.toDouble() ?? 0.0;
+          final fee = d['approved_fee'];
+          return Container(
+            width: double.infinity,
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: AppColors.primaryBlue.withValues(alpha: 0.25)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.local_hospital_outlined,
+                        size: 17, color: AppColors.primaryBlue),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '${d['doctor_name'] ?? 'Doctor'}',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w800, fontSize: 13.5),
+                      ),
+                    ),
+                    if (rating > 0)
+                      Text(
+                        '★ ${rating.toStringAsFixed(1)}',
+                        style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFD97706)),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  '${d['specialization'] ?? ''} • ${d['clinic_name'] ?? ''}'
+                  '${d['clinic_city'] != null && d['clinic_city'].toString().isNotEmpty ? ', ${d['clinic_city']}' : ''}',
+                  style: const TextStyle(
+                      fontSize: 12, color: AppColors.textSecondary),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    if (dist != null)
+                      Text(
+                        '$dist km away  ',
+                        style: const TextStyle(
+                            fontSize: 11.5, fontWeight: FontWeight.w600),
+                      ),
+                    if (fee != null)
+                      Text(
+                        'Fee: ₹$fee',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.primaryBlue,
+                        ),
+                      ),
+                    const Spacer(),
+                    FilledButton(
+                      onPressed: () {
+                        Navigator.pushNamed(
+                          context,
+                          '/patient/appointments/book',
+                          arguments: {
+                            'doctorId': d['doctor_id'],
+                            'doctor_id': d['doctor_id'],
+                            'doctorName': d['doctor_name'],
+                            'clinicId': d['clinic_id'],
+                            'clinic_id': d['clinic_id'],
+                            'clinic_name': d['clinic_name'],
+                            'approved_fee': d['approved_fee'],
+                            'consultation_fee': d['approved_fee'],
+                          },
+                        );
+                      },
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 6),
+                        minimumSize: Size.zero,
+                      ),
+                      child: const Text('Book Clinic Visit',
+                          style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
   Widget _buildDisclaimer() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
@@ -944,6 +1393,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
               ),
               tooltip: 'Upload Report (PDF/Photo)',
               onPressed: _sending ? null : _pickAndUploadReport,
+            ),
+            IconButton(
+              icon: Icon(
+                _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                color: _listening ? AppColors.error : AppColors.primaryBlue,
+                size: 22,
+              ),
+              tooltip: _listening ? 'Stop dictation' : 'Voice input',
+              onPressed: _sending ? null : _toggleVoiceInput,
             ),
             Expanded(
               child: Container(

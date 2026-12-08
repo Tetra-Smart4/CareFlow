@@ -89,27 +89,6 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
     }
   }
 
-  Future<void> _resendInvitation(String doctorId, String email) async {
-    try {
-      final result = await _doctorRepo.resendInvitation(email, doctorId: doctorId);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(result['message']?.toString() ?? 'Invitation resent successfully.'),
-            backgroundColor: ColorTokens.careGreen,
-          ),
-        );
-        _loadDoctors();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to resend invitation: $e'), backgroundColor: ColorTokens.error),
-        );
-      }
-    }
-  }
-
   Future<void> _approveFeeProposal(String doctorId, double proposedFee) async {
     final clinicId = _clinicId;
     if (clinicId == null) return;
@@ -212,119 +191,6 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Failed to decline fee: $e'), backgroundColor: ColorTokens.error),
-        );
-      }
-    }
-  }
-
-  Future<void> _toggleDeactivation(String doctorId, bool isCurrentlyActive, String doctorName) async {
-    final clinicId = _clinicId;
-    if (clinicId == null) return;
-
-    if (isCurrentlyActive) {
-      final confirm = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Deactivate Doctor at Clinic'),
-          content: Text(
-            'Deactivating Dr. $doctorName will prevent new patient bookings at this clinic.\n\n'
-            'All past consultations, prescriptions, reports, and clinical history will remain completely preserved.',
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: ColorTokens.warning, foregroundColor: Colors.white),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Deactivate'),
-            ),
-          ],
-        ),
-      );
-
-      if (confirm != true) return;
-
-      try {
-        await _doctorRepo.deactivateDoctor(doctorId, clinicId);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Dr. $doctorName deactivated at this clinic.'),
-              backgroundColor: ColorTokens.warning,
-            ),
-          );
-          _loadDoctors();
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Failed to deactivate doctor: $e'), backgroundColor: ColorTokens.error),
-          );
-        }
-      }
-    } else {
-      try {
-        await _doctorRepo.reactivateDoctor(doctorId, clinicId);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Dr. $doctorName reactivated at this clinic.'),
-              backgroundColor: ColorTokens.careGreen,
-            ),
-          );
-          _loadDoctors();
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Failed to reactivate doctor: $e'), backgroundColor: ColorTokens.error),
-          );
-        }
-      }
-    }
-  }
-
-  Future<void> _removeDoctorAssociation(String doctorId, String doctorName) async {
-    final clinicId = _clinicId;
-    if (clinicId == null) return;
-
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Remove Doctor from Clinic'),
-        content: Text(
-          'Are you sure you want to remove Dr. $doctorName from this clinic?\n\n'
-          '• Future bookings will be discontinued.\n'
-          '• The doctor’s account and medical history remain preserved.\n'
-          '• Other clinic affiliations of the doctor remain intact.',
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: ColorTokens.error, foregroundColor: Colors.white),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Remove Association'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirm != true) return;
-
-    try {
-      await _doctorRepo.removeDoctor(doctorId, clinicId);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Dr. $doctorName removed from this clinic.'),
-            backgroundColor: ColorTokens.darkNavy,
-          ),
-        );
-        _loadDoctors();
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Failed to remove doctor: $e'), backgroundColor: ColorTokens.error),
         );
       }
     }
@@ -456,10 +322,16 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                 final regNo = d['registration_number'] ?? '';
                                 final email = d['email'] ?? '';
                                 final phone = d['phone'] ?? '';
-                                final status = (d['status'] ?? 'active').toString().toLowerCase();
-                                final isInvited = status == 'invited' || status == 'pending_activation';
-                                final isInactive = status == 'inactive';
-                                final isActive = status == 'active' && d['active'] == true;
+                                final status = (d['status'] ?? 'pending_admin').toString().toLowerCase();
+                                final isPendingAdmin = status == 'pending_admin' ||
+                                    status == 'pending' ||
+                                    status == 'invited' ||
+                                    status == 'pending_activation';
+                                final isRejectedOrSuspended = status == 'rejected' ||
+                                    status == 'suspended' ||
+                                    status == 'inactive';
+                                final isActive = (status == 'active' || status == 'approved') &&
+                                    d['active'] == true;
                                 final isAvailable = d['is_available'] == true && isActive;
                                 final dId = d['id'].toString();
 
@@ -491,18 +363,18 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                           children: [
                                             CircleAvatar(
                                               radius: 24,
-                                              backgroundColor: isInvited
+                                              backgroundColor: isPendingAdmin
                                                   ? ColorTokens.lightWarning
-                                                  : isInactive
+                                                  : isRejectedOrSuspended
                                                       ? ColorTokens.border
                                                       : ColorTokens.lightBlue,
                                               child: Text(
                                                 name.isNotEmpty ? name[0].toUpperCase() : 'D',
                                                 style: TextStyle(
                                                   fontWeight: FontWeight.w900,
-                                                  color: isInvited
+                                                  color: isPendingAdmin
                                                       ? ColorTokens.warning
-                                                      : isInactive
+                                                      : isRejectedOrSuspended
                                                           ? ColorTokens.muted
                                                           : ColorTokens.primaryBlue,
                                                 ),
@@ -537,26 +409,28 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                                 Container(
                                                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                                                   decoration: BoxDecoration(
-                                                    color: isInvited
+                                                    color: isPendingAdmin
                                                         ? ColorTokens.lightWarning
-                                                        : isInactive
-                                                            ? ColorTokens.border.withValues(alpha: 0.5)
+                                                        : isRejectedOrSuspended
+                                                            ? ColorTokens.error.withValues(alpha: 0.12)
                                                             : ColorTokens.lightGreen,
                                                     borderRadius: BorderRadius.circular(8),
                                                   ),
                                                   child: Text(
-                                                    isInvited
-                                                        ? 'Invited'
-                                                        : isInactive
-                                                            ? 'Inactive'
-                                                            : 'Active',
+                                                    isPendingAdmin
+                                                        ? 'Pending Admin'
+                                                        : status == 'rejected'
+                                                            ? 'Rejected'
+                                                            : isRejectedOrSuspended
+                                                                ? 'Suspended'
+                                                                : 'Approved',
                                                     style: TextStyle(
                                                       fontSize: 11,
                                                       fontWeight: FontWeight.w700,
-                                                      color: isInvited
+                                                      color: isPendingAdmin
                                                           ? ColorTokens.warning
-                                                          : isInactive
-                                                              ? ColorTokens.muted
+                                                          : isRejectedOrSuspended
+                                                              ? ColorTokens.error
                                                               : ColorTokens.careGreen,
                                                     ),
                                                   ),
@@ -625,8 +499,8 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                           ),
                                         ],
 
-                                        // Invitation Resend Banner (if invited)
-                                        if (isInvited) ...[
+                                        // Platform Admin Approval Notice (if pending admin)
+                                        if (isPendingAdmin) ...[
                                           const SizedBox(height: 12),
                                           Container(
                                             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -634,20 +508,15 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                               color: ColorTokens.lightWarning.withValues(alpha: 0.5),
                                               borderRadius: BorderRadius.circular(10),
                                             ),
-                                            child: Row(
+                                            child: const Row(
                                               children: [
-                                                const Icon(Icons.schedule_send_rounded, color: ColorTokens.warning, size: 18),
-                                                const SizedBox(width: 8),
-                                                const Expanded(
+                                                Icon(Icons.hourglass_top_rounded, color: ColorTokens.warning, size: 18),
+                                                SizedBox(width: 8),
+                                                Expanded(
                                                   child: Text(
-                                                    'Invitation sent. Pending password setup by doctor.',
+                                                    'Awaiting Platform Admin approval before this doctor can log in or appear to patients.',
                                                     style: TextStyle(fontSize: 12, color: ColorTokens.darkNavy),
                                                   ),
-                                                ),
-                                                TextButton.icon(
-                                                  onPressed: () => _resendInvitation(dId, email),
-                                                  icon: const Icon(Icons.send_rounded, size: 14),
-                                                  label: const Text('Resend', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
                                                 ),
                                               ],
                                             ),
@@ -658,11 +527,10 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                         const Divider(height: 1, color: ColorTokens.border),
                                         const SizedBox(height: 10),
 
-                                        // Actions Bar
+                                        // Actions Bar (Availability toggle when approved; approval/suspension managed strictly by Platform Admin)
                                         Row(
                                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                           children: [
-                                            // Duty availability switch (only when active)
                                             if (isActive)
                                               Row(
                                                 children: [
@@ -677,59 +545,17 @@ class _DoctorManagementScreenState extends State<DoctorManagementScreen> {
                                               )
                                             else
                                               Text(
-                                                isInactive ? 'Association Inactive' : 'Account Pending',
+                                                isPendingAdmin
+                                                    ? 'Pending Platform Admin Approval'
+                                                    : 'Status: ${status.toUpperCase()}',
                                                 style: const TextStyle(fontSize: 12, color: ColorTokens.muted, fontStyle: FontStyle.italic),
                                               ),
-
-                                            // Association Actions Menu
-                                            PopupMenuButton<String>(
-                                              icon: const Icon(Icons.more_vert_rounded, color: ColorTokens.darkNavy),
-                                              onSelected: (val) {
-                                                if (val == 'toggle_status') {
-                                                  _toggleDeactivation(dId, isActive, name);
-                                                } else if (val == 'remove') {
-                                                  _removeDoctorAssociation(dId, name);
-                                                } else if (val == 'resend') {
-                                                  _resendInvitation(dId, email);
-                                                }
-                                              },
-                                              itemBuilder: (context) => [
-                                                if (isInvited)
-                                                  const PopupMenuItem(
-                                                    value: 'resend',
-                                                    child: Row(
-                                                      children: [
-                                                        Icon(Icons.send_rounded, size: 18, color: ColorTokens.primaryBlue),
-                                                        SizedBox(width: 8),
-                                                        Text('Resend Invitation'),
-                                                      ],
-                                                    ),
-                                                  ),
-                                                PopupMenuItem(
-                                                  value: 'toggle_status',
-                                                  child: Row(
-                                                    children: [
-                                                      Icon(
-                                                        isActive ? Icons.pause_circle_outline : Icons.play_circle_outline,
-                                                        size: 18,
-                                                        color: isActive ? ColorTokens.warning : ColorTokens.careGreen,
-                                                      ),
-                                                      SizedBox(width: 8),
-                                                      Text(isActive ? 'Deactivate Doctor' : 'Reactivate Doctor'),
-                                                    ],
-                                                  ),
-                                                ),
-                                                const PopupMenuItem(
-                                                  value: 'remove',
-                                                  child: Row(
-                                                    children: [
-                                                      Icon(Icons.person_remove_outlined, size: 18, color: ColorTokens.error),
-                                                      SizedBox(width: 8),
-                                                      Text('Remove Association', style: TextStyle(color: ColorTokens.error)),
-                                                    ],
-                                                  ),
-                                                ),
-                                              ],
+                                            const Chip(
+                                              avatar: Icon(Icons.admin_panel_settings_outlined, size: 15, color: ColorTokens.textSecondary),
+                                              label: Text(
+                                                'Platform Controlled',
+                                                style: TextStyle(fontSize: 11, color: ColorTokens.textSecondary),
+                                              ),
                                             ),
                                           ],
                                         ),

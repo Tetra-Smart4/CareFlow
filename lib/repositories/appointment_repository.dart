@@ -34,14 +34,93 @@ class AppointmentRepository {
     return List<Map<String, dynamic>>.from(data);
   }
 
-  /// Creates a new appointment in the real CareFlow appointment table.
-  /// Generates a unique `qr_token` if not already provided.
-  Future<Map<String, dynamic>> create(Map<String, dynamic> values) async {
-    final payload = Map<String, dynamic>.from(values);
-    if (!payload.containsKey('qr_token') || payload['qr_token'] == null) {
-      payload['qr_token'] =
-          'CF-QR-${DateTime.now().millisecondsSinceEpoch}-${(values['patient_id'] ?? 'user').toString().padRight(4).substring(0, 4)}';
+  /// Loads real available time slots for [doctorId] on [date] via `careflow_get_available_slots`.
+  Future<List<String>> getAvailableSlots({
+    required String doctorId,
+    required DateTime date,
+    String? clinicId,
+  }) async {
+    final dateStr =
+        '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+
+    final res = await client.rpc(
+      'careflow_get_available_slots',
+      params: {
+        'p_doctor_id': doctorId,
+        'p_date': dateStr,
+        if (clinicId != null && clinicId.isNotEmpty) 'p_clinic_id': clinicId,
+      },
+    );
+
+    if (res is List) {
+      return res
+          .whereType<Map>()
+          .where((row) => row['is_available'] == true && row['slot_time'] != null)
+          .map((row) => row['slot_time'].toString())
+          .toList();
     }
+    return const [];
+  }
+
+  /// Books an appointment via the transactional `careflow_book_appointment` RPC
+  /// and returns the created record (including server-generated UUID `qr_token`).
+  Future<Map<String, dynamic>> bookAppointment({
+    required String patientId,
+    required String doctorId,
+    required String clinicId,
+    required String appointmentDate,
+    required String appointmentTime,
+    String? reason,
+  }) async {
+    final res = await client.rpc(
+      'careflow_book_appointment',
+      params: {
+        'p_patient_id': patientId,
+        'p_doctor_id': doctorId,
+        'p_clinic_id': clinicId,
+        'p_date': appointmentDate,
+        'p_time': appointmentTime,
+        if (reason != null && reason.isNotEmpty) 'p_reason': reason,
+      },
+    );
+
+    if (res is Map) {
+      final appt = Map<String, dynamic>.from(res);
+      if (appt['qr_token'] == null && appt['id'] != null) {
+        final qrRes = await client.rpc(
+          'careflow_generate_qr_token',
+          params: {'p_appointment_id': appt['id']},
+        );
+        if (qrRes is Map && qrRes['qr_token'] != null) {
+          appt['qr_token'] = qrRes['qr_token'];
+        }
+      }
+      return appt;
+    }
+
+    throw const PostgrestException(message: 'Failed to book appointment.');
+  }
+
+  /// Creates an appointment (delegating to `careflow_book_appointment` RPC when fields are present).
+  Future<Map<String, dynamic>> create(Map<String, dynamic> values) async {
+    if (values['patient_id'] != null &&
+        values['doctor_id'] != null &&
+        values['clinic_id'] != null &&
+        values['appointment_date'] != null &&
+        values['appointment_time'] != null) {
+      try {
+        return await bookAppointment(
+          patientId: values['patient_id'].toString(),
+          doctorId: values['doctor_id'].toString(),
+          clinicId: values['clinic_id'].toString(),
+          appointmentDate: values['appointment_date'].toString(),
+          appointmentTime: values['appointment_time'].toString(),
+          reason: values['reason']?.toString(),
+        );
+      } catch (_) {}
+    }
+
+    final payload = Map<String, dynamic>.from(values);
     final data = await client
         .from('careflow_appointments')
         .insert(payload)
@@ -59,24 +138,117 @@ class AppointmentRepository {
         .eq('id', id);
   }
 
-  /// Clinic QR check-in via `careflow_check_in_by_qr` RPC
-  Future<Map<String, dynamic>> checkInByQr(String qrToken) async {
-    try {
-      final res = await client.rpc(
-        'careflow_check_in_by_qr',
-        params: {'p_qr_token': qrToken},
-      );
-      if (res is Map<String, dynamic>) return res;
-      return {'success': true, 'data': res};
-    } catch (_) {
-      // Fallback: update status in careflow_appointments
-      final updated = await client
-          .from('careflow_appointments')
-          .update({'status': 'checked_in'})
-          .eq('qr_token', qrToken)
-          .select()
-          .maybeSingle();
-      return updated ?? {'success': true};
+  /// Checks in an appointment by ID (resolving its QR token and invoking `careflow_clinic_scan_qr`).
+  Future<Map<String, dynamic>> checkIn(
+    String appointmentId, {
+    String? clinicId,
+  }) async {
+    final appt = await client
+        .from('careflow_appointments')
+        .select('id, clinic_id, doctor_id, patient_id, qr_token')
+        .eq('id', appointmentId)
+        .maybeSingle();
+
+    final resolvedClinicId = clinicId ?? appt?['clinic_id']?.toString();
+    var qrToken = appt?['qr_token']?.toString();
+
+    if ((qrToken == null || qrToken.isEmpty) && appointmentId.isNotEmpty) {
+      try {
+        final gen = await client.rpc(
+          'careflow_generate_qr_token',
+          params: {'p_appointment_id': appointmentId},
+        );
+        if (gen is Map) {
+          qrToken = gen['qr_token']?.toString();
+        }
+      } catch (_) {}
     }
+
+    if (qrToken != null &&
+        qrToken.isNotEmpty &&
+        resolvedClinicId != null &&
+        resolvedClinicId.isNotEmpty) {
+      return await checkInByQr(qrToken, clinicId: resolvedClinicId);
+    }
+
+    final updated = await client
+        .from('careflow_appointments')
+        .update({'status': 'checked_in'})
+        .eq('id', appointmentId)
+        .select()
+        .maybeSingle();
+    return {
+      ...?updated,
+      'success': updated != null,
+      'token_number': updated?['token_number'] ?? 1,
+    };
+  }
+
+  /// Clinic QR check-in via `careflow_clinic_scan_qr` RPC (also syncs `careflow_queue` for realtime tracking).
+  Future<Map<String, dynamic>> checkInByQr(
+    String qrToken, {
+    String? clinicId,
+  }) async {
+    String? resolvedClinicId = clinicId;
+    Map<String, dynamic>? appt;
+
+    if (resolvedClinicId == null || resolvedClinicId.isEmpty) {
+      appt = await client
+          .from('careflow_appointments')
+          .select('id, clinic_id, doctor_id, patient_id')
+          .eq('qr_token', qrToken)
+          .maybeSingle();
+      resolvedClinicId = appt?['clinic_id']?.toString();
+    }
+
+    if (resolvedClinicId != null && resolvedClinicId.isNotEmpty) {
+      final res = await client.rpc(
+        'careflow_clinic_scan_qr',
+        params: {
+          'p_qr_token': qrToken,
+          'p_clinic_id': resolvedClinicId,
+        },
+      );
+      if (res is Map) {
+        final resultMap = Map<String, dynamic>.from(res);
+        if (resultMap['success'] == true && resultMap['appointment_id'] != null) {
+          await _ensureQueueEntry(resultMap);
+        }
+        return resultMap;
+      }
+      return {'success': true, 'data': res};
+    }
+
+    // Last-resort direct check-in if appointment lookup was unavailable under strict RLS
+    final updated = await client
+        .from('careflow_appointments')
+        .update({'status': 'checked_in'})
+        .eq('qr_token', qrToken)
+        .select()
+        .maybeSingle();
+    return updated ?? {'success': false, 'message': 'Unable to resolve clinic for QR check-in.'};
+  }
+
+  Future<void> _ensureQueueEntry(Map<String, dynamic> scanResult) async {
+    try {
+      final apptId = scanResult['appointment_id']?.toString();
+      if (apptId == null || apptId.isEmpty) return;
+
+      final existing = await client
+          .from('careflow_queue')
+          .select('id')
+          .eq('appointment_id', apptId)
+          .maybeSingle();
+      if (existing != null) return;
+
+      await client.from('careflow_queue').insert({
+        'appointment_id': apptId,
+        'clinic_id': scanResult['clinic_id'],
+        'doctor_id': scanResult['doctor_id'],
+        'patient_id': scanResult['patient_id'],
+        'token_no': scanResult['token_number'],
+        'status': 'WAITING',
+      });
+    } catch (_) {}
   }
 }

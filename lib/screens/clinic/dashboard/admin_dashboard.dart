@@ -109,6 +109,8 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
   late bool _loading;
   String? _error;
   String _clinicName = 'Clinic';
+  String _clinicStatus = 'approved';
+  String _clinicMeta = '';
   String? _clinicId;
   late Map<String, int> _stats;
   List<Map<String, dynamic>> _upcomingAppointments = [];
@@ -121,6 +123,7 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
     _stats = widget.initialStatsForTesting ?? {
       'todayAppointments': 0,
       'activeDoctors': 0,
+      'totalPatients': 0,
       'waitingPatients': 0,
       'completedConsultations': 0,
       'pendingRequests': 0,
@@ -170,6 +173,24 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
       }
 
       if (clinicId != null) {
+        final clinic = await _clinicRepo.getById(clinicId);
+        if (clinic != null) {
+          final clinicName = clinic['name']?.toString().trim() ?? '';
+          if (clinicName.isNotEmpty) {
+            _clinicName = clinicName;
+          }
+          _clinicStatus = (clinic['status'] ?? 'approved').toString().trim().toLowerCase();
+          final metaParts = [
+            if ((clinic['clinic_type'] ?? '').toString().trim().isNotEmpty)
+              clinic['clinic_type'].toString().trim(),
+            if ((clinic['city'] ?? '').toString().trim().isNotEmpty)
+              clinic['city'].toString().trim(),
+            if ((clinic['phone'] ?? '').toString().trim().isNotEmpty)
+              clinic['phone'].toString().trim(),
+          ];
+          _clinicMeta = metaParts.join(' • ');
+        }
+
         final stats = await _analyticsRepo.getClinicStats(clinicId);
         final appts = await _appointmentRepo.list(
           clinicId: clinicId,
@@ -740,6 +761,19 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                           color: ColorTokens.navy,
                         ),
                       ),
+                      if (_clinicMeta.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          _clinicMeta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: ColorTokens.textSecondary,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 2),
                       Row(
                         children: [
@@ -757,20 +791,34 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   decoration: BoxDecoration(
-                    color: ColorTokens.lightGreen,
+                    color: _clinicStatus == 'approved'
+                        ? ColorTokens.lightGreen
+                        : ColorTokens.lightWarning,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
-                    children: const [
-                      Icon(Icons.verified_rounded, size: 14, color: ColorTokens.careGreen),
-                      SizedBox(width: 4),
+                    children: [
+                      Icon(
+                        _clinicStatus == 'approved'
+                            ? Icons.verified_rounded
+                            : Icons.pending_outlined,
+                        size: 14,
+                        color: _clinicStatus == 'approved'
+                            ? ColorTokens.careGreen
+                            : ColorTokens.warning,
+                      ),
+                      const SizedBox(width: 4),
                       Text(
-                        'Verified Clinic',
+                        _clinicStatus == 'approved'
+                            ? 'Verified Clinic'
+                            : _clinicStatus.toUpperCase(),
                         style: TextStyle(
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
-                          color: ColorTokens.careGreen,
+                          color: _clinicStatus == 'approved'
+                              ? ColorTokens.careGreen
+                              : ColorTokens.warning,
                         ),
                       ),
                     ],
@@ -970,6 +1018,26 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                     color: ColorTokens.navy,
                     icon: Icons.pending_actions_rounded,
                     onTap: () => widget.onTabSelected(1),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  _buildSummaryCard(
+                    value: '${_stats['activeDoctors'] ?? 0}',
+                    label: "Active Doctors",
+                    color: const Color(0xFF4F46E5),
+                    icon: Icons.medical_services_outlined,
+                    onTap: () => Navigator.pushNamed(context, '/clinic/doctors'),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildSummaryCard(
+                    value: '${_stats['totalPatients'] ?? 0}',
+                    label: "Clinic Patients",
+                    color: ColorTokens.careGreen,
+                    icon: Icons.groups_outlined,
+                    onTap: () => widget.onTabSelected(3),
                   ),
                 ],
               ),

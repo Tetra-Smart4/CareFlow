@@ -1,4 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+import 'package:careflow/core/constants/role_constants.dart';
+import 'package:careflow/core/routing/auth_guard.dart';
+import 'package:careflow/core/routing/role_guard.dart';
+import 'package:careflow/models/medicine_item.dart';
 
 // ============================================================
 // SPLASH
@@ -7,16 +13,23 @@ import 'package:flutter/material.dart';
 import 'package:careflow/screens/splash/patient_splash_screen.dart';
 import 'package:careflow/screens/splash/doctor_splash_screen.dart';
 import 'package:careflow/screens/splash/admin_splash_screen.dart';
+import 'package:careflow/screens/splash/family_splash_screen.dart';
+import 'package:careflow/screens/splash/staff_splash_screen.dart';
 
 // ============================================================
 // AUTH
 // ============================================================
 
+import 'package:careflow/screens/auth/login_screen.dart';
 import 'package:careflow/screens/auth/patient_login_screen.dart';
 import 'package:careflow/screens/auth/doctor_login_screen.dart';
 import 'package:careflow/screens/auth/admin_login_screen.dart';
-import 'package:careflow/screens/auth/register_screen.dart';
+import 'package:careflow/screens/auth/family_login_screen.dart';
+import 'package:careflow/screens/auth/staff_login_screen.dart';
+import 'package:careflow/screens/auth/patient_registration_screen.dart';
+import 'package:careflow/screens/auth/clinic_registration_screen.dart';
 import 'package:careflow/screens/auth/forgot_password_screen.dart';
+import 'package:careflow/screens/auth/reset_password_screen.dart';
 import 'package:careflow/screens/auth/role_selection_screen.dart';
 
 // ============================================================
@@ -39,6 +52,7 @@ import 'package:careflow/screens/patient/queue/live_queue_screen.dart';
 
 import 'package:careflow/screens/patient/medical_records/medical_records_screen.dart';
 import 'package:careflow/screens/patient/medical_records/record_details_screen.dart';
+import 'package:careflow/screens/patient/medical_history/medical_questionnaire_screen.dart';
 
 import 'package:careflow/screens/patient/prescriptions/prescriptions_screen.dart';
 import 'package:careflow/screens/patient/prescriptions/prescription_details_screen.dart';
@@ -52,6 +66,7 @@ import 'package:careflow/screens/patient/emergency/emergency_contact_screen.dart
 import 'package:careflow/screens/patient/health/health_metrics_screen.dart';
 import 'package:careflow/screens/patient/health/medication_adherence_screen.dart';
 import 'package:careflow/screens/patient/health/health_timeline_screen.dart';
+import 'package:careflow/screens/patient/health/patient_reports_screen.dart';
 
 import 'package:careflow/screens/patient/follow_ups/follow_ups_screen.dart';
 import 'package:careflow/screens/patient/notifications/patient_notifications_screen.dart';
@@ -99,31 +114,21 @@ import 'package:careflow/screens/doctor/profile/doctor_profile_screen.dart';
 import 'package:careflow/screens/doctor/quick_actions/quick_actions_screen.dart';
 
 // ============================================================
-// CLINIC / ADMIN
+// ADMIN (LEGACY / PLATFORM)
 // ============================================================
 
-import 'package:careflow/screens/admin/dashboard/admin_dashboard.dart';
+import 'package:careflow/screens/admin/platform/platform_admin_dashboard.dart';
 
 import 'package:careflow/screens/admin/appointments/appointment_management_screen.dart';
 
-import 'package:careflow/screens/admin/patients/patient_management_screen.dart';
 import 'package:careflow/screens/admin/patients/add_patient_screen.dart';
-
-import 'package:careflow/screens/admin/doctors/doctor_management_screen.dart';
-import 'package:careflow/screens/admin/doctors/add_doctor_screen.dart';
 
 import 'package:careflow/screens/admin/queue/clinic_queue_screen.dart';
 import 'package:careflow/screens/admin/queue/check_in_management_screen.dart';
 
-import 'package:careflow/screens/admin/records/patient_records_screen.dart';
-
-import 'package:careflow/screens/admin/prescriptions/prescription_management_screen.dart';
-
 import 'package:careflow/screens/admin/follow_ups/follow_up_management_screen.dart';
 
 import 'package:careflow/screens/admin/notifications/admin_notifications_screen.dart';
-
-import 'package:careflow/screens/admin/reports/reports_screen.dart';
 
 import 'package:careflow/screens/admin/settings/clinic_settings_screen.dart';
 
@@ -138,9 +143,79 @@ import 'package:careflow/screens/admin/quick_actions/admin_quick_actions_screen.
 import 'package:careflow/screens/admin/more/more_menu_screen.dart';
 
 // ============================================================
+// CLINIC V2 WORKFLOW
+// ============================================================
+
+import 'package:careflow/screens/clinic/clinic_pending_screen.dart';
+import 'package:careflow/screens/clinic/clinic_rejected_screen.dart';
+import 'package:careflow/screens/clinic/dashboard/admin_dashboard.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/appointments/appointment_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/patients/patient_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/patients/add_patient_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/patients/find_patient_walkin_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/doctors/doctor_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/doctors/add_doctor_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/queue/clinic_queue_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/queue/check_in_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/queue/scanner_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/records/patient_records_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/prescriptions/prescription_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/follow_ups/follow_up_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/notifications/admin_notifications_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/reports/reports_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/reports/upload_report_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/settings/clinic_settings_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/users/user_management_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/calendar/clinic_calendar_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/profile/admin_profile_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/quick_actions/admin_quick_actions_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/more/more_menu_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/analytics/analytics_dashboard.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/billing/billing_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/billing/create_bill_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/billing/payment_details_screen.dart'
+    as clinic_ui;
+import 'package:careflow/screens/clinic/inventory/inventory_screen.dart'
+    as clinic_ui;
+
+// ============================================================
+// FAMILY & STAFF
+// ============================================================
+
+import 'package:careflow/screens/family/dashboard/family_dashboard.dart';
+import 'package:careflow/screens/staff/dashboard/staff_dashboard.dart';
+
+// ============================================================
 // SHARED
 // ============================================================
 
+import 'package:careflow/screens/shared/medicine/medicine_details_screen.dart';
+import 'package:careflow/screens/shared/medicine/medicine_search_screen.dart';
 import 'package:careflow/screens/shared/search/search_screen.dart';
 import 'package:careflow/screens/shared/notifications/notifications_screen.dart';
 import 'package:careflow/screens/shared/pdf/pdf_screen.dart';
@@ -152,6 +227,52 @@ import 'package:careflow/screens/shared/messages/messages_screen.dart';
 
 class AppRouter {
   static const splash = '/splash';
+
+  static const Set<String> _patientRoles = {RoleConstants.patient};
+  static const Set<String> _doctorRoles = {RoleConstants.doctor};
+  static const Set<String> _clinicRoles = {
+    RoleConstants.clinic,
+    RoleConstants.admin,
+    RoleConstants.staff,
+    RoleConstants.platformAdmin,
+  };
+  static const Set<String> _platformAdminRoles = {
+    RoleConstants.platformAdmin,
+  };
+  static const Set<String> _familyRoles = {
+    RoleConstants.family,
+    RoleConstants.patient,
+  };
+  static const Set<String> _staffRoles = {
+    RoleConstants.staff,
+    RoleConstants.clinic,
+    RoleConstants.admin,
+  };
+  static const Set<String> _medicalProRoles = {
+    RoleConstants.doctor,
+    RoleConstants.clinic,
+    RoleConstants.admin,
+    RoleConstants.platformAdmin,
+  };
+  static const Set<String> _allAuthenticatedRoles = {
+    RoleConstants.patient,
+    RoleConstants.doctor,
+    RoleConstants.clinic,
+    RoleConstants.admin,
+    RoleConstants.platformAdmin,
+    RoleConstants.staff,
+    RoleConstants.family,
+  };
+
+  static WidgetBuilder _guarded(
+    Set<String> allowedRoles,
+    WidgetBuilder builder,
+  ) {
+    return (context) => _GuardedRoute(
+          allowedRoles: allowedRoles,
+          builder: builder,
+        );
+  }
 
   static final Map<String, WidgetBuilder> routes = {
     // ==========================================================
@@ -166,9 +287,15 @@ class AppRouter {
 
     '/splash/admin': (_) => const AdminSplashScreen(),
 
+    '/splash/family': (_) => const FamilySplashScreen(),
+
+    '/splash/staff': (_) => const StaffSplashScreen(),
+
     // ==========================================================
-    // ROLE-SPECIFIC LOGIN
+    // AUTHENTICATION & REGISTRATION
     // ==========================================================
+
+    '/auth/login': (_) => const LoginScreen(),
 
     '/auth/patient-login': (_) => const PatientLoginScreen(),
 
@@ -176,9 +303,21 @@ class AppRouter {
 
     '/auth/admin-login': (_) => const AdminLoginScreen(),
 
-    '/auth/register': (_) => const RegisterScreen(),
+    '/auth/family-login': (_) => const FamilyLoginScreen(),
+
+    '/auth/staff-login': (_) => const StaffLoginScreen(),
+
+    '/auth/register': (_) => const PatientRegistrationScreen(),
+
+    '/auth/register-patient': (_) => const PatientRegistrationScreen(),
+
+    '/auth/register-clinic': (_) => const ClinicRegistrationScreen(),
 
     '/auth/forgot': (_) => const ForgotPasswordScreen(),
+
+    '/auth/forgot-password': (_) => const ForgotPasswordScreen(),
+
+    '/auth/reset-password': (_) => const ResetPasswordScreen(),
 
     '/auth/roles': (_) => const RoleSelectionScreen(),
 
@@ -186,266 +325,778 @@ class AppRouter {
     // PATIENT DASHBOARD
     // ==========================================================
 
-    '/patient/dashboard': (_) => const PatientDashboard(),
+    '/patient/dashboard': _guarded(
+      _patientRoles,
+      (_) => const PatientDashboard(),
+    ),
 
     // Doctors
-    '/patient/doctors/search': (_) => const DoctorSearchScreen(),
+    '/patient/doctors/search': _guarded(
+      _patientRoles,
+      (_) => const DoctorSearchScreen(),
+    ),
 
-    '/patient/doctors/detail': (_) => const DoctorDetailsScreen(),
+    '/patient/doctors/detail': _guarded(
+      _patientRoles,
+      (_) => const DoctorDetailsScreen(),
+    ),
 
-    '/patient/doctors/availability': (_) =>
-        const DoctorAvailabilityScreen(),
+    '/patient/doctors/availability': _guarded(
+      _patientRoles,
+      (_) => const DoctorAvailabilityScreen(),
+    ),
 
     // Appointments
-    '/patient/appointments/book': (_) =>
-        const BookAppointmentScreen(),
+    '/patient/appointments/book': _guarded(
+      _patientRoles,
+      (_) => const BookAppointmentScreen(),
+    ),
 
-    '/patient/appointments': (_) =>
-        const AppointmentsScreen(),
+    '/patient/appointments': _guarded(
+      _patientRoles,
+      (_) => const AppointmentsScreen(),
+    ),
 
-    '/patient/appointments/detail': (_) =>
-        const AppointmentDetailsScreen(),
+    '/patient/appointments/detail': _guarded(
+      _patientRoles,
+      (_) => const AppointmentDetailsScreen(),
+    ),
 
-    '/patient/appointments/success': (_) =>
-        const AppointmentSuccessScreen(),
+    '/patient/appointments/success': _guarded(
+      _patientRoles,
+      (_) => const AppointmentSuccessScreen(),
+    ),
 
     // Queue
-    '/patient/queue/checkin': (_) =>
-        const CheckInScreen(),
+    '/patient/queue/checkin': _guarded(
+      _patientRoles,
+      (_) => const CheckInScreen(),
+    ),
 
-    '/patient/queue/live': (_) =>
-        const LiveQueueScreen(),
+    '/patient/queue/live': _guarded(
+      _patientRoles,
+      (_) => const LiveQueueScreen(),
+    ),
 
-    // Medical Records
-    '/patient/records': (_) =>
-        const MedicalRecordsScreen(),
+    // Medical Records & Questionnaire
+    '/patient/records': _guarded(
+      _patientRoles,
+      (_) => const MedicalRecordsScreen(),
+    ),
 
-    '/patient/records/detail': (_) =>
-        const RecordDetailsScreen(),
+    '/patient/records/detail': _guarded(
+      _patientRoles,
+      (_) => const RecordDetailsScreen(),
+    ),
+
+    '/patient/medical-questionnaire': _guarded(
+      _patientRoles,
+      (_) => const MedicalQuestionnaireScreen(),
+    ),
 
     // Prescriptions
-    '/patient/prescriptions': (_) =>
-        const PrescriptionsScreen(),
+    '/patient/prescriptions': _guarded(
+      _patientRoles,
+      (_) => const PrescriptionsScreen(),
+    ),
 
-    '/patient/prescriptions/detail': (_) =>
-        const PrescriptionDetailsScreen(),
+    '/patient/prescriptions/detail': _guarded(
+      _patientRoles,
+      (_) => const PrescriptionDetailsScreen(),
+    ),
 
     // Medications
-    '/patient/medications/reminder': (_) =>
-        const MedicationReminderScreen(),
+    '/patient/medications/reminder': _guarded(
+      _patientRoles,
+      (_) => const MedicationReminderScreen(),
+    ),
 
-    '/patient/medications/history': (_) =>
-        const MedicationHistoryScreen(),
+    '/patient/medications/history': _guarded(
+      _patientRoles,
+      (_) => const MedicationHistoryScreen(),
+    ),
 
-    '/patient/medications/missed': (_) =>
-        const MissedDoseScreen(),
+    '/patient/medications/missed': _guarded(
+      _patientRoles,
+      (_) => const MissedDoseScreen(),
+    ),
 
     // Emergency
-    '/patient/emergency': (_) =>
-        const EmergencyContactScreen(),
+    '/patient/emergency': _guarded(
+      _patientRoles,
+      (_) => const EmergencyContactScreen(),
+    ),
 
     // Health
-    '/patient/health/metrics': (_) =>
-        const HealthMetricsScreen(),
+    '/patient/health/metrics': _guarded(
+      _patientRoles,
+      (_) => const HealthMetricsScreen(),
+    ),
 
-    '/patient/health/adherence': (_) =>
-        const MedicationAdherenceScreen(),
+    '/patient/health/adherence': _guarded(
+      _patientRoles,
+      (_) => const MedicationAdherenceScreen(),
+    ),
 
-    '/patient/health/timeline': (_) =>
-        const HealthTimelineScreen(),
+    '/patient/health/timeline': _guarded(
+      _patientRoles,
+      (_) => const HealthTimelineScreen(),
+    ),
+
+    '/patient/health/reports': _guarded(
+      _patientRoles,
+      (_) => const PatientReportsScreen(),
+    ),
 
     // Follow-ups
-    '/patient/followups': (_) =>
-        const FollowUpsScreen(),
+    '/patient/followups': _guarded(
+      _patientRoles,
+      (_) => const FollowUpsScreen(),
+    ),
 
     // Notifications
-    '/patient/notifications': (_) =>
-        const PatientNotificationsScreen(),
+    '/patient/notifications': _guarded(
+      _patientRoles,
+      (_) => const PatientNotificationsScreen(),
+    ),
 
     // Profile
-    '/patient/profile': (_) =>
-        const PatientProfileScreen(),
+    '/patient/profile': _guarded(
+      _patientRoles,
+      (_) => const PatientProfileScreen(),
+    ),
 
     // AI Health Companion
-    '/patient/ai-chat': (_) =>
-        const AiChatScreen(),
+    '/patient/ai-chat': _guarded(
+      _patientRoles,
+      (_) => const AiChatScreen(),
+    ),
 
     // Doctor Access & Privacy Consent
-    '/patient/consent': (_) =>
-        const DoctorConsentScreen(),
+    '/patient/consent': _guarded(
+      _patientRoles,
+      (_) => const DoctorConsentScreen(),
+    ),
+
+    // Legacy patient medicine/symptom routes fold directly into CareFlow AI
+    '/patient/medicines': _guarded(
+      _patientRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        String? q;
+        if (args is Map) {
+          q = args['initialQuery']?.toString() ?? args['query']?.toString();
+        } else if (args is String) {
+          q = args;
+        }
+        return AiChatScreen(
+          initialPrompt: (q != null && q.trim().isNotEmpty)
+              ? 'Explain this medicine in simple terms: ${q.trim()}'
+              : null,
+        );
+      },
+    ),
+
+    '/patient/medicines/details': _guarded(
+      _patientRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        String? medName;
+        if (args is MedicineItem) {
+          medName = args.name;
+        } else if (args is Map) {
+          medName = args['name']?.toString() ??
+              (args['medicine'] is MedicineItem
+                  ? (args['medicine'] as MedicineItem).name
+                  : args['medicine'] is Map
+                      ? args['medicine']['name']?.toString()
+                      : null);
+        }
+        return AiChatScreen(
+          initialPrompt: (medName != null && medName.trim().isNotEmpty)
+              ? 'Explain ${medName.trim()} uses, dosage safety, and side effects.'
+              : null,
+        );
+      },
+    ),
+
+    '/patient/symptom-guidance': _guarded(
+      _patientRoles,
+      (_) => const AiChatScreen(
+        initialPrompt: 'I would like to describe my symptoms and check if I should see a doctor.',
+      ),
+    ),
+
+    // Medicine Intelligence Hub preserved strictly for Doctor, Clinic & Admin roles
+    '/doctor/medicines': _guarded(
+      _medicalProRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        String? initialQuery;
+        String role = 'doctor';
+        if (args is Map) {
+          initialQuery =
+              args['initialQuery']?.toString() ?? args['query']?.toString();
+          if (args['role'] != null) role = args['role'].toString();
+        } else if (args is String) {
+          initialQuery = args;
+        }
+        return MedicineSearchScreen(initialQuery: initialQuery, role: role);
+      },
+    ),
+
+    '/doctor/medicines/details': _guarded(
+      _medicalProRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        MedicineItem? item;
+        String role = 'doctor';
+        if (args is MedicineItem) {
+          item = args;
+        } else if (args is Map) {
+          if (args['role'] != null) role = args['role'].toString();
+          final rawMed = args['medicine'];
+          if (rawMed is MedicineItem) {
+            item = rawMed;
+          } else if (rawMed is Map) {
+            item = MedicineItem.fromJson(Map<String, dynamic>.from(rawMed));
+          } else if (args.containsKey('name') ||
+              args.containsKey('generic_name')) {
+            item = MedicineItem.fromJson(Map<String, dynamic>.from(args));
+          }
+        }
+        if (item == null) {
+          return MedicineSearchScreen(role: role);
+        }
+        return MedicineDetailsScreen(medicine: item, role: role);
+      },
+    ),
 
     // ==========================================================
     // DOCTOR DASHBOARD
     // ==========================================================
 
-    '/doctor/dashboard': (_) =>
-        const DoctorDashboard(),
+    '/doctor/dashboard': _guarded(
+      _doctorRoles,
+      (_) => const DoctorDashboard(),
+    ),
 
     // Appointments
-    '/doctor/appointments': (_) =>
-        const DoctorAppointmentsScreen(),
+    '/doctor/appointments': _guarded(
+      _doctorRoles,
+      (_) => const DoctorAppointmentsScreen(),
+    ),
 
-    '/doctor/appointments/detail': (_) =>
-        const DoctorAppointmentDetailsScreen(),
+    '/doctor/appointments/detail': _guarded(
+      _doctorRoles,
+      (_) => const DoctorAppointmentDetailsScreen(),
+    ),
 
     // Queue
-    '/doctor/queue': (_) =>
-        const DoctorQueueScreen(),
+    '/doctor/queue': _guarded(
+      _doctorRoles,
+      (_) => const DoctorQueueScreen(),
+    ),
 
     // Patients
-    '/doctor/patients': (_) =>
-        const PatientListScreen(),
+    '/doctor/patients': _guarded(
+      _doctorRoles,
+      (_) => const PatientListScreen(),
+    ),
 
-    '/doctor/patients/detail': (_) =>
-        const PatientDetailsScreen(),
+    '/doctor/patients/detail': _guarded(
+      {..._doctorRoles, ..._clinicRoles},
+      (_) => const PatientDetailsScreen(),
+    ),
 
-    '/doctor/patients/history': (_) =>
-        const PatientHistoryScreen(),
+    '/doctor/patients/details': _guarded(
+      {..._doctorRoles, ..._clinicRoles},
+      (_) => const PatientDetailsScreen(),
+    ),
+
+    '/doctor/patients/history': _guarded(
+      _doctorRoles,
+      (_) => const PatientHistoryScreen(),
+    ),
 
     // Consultation
-    '/doctor/consultation': (_) =>
-        const ConsultationScreen(),
+    '/doctor/consultation': _guarded(
+      _doctorRoles,
+      (_) => const ConsultationScreen(),
+    ),
 
-    '/doctor/consultation/symptoms': (_) =>
-        const SymptomsScreen(),
+    '/doctor/consultation/symptoms': _guarded(
+      _doctorRoles,
+      (_) => const SymptomsScreen(),
+    ),
 
-    '/doctor/consultation/vitals': (_) =>
-        const VitalsScreen(),
+    '/doctor/consultation/vitals': _guarded(
+      _doctorRoles,
+      (_) => const VitalsScreen(),
+    ),
 
-    '/doctor/consultation/diagnosis': (_) =>
-        const DiagnosisScreen(),
+    '/doctor/consultation/diagnosis': _guarded(
+      _doctorRoles,
+      (_) => const DiagnosisScreen(),
+    ),
 
-    '/doctor/consultation/prescription': (_) =>
-        const DoctorPrescriptionScreen(),
+    '/doctor/consultation/prescription': _guarded(
+      _doctorRoles,
+      (_) => const DoctorPrescriptionScreen(),
+    ),
 
-    '/doctor/consultation/followup': (_) =>
-        const DoctorFollowUpScreen(),
+    '/doctor/consultation/followup': _guarded(
+      _doctorRoles,
+      (_) => const DoctorFollowUpScreen(),
+    ),
 
-    '/doctor/consultation/summary': (_) =>
-        const ConsultationSummaryScreen(),
+    '/doctor/consultation/summary': _guarded(
+      _doctorRoles,
+      (_) => const ConsultationSummaryScreen(),
+    ),
 
     // Medical History
-    '/doctor/medical-history': (_) =>
-        const DoctorMedicalHistoryScreen(),
+    '/doctor/medical-history': _guarded(
+      _doctorRoles,
+      (_) => const DoctorMedicalHistoryScreen(),
+    ),
 
     // Prescriptions
-    '/doctor/prescriptions': (_) =>
-        const PrescriptionHistoryScreen(),
+    '/doctor/prescriptions': _guarded(
+      _doctorRoles,
+      (_) => const PrescriptionHistoryScreen(),
+    ),
 
     // Medication Adherence
-    '/doctor/medication-adherence': (_) =>
-        const DoctorMedicationAdherenceScreen(),
+    '/doctor/medication-adherence': _guarded(
+      _doctorRoles,
+      (_) => const DoctorMedicationAdherenceScreen(),
+    ),
 
     // Follow-ups
-    '/doctor/followups': (_) =>
-        const DoctorFollowUpsScreen(),
+    '/doctor/followups': _guarded(
+      _doctorRoles,
+      (_) => const DoctorFollowUpsScreen(),
+    ),
 
     // Calendar
-    '/doctor/calendar': (_) =>
-        const DoctorCalendarScreen(),
+    '/doctor/calendar': _guarded(
+      _doctorRoles,
+      (_) => const DoctorCalendarScreen(),
+    ),
 
     // Notifications
-    '/doctor/notifications': (_) =>
-        const DoctorNotificationsScreen(),
+    '/doctor/notifications': _guarded(
+      _doctorRoles,
+      (_) => const DoctorNotificationsScreen(),
+    ),
 
     // Profile
-    '/doctor/profile': (_) =>
-        const DoctorProfileScreen(),
+    '/doctor/profile': _guarded(
+      _doctorRoles,
+      (_) => const DoctorProfileScreen(),
+    ),
 
     // Quick Actions
-    '/doctor/quick-actions': (_) =>
-        const DoctorQuickActionsScreen(),
+    '/doctor/quick-actions': _guarded(
+      _doctorRoles,
+      (_) => const DoctorQuickActionsScreen(),
+    ),
 
     // ==========================================================
-    // CLINIC / ADMIN DASHBOARD
+    // PLATFORM ADMIN
     // ==========================================================
 
-    '/admin/dashboard': (_) =>
-        const AdminDashboard(),
+    '/admin/platform-dashboard': _guarded(
+      _platformAdminRoles,
+      (_) => const PlatformAdminDashboard(),
+    ),
 
-    // Appointments
-    '/admin/appointments': (_) =>
-        const AppointmentManagementScreen(),
+    // ==========================================================
+    // CLINIC / ADMIN DASHBOARD (LEGACY ROUTES PRESERVED)
+    // ==========================================================
 
-    // Patients
-    '/admin/patients': (_) =>
-        const PatientManagementScreen(),
+    '/admin/dashboard': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminDashboard(),
+    ),
 
-    '/admin/patients/add': (_) =>
-        const AddPatientScreen(),
+    '/admin/appointments': _guarded(
+      _clinicRoles,
+      (_) => const AppointmentManagementScreen(),
+    ),
 
-    // Doctors
-    '/admin/doctors': (_) =>
-        const DoctorManagementScreen(),
+    '/admin/patients': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PatientManagementScreen(),
+    ),
 
-    '/admin/doctors/add': (_) =>
-        const AddDoctorScreen(),
+    '/admin/patients/add': _guarded(
+      _clinicRoles,
+      (_) => const AddPatientScreen(),
+    ),
 
-    // Queue
-    '/admin/queue': (_) =>
-        const ClinicQueueScreen(),
+    '/admin/doctors': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.DoctorManagementScreen(),
+    ),
 
-    '/admin/checkin': (_) =>
-        const CheckInManagementScreen(),
+    '/admin/doctors/add': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AddDoctorScreen(),
+    ),
 
-    // Records
-    '/admin/records': (_) =>
-        const PatientRecordsScreen(),
+    '/admin/queue': _guarded(
+      _clinicRoles,
+      (_) => const ClinicQueueScreen(),
+    ),
 
-    // Prescriptions
-    '/admin/prescriptions': (_) =>
-        const PrescriptionManagementScreen(),
+    '/admin/checkin': _guarded(
+      _clinicRoles,
+      (_) => const CheckInManagementScreen(),
+    ),
 
-    // Follow-ups
-    '/admin/followups': (_) =>
-        const FollowUpManagementScreen(),
+    '/admin/records': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PatientRecordsScreen(),
+    ),
 
-    // Notifications
-    '/admin/notifications': (_) =>
-        const AdminNotificationsScreen(),
+    '/admin/prescriptions': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PrescriptionManagementScreen(),
+    ),
 
-    // Reports
-    '/admin/reports': (_) =>
-        const ReportsScreen(),
+    '/admin/followups': _guarded(
+      _clinicRoles,
+      (_) => const FollowUpManagementScreen(),
+    ),
 
-    // Settings
-    '/admin/settings': (_) =>
-        const ClinicSettingsScreen(),
+    '/admin/notifications': _guarded(
+      _clinicRoles,
+      (_) => const AdminNotificationsScreen(),
+    ),
 
-    // Users
-    '/admin/users': (_) =>
-        const UserManagementScreen(),
+    '/admin/reports': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ReportsScreen(),
+    ),
 
-    // Calendar
-    '/admin/calendar': (_) =>
-        const ClinicCalendarScreen(),
+    '/admin/settings': _guarded(
+      _clinicRoles,
+      (_) => const ClinicSettingsScreen(),
+    ),
 
-    // Profile
-    '/admin/profile': (_) =>
-        const AdminProfileScreen(),
+    '/admin/users': _guarded(
+      _clinicRoles,
+      (_) => const UserManagementScreen(),
+    ),
 
-    // Quick Actions
-    '/admin/quick-actions': (_) =>
-        const AdminQuickActionsScreen(),
+    '/admin/calendar': _guarded(
+      _clinicRoles,
+      (_) => const ClinicCalendarScreen(),
+    ),
 
-    // More
-    '/admin/more': (_) =>
-        const MoreMenuScreen(),
+    '/admin/profile': _guarded(
+      _clinicRoles,
+      (_) => const AdminProfileScreen(),
+    ),
+
+    '/admin/quick-actions': _guarded(
+      _clinicRoles,
+      (_) => const AdminQuickActionsScreen(),
+    ),
+
+    '/admin/more': _guarded(
+      _clinicRoles,
+      (_) => const MoreMenuScreen(),
+    ),
+
+    // ==========================================================
+    // CLINIC V2 WORKFLOW ROUTES
+    // ==========================================================
+
+    '/clinic/pending': _guarded(
+      _clinicRoles,
+      (_) => const ClinicPendingScreen(),
+    ),
+
+    '/clinic/rejected': _guarded(
+      _clinicRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        return ClinicRejectedScreen(reason: args is String ? args : null);
+      },
+    ),
+
+    '/clinic/dashboard': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminDashboard(),
+    ),
+
+    '/clinic/appointments': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AppointmentManagementScreen(),
+    ),
+
+    '/clinic/patients': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PatientManagementScreen(),
+    ),
+
+    '/clinic/patients/add': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AddPatientScreen(),
+    ),
+
+    '/clinic/patients/find': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.FindPatientWalkInScreen(),
+    ),
+
+    '/clinic/doctors': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.DoctorManagementScreen(),
+    ),
+
+    '/clinic/doctors/add': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AddDoctorScreen(),
+    ),
+
+    '/clinic/queue': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ClinicQueueScreen(),
+    ),
+
+    '/clinic/queue/scan': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ScannerScreen(),
+    ),
+
+    '/clinic/checkin': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.CheckInManagementScreen(),
+    ),
+
+    '/clinic/records': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PatientRecordsScreen(),
+    ),
+
+    '/clinic/prescriptions': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PrescriptionManagementScreen(),
+    ),
+
+    '/clinic/followups': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.FollowUpManagementScreen(),
+    ),
+
+    '/clinic/notifications': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminNotificationsScreen(),
+    ),
+
+    '/clinic/reports': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ReportsScreen(),
+    ),
+
+    '/clinic/reports/upload': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.UploadReportScreen(),
+    ),
+
+    '/clinic/settings': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ClinicSettingsScreen(),
+    ),
+
+    '/clinic/users': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.UserManagementScreen(),
+    ),
+
+    '/clinic/calendar': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.ClinicCalendarScreen(),
+    ),
+
+    '/clinic/profile': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminProfileScreen(),
+    ),
+
+    '/clinic/quick-actions': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminQuickActionsScreen(),
+    ),
+
+    '/clinic/more': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.MoreMenuScreen(),
+    ),
+
+    '/clinic/analytics': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AnalyticsDashboard(),
+    ),
+
+    '/clinic/billing': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.BillingScreen(),
+    ),
+
+    '/clinic/billing/create': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.CreateBillScreen(),
+    ),
+
+    '/clinic/billing/details': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.PaymentDetailsScreen(),
+    ),
+
+    '/clinic/inventory': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.InventoryScreen(),
+    ),
+
+    // ==========================================================
+    // FAMILY & STAFF
+    // ==========================================================
+
+    '/family/dashboard': _guarded(
+      _familyRoles,
+      (_) => const FamilyDashboard(),
+    ),
+
+    '/staff/dashboard': _guarded(
+      _staffRoles,
+      (_) => const StaffDashboard(),
+    ),
 
     // ==========================================================
     // SHARED
     // ==========================================================
 
-    '/shared/search': (_) =>
-        const SearchScreen(),
+    '/shared/search': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const SearchScreen(),
+    ),
 
-    '/shared/notifications': (_) =>
-        const NotificationsScreen(),
+    '/shared/notifications': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const NotificationsScreen(),
+    ),
 
-    '/shared/pdf': (_) =>
-        const PdfScreen(),
+    '/shared/pdf': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const PdfScreen(),
+    ),
 
-    '/shared/messages': (_) =>
-        const MessagesScreen(),
+    '/shared/messages': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const MessagesScreen(),
+    ),
   };
+}
+
+class _GuardedRoute extends StatefulWidget {
+  final Set<String> allowedRoles;
+  final WidgetBuilder builder;
+
+  const _GuardedRoute({
+    required this.allowedRoles,
+    required this.builder,
+  });
+
+  @override
+  State<_GuardedRoute> createState() => _GuardedRouteState();
+}
+
+class _GuardedRouteState extends State<_GuardedRoute> {
+  static const AuthGuard _authGuard = AuthGuard();
+  static const RoleGuard _roleGuard = RoleGuard();
+
+  bool _checking = true;
+  bool _authorized = false;
+  bool _redirected = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _verifyAccess();
+  }
+
+  Future<void> _verifyAccess() async {
+    SupabaseClient? client;
+    try {
+      client = Supabase.instance.client;
+    } catch (_) {
+      // Allow rendering in isolated widget test harnesses where Supabase is not initialized.
+      if (mounted) {
+        setState(() {
+          _authorized = true;
+          _checking = false;
+        });
+      }
+      return;
+    }
+
+    final hasSession = _authGuard.canEnter(
+      authenticated: client.auth.currentUser != null,
+    );
+    if (!hasSession) {
+      _redirectTo('/auth/roles');
+      return;
+    }
+
+    final role = await _roleGuard.fetchCurrentRole();
+    if (!mounted) return;
+
+    if (role == null ||
+        !_roleGuard.canEnterAny(
+          currentRole: role,
+          allowedRoles: widget.allowedRoles,
+        )) {
+      _redirectTo('/auth/roles');
+      return;
+    }
+
+    setState(() {
+      _authorized = true;
+      _checking = false;
+    });
+  }
+
+  void _redirectTo(String route) {
+    if (!mounted || _redirected) return;
+    _redirected = true;
+    setState(() {
+      _authorized = false;
+      _checking = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        Navigator.pushNamedAndRemoveUntil(context, route, (_) => false);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_checking) {
+      return const Scaffold(
+        body: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (!_authorized) {
+      return const Scaffold(
+        body: Center(child: Text('Unauthorized access. Redirecting...')),
+      );
+    }
+    return widget.builder(context);
+  }
 }

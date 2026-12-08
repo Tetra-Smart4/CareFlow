@@ -1,5 +1,8 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../core/theme/app_colors.dart';
+import '../../../services/report_analysis_service.dart';
 
 class PatientProfileScreen extends StatefulWidget {
   const PatientProfileScreen({super.key});
@@ -9,8 +12,12 @@ class PatientProfileScreen extends StatefulWidget {
 }
 
 class _PatientProfileScreenState extends State<PatientProfileScreen> {
+  final ReportAnalysisService _reportService = ReportAnalysisService();
+
   String _name = 'Patient';
   String _email = '';
+  int _reportsCount = 0;
+  bool _uploading = false;
 
   @override
   void initState() {
@@ -40,13 +47,87 @@ class _PatientProfileScreenState extends State<PatientProfileScreen> {
           }
         }
       } catch (_) {}
+
+      try {
+        final reports = await _reportService.loadPatientReports(patientId: user.id);
+        if (mounted) {
+          setState(() => _reportsCount = reports.length);
+        }
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _uploadReportFromProfile() async {
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user == null || _uploading) return;
+
+    try {
+      final PlatformFile? file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
+      );
+      if (file == null) return;
+
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not read the selected file.')),
+          );
+        }
+        return;
+      }
+
+      if (mounted) setState(() => _uploading = true);
+
+      final ext = (file.extension ??
+              (file.name.contains('.') ? file.name.split('.').last : 'pdf'))
+          .toLowerCase();
+      final mimeType = ext == 'pdf'
+          ? 'application/pdf'
+          : ext == 'png'
+              ? 'image/png'
+              : 'image/jpeg';
+
+      final res = await _reportService.uploadAndAnalyze(
+        patientId: user.id,
+        fileName: file.name,
+        bytes: bytes,
+        mimeType: mimeType,
+      );
+
+      final persistence = res['persistence'] is Map
+          ? Map<String, dynamic>.from(res['persistence'] as Map)
+          : <String, dynamic>{};
+      if (persistence['storage_saved'] != true ||
+          persistence['db_saved'] != true) {
+        throw Exception('Report save verification failed.');
+      }
+
+      await _loadProfile();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppColors.primaryGreen,
+            content: Text('Uploaded "${file.name}" permanently to your records.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Upload failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _uploading = false);
     }
   }
 
   Future<void> _logout() async {
     await Supabase.instance.client.auth.signOut();
     if (mounted) {
-      Navigator.pushNamedAndRemoveUntil(context, '/auth/login', (_) => false);
+      Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (_) => false);
     }
   }
 
@@ -80,6 +161,33 @@ class _PatientProfileScreenState extends State<PatientProfileScreen> {
           const SizedBox(height: 18),
           Card(
             child: ListTile(
+              leading: const Icon(Icons.upload_file_rounded, color: AppColors.primaryBlue),
+              title: const Text('Upload Medical Report / Photo'),
+              subtitle: Text(
+                _uploading
+                    ? 'Uploading to permanent storage...'
+                    : '$_reportsCount saved report(s) in your profile',
+              ),
+              trailing: _uploading
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.add_circle_outline, color: AppColors.primaryBlue),
+              onTap: _uploading ? null : _uploadReportFromProfile,
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.folder_shared_outlined),
+              title: const Text('Medical History & Reports'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/patient/records'),
+            ),
+          ),
+          Card(
+            child: ListTile(
               leading: const Icon(Icons.emergency_outlined),
               title: const Text('Emergency Contacts'),
               trailing: const Icon(Icons.chevron_right),
@@ -107,7 +215,7 @@ class _PatientProfileScreenState extends State<PatientProfileScreen> {
               leading: const Icon(Icons.lock_outline),
               title: const Text('Change Password'),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/auth/forgot-password'),
+              onTap: () => Navigator.pushNamed(context, '/auth/forgot'),
             ),
           ),
           const SizedBox(height: 12),

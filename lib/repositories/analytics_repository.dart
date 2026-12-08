@@ -7,8 +7,11 @@ class AnalyticsRepository {
   Future<Map<String, int>> getAdminPlatformStats() async {
     int totalPatients = 0;
     int totalClinics = 0;
-    int totalDoctors = 0;
+    int approvedClinics = 0;
     int pendingClinics = 0;
+    int totalDoctors = 0;
+    int approvedDoctors = 0;
+    int pendingDoctors = 0;
 
     try {
       final patientsRes = await client
@@ -19,39 +22,51 @@ class AnalyticsRepository {
     } catch (_) {}
 
     try {
-      final clinicsRes = await client.from('clinics').select('id');
+      final clinicsRes = await client.from('clinics').select('id, status');
       totalClinics = clinicsRes.length;
+      for (final c in clinicsRes) {
+        final s = (c['status'] ?? '').toString().toLowerCase();
+        if (s == 'approved') approvedClinics++;
+        if (s == 'pending') pendingClinics++;
+      }
+    } catch (_) {}
+
+    try {
+      final docsRes = await client
+          .from('doctors')
+          .select('id, approval_status');
+      totalDoctors = docsRes.length;
+      for (final d in docsRes) {
+        final s = (d['approval_status'] ?? 'pending_admin').toString().toLowerCase();
+        if (s == 'approved' || s == 'active') approvedDoctors++;
+        if (s == 'pending' || s == 'pending_admin' || s == 'invited') {
+          pendingDoctors++;
+        }
+      }
     } catch (_) {
       try {
-        final clinicProfiles = await client
+        final doctorsRes = await client
             .from('profiles')
-            .select('id')
-            .inFilter('role', ['clinic', 'admin']);
-        totalClinics = clinicProfiles.length;
+            .select('id, status')
+            .eq('role', 'doctor');
+        totalDoctors = doctorsRes.length;
+        for (final d in doctorsRes) {
+          final s = (d['status'] ?? 'active').toString().toLowerCase();
+          if (s == 'active' || s == 'approved') approvedDoctors++;
+          if (s == 'pending' || s == 'pending_admin') pendingDoctors++;
+        }
       } catch (_) {}
     }
-
-    try {
-      final doctorsRes = await client
-          .from('profiles')
-          .select('id')
-          .eq('role', 'doctor');
-      totalDoctors = doctorsRes.length;
-    } catch (_) {}
-
-    try {
-      final pendingRes = await client
-          .from('clinics')
-          .select('id')
-          .eq('status', 'pending');
-      pendingClinics = pendingRes.length;
-    } catch (_) {}
 
     return {
       'totalPatients': totalPatients,
       'totalClinics': totalClinics,
-      'totalDoctors': totalDoctors,
+      'approvedClinics': approvedClinics,
       'pendingClinics': pendingClinics,
+      'totalDoctors': totalDoctors,
+      'approvedDoctors': approvedDoctors,
+      'pendingDoctors': pendingDoctors,
+      'pendingApprovals': pendingClinics + pendingDoctors,
     };
   }
 
@@ -62,6 +77,7 @@ class AnalyticsRepository {
     int waitingPatients = 0;
     int completedConsultations = 0;
     int pendingRequests = 0;
+    final distinctPatients = <String>{};
 
     final now = DateTime.now();
     final todayStr = '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
@@ -69,10 +85,13 @@ class AnalyticsRepository {
     try {
       final appts = await client
           .from('careflow_appointments')
-          .select('id, status, appointment_date')
+          .select('id, patient_id, status, appointment_date')
           .eq('clinic_id', clinicId);
 
       for (final a in appts) {
+        final pid = a['patient_id']?.toString() ?? '';
+        if (pid.isNotEmpty) distinctPatients.add(pid);
+
         final status = (a['status'] ?? '').toString().toLowerCase();
         final date = (a['appointment_date'] ?? '').toString();
 
@@ -90,6 +109,28 @@ class AnalyticsRepository {
     } catch (_) {}
 
     try {
+      final consults = await client
+          .from('careflow_consultations')
+          .select('patient_id')
+          .eq('clinic_id', clinicId);
+      for (final c in consults) {
+        final pid = c['patient_id']?.toString() ?? '';
+        if (pid.isNotEmpty) distinctPatients.add(pid);
+      }
+    } catch (_) {}
+
+    try {
+      final reports = await client
+          .from('careflow_reports')
+          .select('patient_id')
+          .eq('clinic_id', clinicId);
+      for (final r in reports) {
+        final pid = r['patient_id']?.toString() ?? '';
+        if (pid.isNotEmpty) distinctPatients.add(pid);
+      }
+    } catch (_) {}
+
+    try {
       final docs = await client
           .from('clinic_doctors')
           .select('doctor_id')
@@ -101,6 +142,7 @@ class AnalyticsRepository {
     return {
       'todayAppointments': todayAppointments,
       'activeDoctors': activeDoctors,
+      'totalPatients': distinctPatients.length,
       'waitingPatients': waitingPatients,
       'completedConsultations': completedConsultations,
       'pendingRequests': pendingRequests,

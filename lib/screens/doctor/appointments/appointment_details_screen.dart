@@ -83,6 +83,9 @@ class DoctorAppointmentDetailsScreen extends StatelessWidget {
                 arguments: {
                   'patient_id': patientId,
                   'patient_name': patientName,
+                  if (args?['id'] != null) 'appointment_id': args!['id'],
+                  if (args?['clinic_id'] != null) 'clinic_id': args!['clinic_id'],
+                  if (args?['reason'] != null) 'reason': args!['reason'],
                 },
               );
             },

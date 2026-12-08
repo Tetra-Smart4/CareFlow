@@ -4,7 +4,9 @@ import 'package:file_picker/file_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../repositories/encounter_repository.dart';
 import '../../../repositories/medical_record_repository.dart';
+import '../../../services/ai_health_service.dart';
 import '../../../services/report_analysis_service.dart';
 
 class MedicalRecordsScreen extends StatefulWidget {
@@ -17,11 +19,16 @@ class MedicalRecordsScreen extends StatefulWidget {
 class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     with SingleTickerProviderStateMixin {
   final MedicalRecordRepository _recordRepo = MedicalRecordRepository();
+  final EncounterRepository _encounterRepo = EncounterRepository();
+  final AiHealthService _aiService = AiHealthService();
   final ReportAnalysisService _reportService = ReportAnalysisService();
+  final TextEditingController _searchCtrl = TextEditingController();
 
   late TabController _tabController;
   bool _loading = true;
   bool _uploading = false;
+  String _searchQuery = '';
+  DateTime? _filterDate;
 
   List<Map<String, dynamic>> _reports = [];
   List<Map<String, dynamic>> _encounters = [];
@@ -36,22 +43,114 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
   @override
   void dispose() {
     _tabController.dispose();
+    _searchCtrl.dispose();
     super.dispose();
+  }
+
+  String? get _filterDateStr =>
+      _filterDate?.toIso8601String().split('T').first;
+
+  List<Map<String, dynamic>> get _filteredReports {
+    final q = _searchQuery.trim().toLowerCase();
+    final d = _filterDateStr;
+    return _reports.where((r) {
+      final date = (r['report_date'] ?? r['created_at'] ?? '').toString();
+      if (d != null && !date.startsWith(d)) return false;
+      if (q.isEmpty) return true;
+      final hay = [
+        r['report_type'],
+        r['file_name'],
+        r['title'],
+        r['plain_summary'],
+      ].map((e) => (e ?? '').toString().toLowerCase()).join(' ');
+      return hay.contains(q);
+    }).toList();
+  }
+
+  List<Map<String, dynamic>> get _filteredEncounters {
+    final q = _searchQuery.trim().toLowerCase();
+    final d = _filterDateStr;
+    return _encounters.where((e) {
+      final date = (e['date'] ?? e['created_at'] ?? '').toString();
+      if (d != null && !date.startsWith(d)) return false;
+      if (q.isEmpty) return true;
+      final hay = [
+        e['title'],
+        e['diagnosis'],
+        e['notes'],
+        e['source'],
+      ].map((v) => (v ?? '').toString().toLowerCase()).join(' ');
+      return hay.contains(q);
+    }).toList();
+  }
+
+  Future<void> _pickFilterDate() async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _filterDate ?? now,
+      firstDate: DateTime(2015),
+      lastDate: now,
+    );
+    if (picked != null) {
+      setState(() => _filterDate = picked);
+    }
   }
 
   Future<void> _loadData() async {
     setState(() => _loading = true);
     final user = Supabase.instance.client.auth.currentUser;
     if (user != null) {
-      final reportsFuture = _reportService.loadPatientReports(patientId: user.id);
-      final encountersFuture = _recordRepo.list(patientId: user.id);
+      final results = await Future.wait([
+        _reportService.loadPatientReports(patientId: user.id),
+        _encounterRepo.list(patientId: user.id),
+        _aiService.loadLogs(patientId: user.id),
+        _recordRepo.list(patientId: user.id),
+      ]);
 
-      final results = await Future.wait([reportsFuture, encountersFuture]);
+      final timeline = <Map<String, dynamic>>[];
+      for (final c in results[1]) {
+        timeline.add({
+          ...c,
+          'source': 'Doctor Consultation',
+          'date': (c['consultation_date'] ?? c['created_at'] ?? '')
+              .toString()
+              .split('T')
+              .first,
+          'title': c['diagnosis'] ?? c['chief_complaint'] ?? 'Consultation',
+        });
+      }
+      for (final l in results[2]) {
+        timeline.add({
+          ...l,
+          'source': 'Patient Health Log',
+          'date': (l['log_date'] ?? l['created_at'] ?? '')
+              .toString()
+              .split('T')
+              .first,
+          'title': l['raw_message'] ?? 'Daily Check-in',
+          'notes': l['ai_reply'] ?? '',
+        });
+      }
+      for (final mh in results[3]) {
+        timeline.add({
+          ...mh,
+          'source': 'Medical Profile',
+          'date': (mh['last_reviewed_at'] ?? mh['created_at'] ?? '')
+              .toString()
+              .split('T')
+              .first,
+          'title': 'Structured Medical History',
+        });
+      }
+      timeline.sort(
+        (a, b) => (b['date'] ?? '').toString().compareTo((a['date'] ?? '').toString()),
+      );
 
       if (mounted) {
         setState(() {
           _reports = results[0];
-          _encounters = results[1];
+          _encounters = timeline;
           _loading = false;
         });
       }
@@ -99,6 +198,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
         bytes: bytes,
         mimeType: mimeType,
       );
+
+      final persistence = extraction['persistence'] is Map
+          ? Map<String, dynamic>.from(extraction['persistence'] as Map)
+          : <String, dynamic>{};
+      if (persistence['storage_saved'] != true ||
+          persistence['db_saved'] != true) {
+        throw Exception('Report persistence could not be verified.');
+      }
 
       await _loadData();
 
@@ -323,6 +430,29 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
                       );
                     }),
                   ],
+                  if ((report['signed_url'] ?? '').toString().startsWith('http')) ...[
+                    const SizedBox(height: 18),
+                    SizedBox(
+                      width: double.infinity,
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          Navigator.pushNamed(
+                            context,
+                            '/shared/pdf',
+                            arguments: {
+                              'url': report['signed_url'],
+                              'title': report['file_name'] ?? title,
+                              'summary': summary,
+                              'mime_type': report['mime_type'],
+                            },
+                          );
+                        },
+                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                        label: const Text('View Original File'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             );
@@ -371,8 +501,18 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Medical Records & Timeline'),
+        title: const Text('Health History & Reports'),
         actions: [
+          IconButton(
+            tooltip: 'Filter by Date',
+            icon: Icon(
+              _filterDate != null
+                  ? Icons.event_available_rounded
+                  : Icons.calendar_today_rounded,
+              color: _filterDate != null ? AppColors.primaryBlue : null,
+            ),
+            onPressed: _pickFilterDate,
+          ),
           IconButton(
             tooltip: 'Doctor Access & Consent',
             icon: const Icon(Icons.shield_outlined, color: AppColors.primaryBlue),
@@ -395,7 +535,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
                 children: [
                   const Icon(Icons.timeline_rounded, size: 17),
                   const SizedBox(width: 6),
-                  Text('Reports (${_reports.length})'),
+                  Text('Reports (${_filteredReports.length})'),
                 ],
               ),
             ),
@@ -405,7 +545,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
                 children: [
                   const Icon(Icons.medical_information_outlined, size: 17),
                   const SizedBox(width: 6),
-                  Text('Visits (${_encounters.length})'),
+                  Text('Date History (${_filteredEncounters.length})'),
                 ],
               ),
             ),
@@ -414,15 +554,64 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
       ),
       body: Stack(
         children: [
-          _loading
-              ? const Center(child: CircularProgressIndicator())
-              : TabBarView(
-                  controller: _tabController,
+          Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 6),
+                child: Column(
                   children: [
-                    _buildReportTimelineTab(),
-                    _buildEncountersTab(),
+                    TextField(
+                      controller: _searchCtrl,
+                      onChanged: (v) => setState(() => _searchQuery = v),
+                      decoration: InputDecoration(
+                        hintText: 'Search reports, diagnoses, medicines, or logs...',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                        suffixIcon: _searchQuery.isNotEmpty
+                            ? IconButton(
+                                icon: const Icon(Icons.clear, size: 18),
+                                onPressed: () {
+                                  _searchCtrl.clear();
+                                  setState(() => _searchQuery = '');
+                                },
+                              )
+                            : null,
+                        filled: true,
+                        fillColor: Colors.white,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 10),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(color: AppColors.border),
+                        ),
+                      ),
+                    ),
+                    if (_filterDateStr != null)
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: InputChip(
+                            label: Text('Date: $_filterDateStr'),
+                            onDeleted: () => setState(() => _filterDate = null),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
+              ),
+              Expanded(
+                child: _loading
+                    ? const Center(child: CircularProgressIndicator())
+                    : TabBarView(
+                        controller: _tabController,
+                        children: [
+                          _buildReportTimelineTab(),
+                          _buildEncountersTab(),
+                        ],
+                      ),
+              ),
+            ],
+          ),
           if (_uploading)
             Container(
               color: Colors.black.withValues(alpha: 0.35),
@@ -470,7 +659,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
   }
 
   Widget _buildReportTimelineTab() {
-    if (_reports.isEmpty) {
+    final visibleReports = _filteredReports;
+    if (visibleReports.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -492,12 +682,12 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               ),
               const SizedBox(height: 16),
               const Text(
-                'No Past Reports Uploaded',
+                'No Matching Reports Found',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 8),
               const Text(
-                'Upload past blood tests, radiology scans, or prescription photos. Gemini Flash will automatically extract dates, metrics, and plain summaries into your timeline.',
+                'Upload blood tests, radiology scans, or prescription photos. Verified summaries & extracted values appear chronologically.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: AppColors.textSecondary),
               ),
@@ -515,7 +705,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
 
     // Group reports by year
     final grouped = <String, List<Map<String, dynamic>>>{};
-    for (final r in _reports) {
+    for (final r in visibleReports) {
       final date = (r['report_date'] ?? r['created_at'] ?? '').toString();
       final year = date.length >= 4 ? date.substring(0, 4) : 'Other';
       grouped.putIfAbsent(year, () => []).add(r);
@@ -683,7 +873,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
   }
 
   Widget _buildEncountersTab() {
-    if (_encounters.isEmpty) {
+    final visibleTimeline = _filteredEncounters;
+    if (visibleTimeline.isEmpty) {
       return const Center(
         child: Padding(
           padding: EdgeInsets.all(24),
@@ -693,12 +884,12 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               Icon(Icons.folder_open_outlined, size: 56, color: Colors.grey),
               SizedBox(height: 16),
               Text(
-                'No Clinical Encounters',
+                'No Matching Timeline Entries',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
               SizedBox(height: 8),
               Text(
-                'Clinical notes, consultations, and doctor visits will appear here.',
+                'Consultations, clinical notes, and AI health check-ins will appear here in chronological order.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: Colors.grey),
               ),
@@ -710,21 +901,29 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
-      itemCount: _encounters.length,
+      itemCount: visibleTimeline.length,
       itemBuilder: (context, index) {
-        final item = _encounters[index];
-        final date = item['created_at']?.toString().split('T').first ??
-            item['date'] ??
-            '';
-        final title = item['title'] ?? item['diagnosis'] ?? 'Clinical Encounter';
-        final doctor = item['doctor_name'] ?? 'Doctor Consultation';
+        final item = visibleTimeline[index];
+        final date = (item['date'] ??
+                item['created_at']?.toString().split('T').first ??
+                '')
+            .toString();
+        final title = (item['title'] ?? item['diagnosis'] ?? 'Clinical Event')
+            .toString();
+        final source = (item['source'] ?? 'Record').toString();
 
         return Card(
           margin: const EdgeInsets.only(bottom: 10),
           child: ListTile(
-            leading: const CircleAvatar(child: Icon(Icons.medical_services_outlined)),
+            leading: CircleAvatar(
+              child: Icon(
+                source.contains('Consultation')
+                    ? Icons.medical_services_outlined
+                    : Icons.timeline_rounded,
+              ),
+            ),
             title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text('$date • $doctor'),
+            subtitle: Text('$date • $source'),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => Navigator.pushNamed(
               context,

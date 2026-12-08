@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/core/theme/app_colors.dart';
 import 'package:careflow/widgets/common/module_card.dart';
+import 'package:careflow/widgets/medicine/medicine_search_bar_card.dart';
 
 IconData iconFor(String name) {
   const map = <String, IconData>{
@@ -42,6 +43,10 @@ class DoctorDashboard extends StatefulWidget {
 class _DoctorDashboardState extends State<DoctorDashboard> {
   int selected = 0;
   String _doctorName = 'Doctor';
+  String _specialization = '';
+  String _qualification = '';
+  String _doctorCode = '';
+  String _affiliatedClinics = '';
   int _todayAppointmentsCount = 0;
   int _completedCount = 0;
   int _followupsCount = 0;
@@ -60,7 +65,7 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
         try {
           final profile = await client
               .from('profiles')
-              .select('full_name')
+              .select('full_name, qualification')
               .eq('id', user.id)
               .maybeSingle();
           if (profile != null && profile['full_name'] != null) {
@@ -68,12 +73,55 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
             if (name.isNotEmpty) {
               _doctorName = name.toLowerCase().startsWith('dr.') ? name : 'Dr. $name';
             }
+            _qualification = (profile['qualification'] ?? '').toString().trim();
           } else {
             final meta = user.userMetadata ?? {};
             final metaName = meta['full_name'] ?? meta['name'];
             if (metaName is String && metaName.trim().isNotEmpty) {
               _doctorName = metaName.toLowerCase().startsWith('dr.') ? metaName : 'Dr. $metaName';
             }
+          }
+        } catch (_) {}
+
+        try {
+          final docRow = await client
+              .from('doctors')
+              .select('doctor_id, specialization, qualification')
+              .eq('id', user.id)
+              .maybeSingle();
+          if (docRow != null) {
+            _doctorCode = (docRow['doctor_id'] ?? '').toString().trim();
+            _specialization = (docRow['specialization'] ?? '').toString().trim();
+            final q = (docRow['qualification'] ?? '').toString().trim();
+            if (q.isNotEmpty) _qualification = q;
+          }
+        } catch (_) {}
+
+        try {
+          final assocRows = await client
+              .from('clinic_doctors')
+              .select('clinic_id')
+              .eq('doctor_id', user.id)
+              .eq('active', true);
+          final clinicIds = (assocRows as List)
+              .map((e) => e['clinic_id']?.toString() ?? '')
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList();
+          if (clinicIds.isNotEmpty) {
+            final clinics = await client
+                .from('clinics')
+                .select('name, city')
+                .inFilter('id', clinicIds);
+            final names = (clinics as List)
+                .map((c) {
+                  final n = (c['name'] ?? '').toString().trim();
+                  final city = (c['city'] ?? '').toString().trim();
+                  return city.isNotEmpty ? '$n ($city)' : n;
+                })
+                .where((s) => s.isNotEmpty)
+                .toList();
+            _affiliatedClinics = names.join(' • ');
           }
         } catch (_) {}
 
@@ -254,10 +302,33 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
               style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
             ),
             const SizedBox(height: 4),
-            const Text(
-              'Connected care, organized for today.',
-              style: TextStyle(color: AppColors.muted),
-            ),
+            if (_specialization.isNotEmpty || _qualification.isNotEmpty || _affiliatedClinics.isNotEmpty) ...[
+              Text(
+                [
+                  if (_specialization.isNotEmpty) _specialization,
+                  if (_qualification.isNotEmpty) _qualification,
+                  if (_doctorCode.isNotEmpty) _doctorCode,
+                ].join(' • '),
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.primary,
+                ),
+              ),
+              if (_affiliatedClinics.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  'Clinic: $_affiliatedClinics',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.muted),
+                ),
+              ],
+            ] else
+              const Text(
+                'Connected care, organized for today.',
+                style: TextStyle(color: AppColors.muted),
+              ),
+            const SizedBox(height: 16),
+            const MedicineSearchBarCard(role: MedicineCardRole.doctor),
             const SizedBox(height: 16),
             Row(
               children: [

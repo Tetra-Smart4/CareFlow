@@ -5,6 +5,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../models/report.dart';
 import '../../../repositories/report_repository.dart';
+import '../../../services/report_analysis_service.dart';
 import 'package:file_picker/file_picker.dart';
 
 class PatientReportsScreen extends StatefulWidget {
@@ -16,6 +17,7 @@ class PatientReportsScreen extends StatefulWidget {
 
 class _PatientReportsScreenState extends State<PatientReportsScreen> {
   final _reportRepo = ReportRepository();
+  final _analysisService = ReportAnalysisService();
 
   bool _loading = true;
   String? _errorMessage;
@@ -67,26 +69,45 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
     
     final result = await FilePicker.pickFile(
       type: FileType.custom,
-      allowedExtensions: ['pdf'],
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
     );
 
     if (result == null) return;
 
     final bytes = await result.readAsBytes();
+    if (bytes.isEmpty) return;
+
+    final ext = result.extension?.toLowerCase() ??
+        (result.name.contains('.')
+            ? result.name.split('.').last.toLowerCase()
+            : 'pdf');
+    final mimeType = ext == 'pdf'
+        ? 'application/pdf'
+        : ext == 'png'
+            ? 'image/png'
+            : 'image/jpeg';
 
     setState(() => _loading = true);
     try {
-      await _reportRepo.uploadAndCreateReport(
+      final res = await _analysisService.uploadAndAnalyze(
         patientId: user.id,
-        title: result.name,
-        reportType: 'External',
-        reportDate: DateTime.now().toIso8601String().split('T').first,
-        description: 'Patient uploaded external health record.',
-        fileBytes: bytes,
         fileName: result.name,
+        bytes: bytes,
+        mimeType: mimeType,
       );
+      final persistence = res['persistence'] is Map
+          ? Map<String, dynamic>.from(res['persistence'] as Map)
+          : <String, dynamic>{};
+      if (persistence['storage_saved'] != true ||
+          persistence['db_saved'] != true) {
+        throw Exception('Upload could not be verified in Storage and Database.');
+      }
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Record uploaded successfully')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Report verified and saved to Storage & Database.'),
+          ),
+        );
         _loadReports();
       }
     } catch (e) {
@@ -239,6 +260,8 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
                                             Navigator.pushNamed(context, '/shared/pdf', arguments: {
                                               'url': freshUrl,
                                               'title': r.title,
+                                              'summary': r.description ?? '',
+                                              'mime_type': r.mimeType,
                                             });
                                           } else if (context.mounted) {
                                             ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not load document URL')));

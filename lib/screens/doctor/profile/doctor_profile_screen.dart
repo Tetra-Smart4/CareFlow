@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../repositories/doctor_repository.dart';
+
 class DoctorProfileScreen extends StatefulWidget {
   const DoctorProfileScreen({super.key});
 
@@ -9,8 +11,14 @@ class DoctorProfileScreen extends StatefulWidget {
 }
 
 class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
+  final DoctorRepository _doctorRepo = DoctorRepository();
+
   String _doctorName = 'Doctor';
   String _email = '';
+  String _specialization = '';
+  String _qualification = '';
+  bool _loadingFees = true;
+  List<Map<String, dynamic>> _clinicAssociations = [];
 
   @override
   void initState() {
@@ -19,40 +27,137 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
   }
 
   Future<void> _loadProfile() async {
-    final client = Supabase.instance.client;
-    final user = client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      if (mounted) setState(() => _loadingFees = false);
+      return;
+    }
     if (user != null) {
       _email = user.email ?? '';
       try {
-        final profile = await client
-            .from('profiles')
-            .select('full_name')
-            .eq('id', user.id)
-            .maybeSingle();
-        if (profile != null && profile['full_name'] != null) {
-          final n = profile['full_name'].toString().trim();
-          if (n.isNotEmpty && mounted) {
-            setState(() {
-              _doctorName = n.toLowerCase().startsWith('dr.') ? n : 'Dr. $n';
-            });
+        final docDetails = await _doctorRepo.getById(user.id);
+        if (docDetails != null) {
+          final n = docDetails['full_name']?.toString().trim() ?? '';
+          if (n.isNotEmpty) {
+            _doctorName = n.toLowerCase().startsWith('dr.') ? n : 'Dr. $n';
           }
+          _specialization =
+              docDetails['specialization']?.toString().trim() ?? '';
+          _qualification =
+              docDetails['qualification']?.toString().trim() ?? '';
         } else {
           final meta = user.userMetadata ?? {};
           final n = meta['full_name'] ?? meta['name'];
-          if (n is String && n.trim().isNotEmpty && mounted) {
-            setState(() {
-              _doctorName = n.toLowerCase().startsWith('dr.') ? n.trim() : 'Dr. ${n.trim()}';
-            });
+          if (n is String && n.trim().isNotEmpty) {
+            _doctorName = n.toLowerCase().startsWith('dr.')
+                ? n.trim()
+                : 'Dr. ${n.trim()}';
           }
         }
       } catch (_) {}
+
+      try {
+        final assocs = await _doctorRepo.getDoctorClinicAssociations(user.id);
+        if (mounted) {
+          setState(() {
+            _clinicAssociations = assocs;
+            _loadingFees = false;
+          });
+        }
+      } catch (_) {
+        if (mounted) setState(() => _loadingFees = false);
+      }
+    } else if (mounted) {
+      setState(() => _loadingFees = false);
+    }
+  }
+
+  Future<void> _proposeFeeDialog(Map<String, dynamic> assoc) async {
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user == null) return;
+
+    final clinicId = assoc['clinic_id']?.toString() ?? '';
+    final clinicName = assoc['clinic_name']?.toString() ?? 'Clinic';
+    final currentFee = assoc['approved_fee']?.toString() ?? '';
+    final feeCtrl = TextEditingController(text: currentFee);
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Propose Fee • $clinicName'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Proposed fees are submitted for clinic administrator review and approval.',
+              style: TextStyle(fontSize: 12.5, color: Colors.grey),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: feeCtrl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                labelText: 'Proposed Consultation Fee (₹)',
+                prefixText: '₹ ',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Submit Proposal'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+    final parsed = double.tryParse(feeCtrl.text.trim());
+    if (parsed == null || parsed <= 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Please enter a positive fee amount.')),
+        );
+      }
+      return;
+    }
+
+    try {
+      await _doctorRepo.proposeConsultationFee(user.id, clinicId, parsed);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Fee proposal ₹$parsed sent to $clinicName for approval.'),
+            backgroundColor: Colors.green,
+          ),
+        );
+        _loadProfile();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Failed to submit fee proposal: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
     }
   }
 
   Future<void> _logout() async {
     await Supabase.instance.client.auth.signOut();
     if (mounted) {
-      Navigator.pushNamedAndRemoveUntil(context, '/auth/login', (_) => false);
+      Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (_) => false);
     }
   }
 
@@ -60,63 +165,180 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('My Profile & Availability')),
-      body: ListView(
-        padding: const EdgeInsets.all(18),
-        children: [
-          const CircleAvatar(radius: 38, child: Icon(Icons.person, size: 38)),
-          const SizedBox(height: 10),
-          Center(
-            child: Text(
-              _doctorName,
-              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
-            ),
-          ),
-          if (_email.isNotEmpty)
+      body: RefreshIndicator(
+        onRefresh: _loadProfile,
+        child: ListView(
+          padding: const EdgeInsets.all(18),
+          children: [
+            const CircleAvatar(radius: 38, child: Icon(Icons.person, size: 38)),
+            const SizedBox(height: 10),
             Center(
               child: Text(
-                _email,
-                style: const TextStyle(color: Colors.grey, fontSize: 13),
+                _doctorName,
+                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
               ),
             ),
-          const SizedBox(height: 18),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.calendar_month_outlined, size: 22),
-              title: const Text('My Schedule & Calendar'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/doctor/calendar'),
+            if (_specialization.isNotEmpty || _qualification.isNotEmpty)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    [_specialization, _qualification]
+                        .where((s) => s.isNotEmpty)
+                        .join(' • '),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ),
+            if (_email.isNotEmpty)
+              Center(
+                child: Text(
+                  _email,
+                  style: const TextStyle(color: Colors.grey, fontSize: 13),
+                ),
+              ),
+            const SizedBox(height: 18),
+            const Text(
+              'Clinic Consultation Fees & Proposals',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
             ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.event_note_outlined, size: 22),
-              title: const Text('Appointments'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/doctor/appointments'),
+            const SizedBox(height: 8),
+            if (_loadingFees)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_clinicAssociations.isEmpty)
+              const Card(
+                child: ListTile(
+                  leading: Icon(Icons.local_hospital_outlined),
+                  title: Text('No Clinic Associations Yet'),
+                  subtitle: Text(
+                    'Clinic fee settings will appear once associated with an approved clinic.',
+                  ),
+                ),
+              )
+            else
+              ..._clinicAssociations.map((assoc) {
+                final clinicName = assoc['clinic_name']?.toString() ?? 'Clinic';
+                final approvedFee = assoc['approved_fee'];
+                final proposedFee = assoc['proposed_fee'];
+                final proposalStatus =
+                    (assoc['proposal_status'] ?? 'none').toString().toLowerCase();
+                final rejectionReason =
+                    assoc['rejection_reason']?.toString().trim() ?? '';
+
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                clinicName,
+                                style: const TextStyle(
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                            Chip(
+                              label: Text(
+                                proposalStatus == 'none'
+                                    ? 'ACTIVE FEE'
+                                    : proposalStatus.toUpperCase(),
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Approved Fee: ${approvedFee != null ? '₹$approvedFee' : 'Not set'}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        if (proposedFee != null && proposalStatus != 'none') ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Proposed Fee: ₹$proposedFee ($proposalStatus)',
+                            style: TextStyle(
+                              fontSize: 13,
+                              color: proposalStatus == 'rejected'
+                                  ? Colors.red
+                                  : Colors.blueGrey,
+                            ),
+                          ),
+                        ],
+                        if (proposalStatus == 'rejected' &&
+                            rejectionReason.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            'Reason: $rejectionReason',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: Colors.red,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: OutlinedButton.icon(
+                            onPressed: () => _proposeFeeDialog(assoc),
+                            icon: const Icon(Icons.currency_rupee, size: 16),
+                            label: const Text('Propose Fee'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }),
+            const SizedBox(height: 12),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.calendar_month_outlined, size: 22),
+                title: const Text('My Schedule & Calendar'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pushNamed(context, '/doctor/calendar'),
+              ),
             ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.notifications_none, size: 22),
-              title: const Text('Notifications'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/doctor/notifications'),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.event_note_outlined, size: 22),
+                title: const Text('Appointments'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pushNamed(context, '/doctor/appointments'),
+              ),
             ),
-          ),
-          Card(
-            child: ListTile(
-              leading: const Icon(Icons.lock_outline, size: 22),
-              title: const Text('Change Password'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/auth/forgot-password'),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.notifications_none, size: 22),
+                title: const Text('Notifications'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pushNamed(context, '/doctor/notifications'),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          TextButton(
-            onPressed: _logout,
-            child: const Text('Logout', style: TextStyle(color: Colors.red)),
-          ),
-        ],
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.lock_outline, size: 22),
+                title: const Text('Change Password'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pushNamed(context, '/auth/forgot'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: _logout,
+              child: const Text('Logout', style: TextStyle(color: Colors.red)),
+            ),
+          ],
+        ),
       ),
     );
   }

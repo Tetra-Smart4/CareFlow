@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:geolocator/geolocator.dart';
 
 import '../../../services/doctor_service.dart';
 
@@ -15,7 +16,10 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
   List<Map<String, dynamic>> doctors = [];
   String query = '';
-  String genderFilter = 'All';
+  String specialtyFilter = 'All';
+  bool nearMeEnabled = false;
+  double? _lat;
+  double? _lng;
 
   bool isLoading = true;
   String? errorMessage;
@@ -32,6 +36,74 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
     super.dispose();
   }
 
+  Future<void> _toggleNearMe() async {
+    if (nearMeEnabled) {
+      setState(() {
+        nearMeEnabled = false;
+        _lat = null;
+        _lng = null;
+      });
+      await _loadDoctors();
+      return;
+    }
+
+    try {
+      final enabled = await Geolocator.isLocationServiceEnabled();
+      if (!enabled) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Location services are disabled. Showing city/clinic matches instead.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        perm = await Geolocator.requestPermission();
+      }
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Location permission denied. Search by city name to find clinics.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.medium,
+          timeLimit: Duration(seconds: 5),
+        ),
+      );
+      if (!mounted) return;
+      setState(() {
+        nearMeEnabled = true;
+        _lat = pos.latitude;
+        _lng = pos.longitude;
+      });
+      await _loadDoctors();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not read GPS location. Try typing your city.'),
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _loadDoctors() async {
     setState(() {
       isLoading = true;
@@ -39,7 +111,10 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
     });
 
     try {
-      final result = await doctorService.loadDoctors();
+      final result = await doctorService.discoverApprovedDoctors(
+        patientLatitude: _lat,
+        patientLongitude: _lng,
+      );
 
       if (!mounted) return;
 
@@ -57,23 +132,36 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
     }
   }
 
+  List<String> get _specialtyOptions {
+    final specs = <String>{'All'};
+    for (final doc in doctors) {
+      final s = doc['specialization']?.toString().trim() ?? '';
+      if (s.isNotEmpty) specs.add(s);
+    }
+    return specs.toList();
+  }
+
   List<Map<String, dynamic>> get filteredDoctors {
     final searchText = query.trim().toLowerCase();
 
     return doctors.where((doctor) {
-      if (genderFilter != 'All') {
-        final g = (doctor['gender'] ?? '').toString().toLowerCase();
-        if (g != genderFilter.toLowerCase()) return false;
+      if (specialtyFilter != 'All') {
+        final spec = (doctor['specialization'] ?? '').toString().toLowerCase();
+        if (spec != specialtyFilter.toLowerCase()) return false;
       }
 
       if (searchText.isEmpty) return true;
 
       final name = (doctor['full_name'] ?? '').toString().toLowerCase();
-      final role = (doctor['role'] ?? '').toString().toLowerCase();
+      final spec = (doctor['specialization'] ?? '').toString().toLowerCase();
+      final clinic = (doctor['clinic_name'] ?? '').toString().toLowerCase();
+      final city = (doctor['clinic_city'] ?? '').toString().toLowerCase();
       final phone = (doctor['phone'] ?? '').toString().toLowerCase();
 
       return name.contains(searchText) ||
-          role.contains(searchText) ||
+          spec.contains(searchText) ||
+          clinic.contains(searchText) ||
+          city.contains(searchText) ||
           phone.contains(searchText);
     }).toList();
   }
@@ -82,17 +170,23 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
     Navigator.pushNamed(
       context,
       '/patient/appointments/book',
-      arguments: {'doctorId': doctor['id'], 'doctorName': doctor['full_name']},
+      arguments: {
+        ...doctor,
+        'doctorId': doctor['id'],
+        'doctorName': doctor['full_name'],
+        if (doctor['clinic_id'] != null) 'clinicId': doctor['clinic_id'],
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final filtered = filteredDoctors;
+    final specialties = _specialtyOptions;
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Find Doctors'),
+        title: const Text('Find Doctors & Clinics'),
         actions: [
           IconButton(
             onPressed: isLoading ? null : _loadDoctors,
@@ -116,7 +210,7 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
               },
               decoration: InputDecoration(
                 prefixIcon: const Icon(Icons.search),
-                hintText: 'Search by doctor name',
+                hintText: 'Search doctor, clinic, specialty, or city',
                 suffixIcon: query.isNotEmpty
                     ? IconButton(
                         onPressed: () {
@@ -133,17 +227,39 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
             const SizedBox(height: 10),
 
-            Wrap(
-              spacing: 8,
-              children: ['All', 'Female', 'Male'].map((filter) {
-                return ChoiceChip(
-                  label: Text(filter),
-                  selected: genderFilter == filter,
-                  onSelected: (_) {
-                    setState(() => genderFilter = filter);
-                  },
-                );
-              }).toList(),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: FilterChip(
+                      avatar: Icon(
+                        Icons.near_me_rounded,
+                        size: 16,
+                        color: nearMeEnabled
+                            ? Theme.of(context).colorScheme.onPrimaryContainer
+                            : Theme.of(context).colorScheme.primary,
+                      ),
+                      label: const Text('Near Me'),
+                      selected: nearMeEnabled,
+                      onSelected: (_) => _toggleNearMe(),
+                    ),
+                  ),
+                  ...specialties.map((filter) {
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text(filter),
+                        selected: specialtyFilter == filter,
+                        onSelected: (_) {
+                          setState(() => specialtyFilter = filter);
+                        },
+                      ),
+                    );
+                  }),
+                ],
+              ),
             ),
 
             const SizedBox(height: 16),
@@ -175,15 +291,33 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
   Widget _buildDoctorCard(Map<String, dynamic> doctor) {
     final name = (doctor['full_name'] ?? 'Doctor').toString();
-    final role = (doctor['role'] ?? 'doctor').toString();
-    final phone = (doctor['phone'] ?? '').toString();
-    final gender = (doctor['gender'] ?? '').toString();
-    final age = doctor['age'];
+    final spec = (doctor['specialization'] ?? 'General Physician').toString();
+    final clinicName = (doctor['clinic_name'] ?? '').toString();
+    final clinicCity = (doctor['clinic_city'] ?? '').toString();
+    final fee = doctor['approved_fee'] ?? doctor['consultation_fee'];
+    final qual = (doctor['qualification'] ?? '').toString();
+    final dist = doctor['distance_km'];
+    final rating = (doctor['rating'] as num?)?.toDouble() ?? 0.0;
+    final reviewCount = (doctor['review_count'] as num?)?.toInt() ?? 0;
+    final availDays = doctor['available_days'] is List
+        ? List<int>.from(doctor['available_days'] as List)
+        : <int>[];
+    const dayLabels = {
+      1: 'Mon',
+      2: 'Tue',
+      3: 'Wed',
+      4: 'Thu',
+      5: 'Fri',
+      6: 'Sat',
+      7: 'Sun',
+    };
+    final availSummary = availDays.isNotEmpty
+        ? availDays.map((d) => dayLabels[d] ?? '').where((s) => s.isNotEmpty).join(', ')
+        : '';
 
-    final details = <String>[
-      'CareFlow Doctor',
-      if (gender.isNotEmpty) gender,
-      if (age != null) 'Age $age',
+    final subtitleParts = <String>[
+      spec,
+      if (qual.isNotEmpty) qual,
     ];
 
     return Card(
@@ -197,25 +331,53 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
         ),
-        title: Text(name, style: const TextStyle(fontWeight: FontWeight.w700)),
+        title: Row(
+          children: [
+            Expanded(
+              child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700)),
+            ),
+            if (rating > 0)
+              Text(
+                '★ ${rating.toStringAsFixed(1)}${reviewCount > 0 ? ' ($reviewCount)' : ''}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFFD97706),
+                ),
+              ),
+          ],
+        ),
         subtitle: Padding(
           padding: const EdgeInsets.only(top: 5),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(details.join(' • ')),
-              if (phone.isNotEmpty) ...[
+              Text(subtitleParts.join(' • ')),
+              if (clinicName.isNotEmpty) ...[
                 const SizedBox(height: 3),
-                Text('Phone: $phone'),
-              ],
-              const SizedBox(height: 3),
-              Text(
-                'Role: $role',
-                style: TextStyle(
-                  color: Theme.of(context).colorScheme.primary,
-                  fontWeight: FontWeight.w500,
+                Text(
+                  '${clinicCity.isNotEmpty ? '$clinicName, $clinicCity' : clinicName}'
+                  '${dist != null ? ' • $dist km' : ''}',
+                  style: const TextStyle(fontSize: 12.5),
                 ),
-              ),
+              ],
+              if (availSummary.isNotEmpty) ...[
+                const SizedBox(height: 3),
+                Text(
+                  'Slots open: $availSummary',
+                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF15803D)),
+                ),
+              ],
+              if (fee != null) ...[
+                const SizedBox(height: 3),
+                Text(
+                  'Consultation Fee: ₹$fee',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.primary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
             ],
           ),
         ),

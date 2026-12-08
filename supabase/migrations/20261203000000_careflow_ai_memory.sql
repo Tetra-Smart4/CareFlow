@@ -45,8 +45,8 @@ BEGIN
             FROM public.careflow_doctor_access_grants g
             WHERE g.patient_id = careflow_ai_memory.patient_id
               AND g.doctor_id = auth.uid()
-              AND (g.status = 'active' OR g.is_active = true)
-              AND g.revoked_at IS NULL
+              AND g.is_revoked = false
+              AND (g.expires_at IS NULL OR g.expires_at > now())
           )
         )
     $policy$;

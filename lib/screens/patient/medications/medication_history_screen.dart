@@ -103,7 +103,10 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                     final date = item['date'] ?? item['scheduled_time'] ?? item['created_at'] ?? '';
                     final status = (item['status'] ?? 'taken').toString().toLowerCase();
                     final isTaken = status == 'taken';
-                    final isMissed = status == 'missed' || status == 'skipped';
+                    final isMissed = status == 'missed' ||
+                        status == 'skipped' ||
+                        status == 'not_taken' ||
+                        status == 'unconfirmed';
 
                     return Container(
                       margin: const EdgeInsets.only(bottom: 10),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:careflow/repositories/medication_adherence_repository.dart';
 import 'package:careflow/repositories/medication_repository.dart';
 
 class MedicationAdherenceScreen extends StatefulWidget {
@@ -12,6 +13,8 @@ class MedicationAdherenceScreen extends StatefulWidget {
 
 class _MedicationAdherenceScreenState extends State<MedicationAdherenceScreen> {
   final MedicationRepository _repo = MedicationRepository();
+  final MedicationAdherenceRepository _adherenceRepo =
+      MedicationAdherenceRepository();
   bool _loading = true;
   int _taken = 0;
   int _missed = 0;
@@ -27,14 +30,41 @@ class _MedicationAdherenceScreenState extends State<MedicationAdherenceScreen> {
     setState(() => _loading = true);
     final user = Supabase.instance.client.auth.currentUser;
     if (user != null) {
-      final list = await _repo.listScheduledDoses(patientId: user.id);
+      final adherenceHistory =
+          await _adherenceRepo.getDoseHistory(user.id, limit: 200);
+      final scheduledList = await _repo.listScheduledDoses(patientId: user.id);
+
       int t = 0;
       int m = 0;
-      for (final d in list) {
-        final s = d['status']?.toString().toLowerCase();
-        if (s == 'taken') t++;
-        if (s == 'missed') m++;
+      final seenIds = <String>{};
+
+      for (final d in adherenceHistory) {
+        if (d.id.isNotEmpty) seenIds.add(d.id);
+        final s = d.status.name.toLowerCase();
+        if (s == 'taken') {
+          t++;
+        } else if (s == 'missed' ||
+            s == 'nottaken' ||
+            s == 'not_taken' ||
+            s == 'unconfirmed') {
+          m++;
+        }
       }
+
+      for (final d in scheduledList) {
+        final id = d['id']?.toString() ?? '';
+        if (id.isNotEmpty && seenIds.contains(id)) continue;
+        final s = d['status']?.toString().toLowerCase() ?? '';
+        if (s == 'taken') {
+          t++;
+        } else if (s == 'missed' ||
+            s == 'not_taken' ||
+            s == 'skipped' ||
+            s == 'unconfirmed') {
+          m++;
+        }
+      }
+
       if (mounted) {
         setState(() {
           _taken = t;

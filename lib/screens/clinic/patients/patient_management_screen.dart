@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/clinic_repository.dart';
+import 'clinic_patient_record_screen.dart';
 
 class PatientManagementScreen extends StatefulWidget {
   const PatientManagementScreen({super.key});
@@ -125,6 +126,11 @@ class _PatientManagementScreenState extends State<PatientManagementScreen> {
         title: const Text('Clinic Patient Directory'),
         actions: [
           IconButton(
+            onPressed: () => Navigator.pushNamed(context, '/clinic/patients/find'),
+            icon: const Icon(Icons.person_search_rounded),
+            tooltip: 'Find Registered Patient',
+          ),
+          IconButton(
             onPressed: _loading ? null : _loadPatients,
             icon: const Icon(Icons.refresh_rounded),
             tooltip: 'Refresh',
@@ -215,62 +221,85 @@ class _PatientManagementScreenState extends State<PatientManagementScreen> {
                     borderRadius: BorderRadius.circular(14),
                     side: const BorderSide(color: ColorTokens.border),
                   ),
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        CircleAvatar(
-                          radius: 24,
-                          backgroundColor: ColorTokens.lightGreen,
-                          child: Text(
-                            name.isNotEmpty ? name[0].toUpperCase() : 'P',
-                            style: const TextStyle(
-                              color: ColorTokens.careGreen,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 16,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () {
+                      final pid = p['id']?.toString() ?? '';
+                      if (pid.isEmpty) return;
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => ClinicPatientRecordScreen(
+                            patientId: pid,
+                            initialPatientName: name.toString(),
+                            initialPatientPhone: phone.toString(),
+                          ),
+                        ),
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          CircleAvatar(
+                            radius: 24,
+                            backgroundColor: ColorTokens.lightGreen,
+                            child: Text(
+                              name.isNotEmpty ? name[0].toUpperCase() : 'P',
+                              style: const TextStyle(
+                                color: ColorTokens.careGreen,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 16,
+                              ),
                             ),
                           ),
-                        ),
-                        const SizedBox(width: 14),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                name,
-                                style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: ColorTokens.darkNavy),
-                              ),
-                              const SizedBox(height: 4),
-                              if (phone.isNotEmpty)
-                                Text('Phone: $phone', style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary)),
-                              if (email.isNotEmpty)
-                                Text('Email: $email', style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary)),
-                              if (gender.isNotEmpty || age != null) ...[
-                                const SizedBox(height: 2),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
                                 Text(
-                                  [if (gender.isNotEmpty) gender, if (age != null) '$age yrs'].join(', '),
-                                  style: const TextStyle(fontSize: 11, color: ColorTokens.textMuted),
+                                  name,
+                                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: ColorTokens.darkNavy),
                                 ),
-                              ],
-                              if (apptCount != null || lastDate != null) ...[
+                                const SizedBox(height: 4),
+                                if (phone.isNotEmpty)
+                                  Text('Phone: $phone', style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary)),
+                                if (email.isNotEmpty)
+                                  Text('Email: $email', style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary)),
+                                if (gender.isNotEmpty || age != null) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    [if (gender.isNotEmpty) gender, if (age != null) '$age yrs'].join(', '),
+                                    style: const TextStyle(fontSize: 11, color: ColorTokens.textMuted),
+                                  ),
+                                ],
+                                if (apptCount != null || lastDate != null) ...[
+                                  const SizedBox(height: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: ColorTokens.lightBlue,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      '${apptCount ?? 1} Appointments • Last: ${lastDate ?? 'Recent'}',
+                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: ColorTokens.primaryBlue),
+                                    ),
+                                  ),
+                                ],
                                 const SizedBox(height: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                                  decoration: BoxDecoration(
-                                    color: ColorTokens.lightBlue,
-                                    borderRadius: BorderRadius.circular(6),
-                                  ),
-                                  child: Text(
-                                    '${apptCount ?? 1} Appointments • Last: ${lastDate ?? 'Recent'}',
-                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: ColorTokens.primaryBlue),
-                                  ),
+                                const Text(
+                                  'Tap to add visit, medication, or report',
+                                  style: TextStyle(fontSize: 11, color: ColorTokens.primaryBlue, fontWeight: FontWeight.w600),
                                 ),
                               ],
-                            ],
+                            ),
                           ),
-                        ),
-                      ],
+                          const Icon(Icons.chevron_right_rounded, color: ColorTokens.muted),
+                        ],
+                      ),
                     ),
                   ),
                 );

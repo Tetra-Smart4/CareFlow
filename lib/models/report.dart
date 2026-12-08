@@ -12,6 +12,9 @@ class Report {
   final String? storagePath;
   final String? fileName;
   final String? fileSize;
+  final String? mimeType;
+  final String? extractionId;
+  final String? consultationId;
   final DateTime? createdAt;
 
   Report({
@@ -28,6 +31,9 @@ class Report {
     this.storagePath,
     this.fileName,
     this.fileSize,
+    this.mimeType,
+    this.extractionId,
+    this.consultationId,
     this.createdAt,
   });
 
@@ -46,6 +52,9 @@ class Report {
       storagePath: json['storage_path']?.toString(),
       fileName: json['file_name']?.toString(),
       fileSize: json['file_size']?.toString(),
+      mimeType: json['mime_type']?.toString(),
+      extractionId: json['extraction_id']?.toString(),
+      consultationId: json['consultation_id']?.toString(),
       createdAt: json['created_at'] != null ? DateTime.tryParse(json['created_at'].toString()) : null,
     );
   }
@@ -65,6 +74,9 @@ class Report {
       if (storagePath != null) 'storage_path': storagePath,
       if (fileName != null) 'file_name': fileName,
       if (fileSize != null) 'file_size': fileSize,
+      if (mimeType != null) 'mime_type': mimeType,
+      if (extractionId != null) 'extraction_id': extractionId,
+      if (consultationId != null) 'consultation_id': consultationId,
     };
   }
 }

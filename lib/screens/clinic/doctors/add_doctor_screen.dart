@@ -1,4 +1,6 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/color_tokens.dart';
@@ -19,6 +21,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
 
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
   final _phoneController = TextEditingController();
   final _specializationController = TextEditingController();
   final _qualificationController = TextEditingController();
@@ -27,6 +30,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
   final _feeController = TextEditingController();
 
   bool _isSaving = false;
+  bool _obscurePassword = false;
   bool _isCheckingClinic = true;
   bool _isClinicApproved = true;
   String? _clinicStatusMessage;
@@ -36,6 +40,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
   @override
   void initState() {
     super.initState();
+    _passwordController.text = _generateTempPassword();
     if (widget.isClinicApprovedForTesting != null) {
       _isClinicApproved = widget.isClinicApprovedForTesting!;
       _isCheckingClinic = false;
@@ -48,10 +53,17 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
     }
   }
 
+  String _generateTempPassword() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#';
+    final rng = math.Random.secure();
+    return List.generate(10, (_) => chars[rng.nextInt(chars.length)]).join();
+  }
+
   @override
   void dispose() {
     _nameController.dispose();
     _emailController.dispose();
+    _passwordController.dispose();
     _phoneController.dispose();
     _specializationController.dispose();
     _qualificationController.dispose();
@@ -144,6 +156,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
           'action': 'create',
           'full_name': _nameController.text.trim(),
           'email': _emailController.text.trim().toLowerCase(),
+          'password': _passwordController.text.trim(),
           'phone': _phoneController.text.trim(),
           'specialization': _specializationController.text.trim(),
           'qualification': _qualificationController.text.trim(),
@@ -180,7 +193,19 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
 
         final doctorData = responseData['doctor'];
         final message = responseData['message']?.toString() ??
-            'Doctor invited successfully.';
+            'Doctor account created successfully.';
+        final createdEmail = (doctorData is Map
+                ? doctorData['email']?.toString()
+                : null) ??
+            _emailController.text.trim().toLowerCase();
+        final createdPassword = (doctorData is Map
+                ? doctorData['initial_password']?.toString()
+                : null) ??
+            _passwordController.text.trim();
+        final createdName = (doctorData is Map
+                ? doctorData['full_name']?.toString()
+                : null) ??
+            _nameController.text.trim();
 
         await showDialog<void>(
           context: context,
@@ -198,7 +223,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
                   SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Doctor Onboarded',
+                      'Doctor Request Submitted',
                       style: TextStyle(fontWeight: FontWeight.w700),
                     ),
                   ),
@@ -212,8 +237,9 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
                     message,
                     style: const TextStyle(fontSize: 14, color: ColorTokens.darkNavy),
                   ),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 12),
                   Container(
+                    width: double.infinity,
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
                       color: ColorTokens.lightBlue,
@@ -223,25 +249,57 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Doctor: Dr. ${doctorData is Map ? (doctorData['full_name'] ?? _nameController.text.trim()) : _nameController.text.trim()}',
+                          'Doctor: Dr. $createdName',
                           style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          'Email: ${_emailController.text.trim().toLowerCase()}',
-                          style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary),
+                        const SizedBox(height: 6),
+                        SelectableText(
+                          'Email: $createdEmail',
+                          style: const TextStyle(fontSize: 12.5, color: ColorTokens.darkNavy),
                         ),
                         const SizedBox(height: 4),
+                        SelectableText(
+                          'Initial Password: $createdPassword',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                            color: ColorTokens.primaryBlue,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
                         const Text(
-                          'Status: Invited (Pending Password Setup)',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: ColorTokens.careGreen),
+                          'Status: Pending Platform Admin Approval (Hidden from patients until approved)',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: ColorTokens.warning),
                         ),
                       ],
                     ),
                   ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Share these login credentials once approved by Platform Admin so the doctor can sign in immediately.',
+                    style: TextStyle(fontSize: 11.5, color: ColorTokens.textSecondary),
+                  ),
                 ],
               ),
               actions: [
+                TextButton.icon(
+                  onPressed: () {
+                    Clipboard.setData(
+                      ClipboardData(
+                        text:
+                            'CareFlow Doctor Login\nEmail: $createdEmail\nPassword: $createdPassword',
+                      ),
+                    );
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Doctor login credentials copied.'),
+                        backgroundColor: ColorTokens.careGreen,
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 18),
+                  label: const Text('Copy'),
+                ),
                 ElevatedButton(
                   onPressed: () {
                     Navigator.of(dialogContext).pop();
@@ -402,7 +460,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: const Text('Invite & Add Doctor'),
+        title: const Text('Create Doctor Account'),
       ),
       body: Form(
         key: _formKey,
@@ -420,11 +478,11 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
               child: const Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.mail_outline_rounded, color: ColorTokens.primaryBlue, size: 22),
+                  Icon(Icons.verified_user_outlined, color: ColorTokens.primaryBlue, size: 22),
                   SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      'The doctor will receive a secure email invitation with a single-use activation link. They will verify their email and set their own password.',
+                      'Doctors cannot self-register publicly. Set an initial login password below. The doctor will remain pending until approved by the Platform Admin, then can sign in immediately.',
                       style: TextStyle(fontSize: 12.5, color: ColorTokens.darkNavy, height: 1.4),
                     ),
                   ),
@@ -453,11 +511,59 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
               keyboardType: TextInputType.emailAddress,
               enabled: !_isSaving,
               decoration: _inputDecoration(
-                'Email Address (Invitation Recipient) *',
+                'Doctor Login Email *',
                 Icons.email_outlined,
                 hint: 'doctor@careflow.com',
               ),
               validator: _emailValidator,
+            ),
+            const SizedBox(height: 14),
+
+            // Initial Password
+            TextFormField(
+              controller: _passwordController,
+              obscureText: _obscurePassword,
+              enabled: !_isSaving,
+              decoration: _inputDecoration(
+                'Initial Login Password *',
+                Icons.lock_outline,
+                hint: 'Minimum 6 characters',
+              ).copyWith(
+                suffixIcon: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: 'Generate password',
+                      icon: const Icon(Icons.refresh_rounded, size: 20),
+                      onPressed: _isSaving
+                          ? null
+                          : () {
+                              setState(() {
+                                _passwordController.text = _generateTempPassword();
+                              });
+                            },
+                    ),
+                    IconButton(
+                      tooltip: _obscurePassword ? 'Show' : 'Hide',
+                      icon: Icon(
+                        _obscurePassword
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 20,
+                      ),
+                      onPressed: () {
+                        setState(() => _obscurePassword = !_obscurePassword);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              validator: (value) {
+                final v = value?.trim() ?? '';
+                if (v.isEmpty) return 'Initial password is required';
+                if (v.length < 6) return 'Password must be at least 6 characters';
+                return null;
+              },
             ),
             const SizedBox(height: 14),
 
@@ -551,7 +657,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
                 ),
                 icon: _isSaving
                     ? const SizedBox.shrink()
-                    : const Icon(Icons.send_rounded, size: 20),
+                    : const Icon(Icons.person_add_alt_1_rounded, size: 20),
                 label: _isSaving
                     ? const SizedBox(
                         height: 24,
@@ -562,7 +668,7 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
                         ),
                       )
                     : const Text(
-                        'Send Doctor Invitation',
+                        'Create Doctor Account',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,

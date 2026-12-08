@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/medication_repository.dart';
 import '../../../services/medication_reminder_service.dart';
 
@@ -14,6 +15,8 @@ class MedicationReminderScreen extends StatefulWidget {
 
 class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
   final MedicationRepository _repo = MedicationRepository();
+  final MedicationAdherenceRepository _adherenceRepo =
+      MedicationAdherenceRepository();
   final MedicationReminderService _reminderService = MedicationReminderService();
 
   bool _loading = true;
@@ -34,16 +37,47 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
     setState(() => _loading = true);
     final user = Supabase.instance.client.auth.currentUser;
     if (user != null) {
-      final all = await _repo.listScheduledDoses(patientId: user.id);
+      final adherenceModels = await _adherenceRepo.getTodayDoses(user.id);
+      final adherenceHistory = adherenceModels.isNotEmpty
+          ? adherenceModels
+          : await _adherenceRepo.getDoseHistory(user.id, limit: 30);
+      final scheduled = await _repo.listScheduledDoses(patientId: user.id);
+
+      final merged = <Map<String, dynamic>>[];
+      final seenIds = <String>{};
+
+      for (final a in adherenceHistory) {
+        if (a.id.isNotEmpty) seenIds.add(a.id);
+        merged.add({
+          'id': a.id,
+          'patient_id': a.patientId,
+          'medicine_name': a.medicineName,
+          'dosage': a.dosage ?? 'As prescribed',
+          'instructions': a.instructions ?? 'Take with water after meals.',
+          'scheduled_time': a.scheduledTime?.toIso8601String(),
+          'status': a.status.name == 'notTaken' ? 'not_taken' : a.status.name,
+          '_source': 'adherence',
+        });
+      }
+
+      for (final s in scheduled) {
+        final sid = s['id']?.toString() ?? '';
+        if (sid.isNotEmpty && seenIds.contains(sid)) continue;
+        merged.add({
+          ...s,
+          '_source': 'scheduled',
+        });
+      }
+
       if (mounted) {
         setState(() {
-          _doses = all;
-          // Pick the first pending dose, or first dose if none pending
-          final pending = all.where((d) {
+          _doses = merged;
+          final pending = merged.where((d) {
             final s = (d['status'] ?? '').toString().toLowerCase();
             return s == 'pending' || s == 'scheduled';
           }).toList();
-          _selectedDose = pending.isNotEmpty ? pending.first : (all.isNotEmpty ? all.first : null);
+          _selectedDose =
+              pending.isNotEmpty ? pending.first : (merged.isNotEmpty ? merged.first : null);
           _loading = false;
         });
       }
@@ -59,6 +93,7 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
     final doseId = dose['id'].toString();
     final medName = dose['medicine_name'] ?? dose['name'] ?? 'Prescribed Medicine';
     final dosage = dose['dosage']?.toString();
+    final source = dose['_source']?.toString() ?? 'adherence';
 
     setState(() => _loading = true);
     try {
@@ -67,6 +102,7 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
         patientId: user.id,
         medicineName: medName,
         dosage: dosage,
+        source: source,
       );
 
       if (mounted) {
@@ -120,6 +156,7 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
     final medName = dose['medicine_name'] ?? dose['name'] ?? 'Prescribed Medicine';
     final dosage = dose['dosage']?.toString();
     final scheduledTime = dose['scheduled_time']?.toString();
+    final source = dose['_source']?.toString() ?? 'adherence';
 
     setState(() => _loading = true);
     try {
@@ -129,6 +166,8 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
         medicineName: medName,
         dosage: dosage,
         scheduledTime: scheduledTime,
+        reason: 'Skipped by patient from reminders',
+        source: source,
       );
 
       if (mounted) {
@@ -351,7 +390,10 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
     final dosage = dose['dosage'] ?? 'As prescribed';
     final instructions = dose['instructions'] ?? 'Take with water after meals.';
     final status = (dose['status'] ?? 'pending').toString().toLowerCase();
-    final isDone = status == 'taken' || status == 'skipped' || status == 'missed';
+    final isDone = status == 'taken' ||
+        status == 'skipped' ||
+        status == 'missed' ||
+        status == 'not_taken';
 
     return Container(
       margin: const EdgeInsets.all(16),
@@ -528,6 +570,8 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
         break;
       case 'skipped':
       case 'missed':
+      case 'not_taken':
+      case 'unconfirmed':
         bg = const Color(0xFFFEE2E2);
         fg = const Color(0xFF991B1B);
         text = 'SKIPPED';
@@ -594,6 +638,11 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
             final status = (d['status'] ?? 'pending').toString().toLowerCase();
             final isCurrent = _selectedDose != null && _selectedDose!['id'] == d['id'];
 
+            final isSkippedLike = status == 'skipped' ||
+                status == 'missed' ||
+                status == 'not_taken' ||
+                status == 'unconfirmed';
+
             return Container(
               margin: const EdgeInsets.only(bottom: 8),
               decoration: BoxDecoration(
@@ -613,7 +662,7 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
                   decoration: BoxDecoration(
                     color: status == 'taken'
                         ? const Color(0xFFF0FDF4)
-                        : status == 'skipped'
+                        : isSkippedLike
                             ? const Color(0xFFFEF2F2)
                             : AppColors.lightBlue,
                     borderRadius: BorderRadius.circular(10),
@@ -621,12 +670,12 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
                   child: Icon(
                     status == 'taken'
                         ? Icons.check_circle_outline
-                        : status == 'skipped'
+                        : isSkippedLike
                             ? Icons.cancel_outlined
                             : Icons.medication_outlined,
                     color: status == 'taken'
                         ? AppColors.primaryGreen
-                        : status == 'skipped'
+                        : isSkippedLike
                             ? AppColors.error
                             : AppColors.primaryBlue,
                     size: 22,
@@ -644,7 +693,7 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     _buildStatusBadge(status),
-                    if (status != 'taken' && status != 'skipped') ...[
+                    if (status != 'taken' && !isSkippedLike) ...[
                       const SizedBox(width: 8),
                       IconButton(
                         icon: const Icon(Icons.check, color: AppColors.primaryGreen),

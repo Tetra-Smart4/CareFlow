@@ -1,9 +1,53 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/constants/app_constants.dart';
 
 class AiDailyLogRepository {
-  SupabaseClient get client => Supabase.instance.client;
+  AiDailyLogRepository({
+    this._client,
+    this._logger,
+  });
+
+  final SupabaseClient? _client;
+  final void Function(String message)? _logger;
+
+  SupabaseClient get client => _client ?? Supabase.instance.client;
+
+  void _logError(String message) {
+    if (_logger != null) {
+      _logger(message);
+    } else {
+      debugPrint(message);
+    }
+  }
+
+  Map<String, dynamic> _errorResponse({
+    required String effectiveDate,
+    required String errorType,
+    required String errorMessage,
+    int? errorStatus,
+  }) {
+    return {
+      'intent': 'general_question',
+      'reply':
+          'I could not reach $kAiAssistantName right now. Please check your connection and try again.',
+      'should_log_to_timeline': false,
+      'structured_tags': {
+        'symptoms': <String>[],
+        'severity': '',
+        'triggers': <String>[],
+        'meds_mentioned': <String>[],
+        'summary': '',
+      },
+      'saved_memories': <Map<String, dynamic>>[],
+      'log_date': effectiveDate,
+      'is_error': true,
+      'error_status': errorStatus,
+      'error_type': errorType,
+      'error_message': errorMessage,
+    };
+  }
 
   /// Loads daily logs from `careflow_ai_daily_logs`.
   /// Can be filtered by [patientId] and [logDate] (YYYY-MM-DD).
@@ -23,17 +67,27 @@ class AiDailyLogRepository {
 
       final res = await query.order('created_at', ascending: true);
       return List<Map<String, dynamic>>.from(res);
-    } catch (_) {
+    } on PostgrestException catch (e, st) {
+      _logError(
+        '[AiDailyLogRepository] listLogs failed '
+        '(PostgrestException code: ${e.code}, message: ${e.message}, details: ${e.details})\n$st',
+      );
+      return [];
+    } catch (e, st) {
+      _logError(
+        '[AiDailyLogRepository] listLogs failed (${e.runtimeType}): $e\n$st',
+      );
       return [];
     }
   }
 
   /// Sends a message to the Supabase Edge Function `careflow-health-chat`.
-  /// Returns the AI intent, reply, structured tags, saved memories, and saved log.
+  /// Returns Stage 3 response, Stage 4 persistence receipts, and structured cards.
   Future<Map<String, dynamic>> sendChatMessage({
     required String message,
     String? targetDate,
     List<Map<String, String>>? history,
+    Map<String, dynamic>? location,
   }) async {
     final nowLocal = DateTime.now();
     final effectiveDate =
@@ -46,6 +100,36 @@ class AiDailyLogRepository {
         '$effectiveDate $hour:$min $amPm (${nowLocal.timeZoneName})';
 
     try {
+      Map<String, String>? invokeHeaders;
+      // When using sb_publishable_* keys, supabase-dart omits the Bearer header
+      // if no session exists; verify and refresh the user JWT upfront so
+      // careflow-health-chat receives a valid Authorization token.
+      if (client.accessToken == null) {
+        var session = client.auth.currentSession;
+        if (session == null) {
+          const msg = 'No active Supabase auth session for careflow-health-chat';
+          _logError(
+            '[AiDailyLogRepository] careflow-health-chat failed '
+            '(AuthSessionMissingException, status: 401): $msg',
+          );
+          return _errorResponse(
+            effectiveDate: effectiveDate,
+            errorStatus: 401,
+            errorType: 'AuthSessionMissingException',
+            errorMessage: msg,
+          );
+        }
+
+        if (session.isExpired && session.refreshToken != null) {
+          final refreshed = await client.auth.refreshSession();
+          session = refreshed.session ?? session;
+        }
+
+        invokeHeaders = {
+          'Authorization': 'Bearer ${session.accessToken}',
+        };
+      }
+
       final payload = <String, dynamic>{
         'message': message,
         'local_time': localTimeReadable,
@@ -56,9 +140,13 @@ class AiDailyLogRepository {
       if (history != null && history.isNotEmpty) {
         payload['history'] = history;
       }
+      if (location != null && location.isNotEmpty) {
+        payload['location'] = location;
+      }
 
       final res = await client.functions.invoke(
         'careflow-health-chat',
+        headers: invokeHeaders,
         body: payload,
       );
 
@@ -72,30 +160,60 @@ class AiDailyLogRepository {
         }
       }
 
-      if (parsed != null &&
-          parsed['reply'] != null &&
-          parsed['reply'].toString().trim().isNotEmpty) {
+      final rawReply = parsed?['reply'] ?? parsed?['response'];
+      if (res.status >= 200 &&
+          res.status < 300 &&
+          parsed != null &&
+          rawReply != null &&
+          rawReply.toString().trim().isNotEmpty) {
+        parsed['reply'] ??= rawReply;
+        parsed['intent'] ??= parsed['mode'];
+        parsed['should_log_to_timeline'] ??= parsed['log_to_timeline'];
         return parsed;
       }
-    } catch (_) {
-      // Handled below without fabricating timeline records or appending disclaimers.
-    }
 
-    return {
-      'intent': 'general_question',
-      'reply':
-          'I could not reach $kAiAssistantName right now. Please check your connection and try again.',
-      'should_log_to_timeline': false,
-      'structured_tags': {
-        'symptoms': <String>[],
-        'severity': '',
-        'triggers': <String>[],
-        'meds_mentioned': <String>[],
-        'summary': '',
-      },
-      'saved_memories': <Map<String, dynamic>>[],
-      'log_date': effectiveDate,
-      'is_error': true,
-    };
+      _logError(
+        '[AiDailyLogRepository] careflow-health-chat returned invalid/empty reply '
+        '(status: ${res.status}, data: ${res.data})',
+      );
+      return _errorResponse(
+        effectiveDate: effectiveDate,
+        errorStatus: res.status,
+        errorType: 'InvalidFunctionResponse',
+        errorMessage: 'Unexpected status ${res.status} or empty reply: ${res.data}',
+      );
+    } on FunctionException catch (e, st) {
+      _logError(
+        '[AiDailyLogRepository] careflow-health-chat failed '
+        '(${e.runtimeType}, status: ${e.status}, reason: ${e.reasonPhrase}, details: ${e.details})\n$st',
+      );
+      return _errorResponse(
+        effectiveDate: effectiveDate,
+        errorStatus: e.status,
+        errorType: '${e.runtimeType}',
+        errorMessage: '${e.details ?? e.reasonPhrase ?? e}',
+      );
+    } on AuthException catch (e, st) {
+      final parsedStatus = int.tryParse(e.statusCode ?? '');
+      _logError(
+        '[AiDailyLogRepository] careflow-health-chat auth failed '
+        '(${e.runtimeType}, statusCode: ${e.statusCode}, code: ${e.code}, message: ${e.message})\n$st',
+      );
+      return _errorResponse(
+        effectiveDate: effectiveDate,
+        errorStatus: parsedStatus ?? 401,
+        errorType: '${e.runtimeType}',
+        errorMessage: e.message,
+      );
+    } catch (e, st) {
+      _logError(
+        '[AiDailyLogRepository] careflow-health-chat failed (${e.runtimeType}): $e\n$st',
+      );
+      return _errorResponse(
+        effectiveDate: effectiveDate,
+        errorType: '${e.runtimeType}',
+        errorMessage: e.toString(),
+      );
+    }
   }
 }

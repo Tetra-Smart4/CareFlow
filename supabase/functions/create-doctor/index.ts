@@ -162,7 +162,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    if (clinicProfile.role !== "clinic") {
+    if (!["clinic", "admin"].includes(String(clinicProfile.role ?? "").toLowerCase())) {
       return jsonResponse(
         {
           error: "Only clinic accounts can add doctors.",
@@ -172,7 +172,7 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---------------------------------------------------------
-    // 6. Verify that the clinic exists
+    // 6. Verify that the clinic exists and is approved
     // ---------------------------------------------------------
 
     const {
@@ -180,7 +180,7 @@ Deno.serve(async (req: Request) => {
       error: clinicError,
     } = await adminClient
       .from("clinics")
-      .select("id")
+      .select("id, status, name")
       .eq("id", user.id)
       .maybeSingle();
 
@@ -203,6 +203,16 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (String(clinic.status ?? "").toLowerCase() !== "approved") {
+      return jsonResponse(
+        {
+          error:
+            "Your clinic must be approved by platform administration before creating doctor accounts.",
+        },
+        403,
+      );
+    }
+
     // ---------------------------------------------------------
     // 7. Read doctor information from request
     // ---------------------------------------------------------
@@ -214,6 +224,9 @@ Deno.serve(async (req: Request) => {
     const phone = String(body.phone ?? "").trim();
     const specialization = String(body.specialization ?? "").trim();
     const qualification = String(body.qualification ?? "").trim();
+    const registrationNumber = String(body.registration_number ?? "").trim();
+    const bio = String(body.bio ?? "").trim();
+    const rawPassword = typeof body.password === "string" ? body.password.trim() : "";
 
     const experience =
       body.experience === null ||
@@ -260,6 +273,15 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (rawPassword && rawPassword.length < 6) {
+      return jsonResponse(
+        {
+          error: "Initial password must be at least 6 characters.",
+        },
+        400,
+      );
+    }
+
     if (experience !== null && !Number.isFinite(experience)) {
       return jsonResponse(
         {
@@ -282,28 +304,43 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---------------------------------------------------------
-    // 9. Create / invite doctor's Supabase Auth account
+    // 9. Create doctor's Supabase Auth account with clinic-set initial password
     // ---------------------------------------------------------
 
-    const {
-      data: invitedUser,
-      error: inviteError,
-    } = await adminClient.auth.admin.inviteUserByEmail(email);
+    const initialPassword =
+      rawPassword ||
+      `CF#${crypto.randomUUID().replaceAll("-", "").slice(0, 8)}!`;
 
-    if (inviteError || !invitedUser.user) {
+    const {
+      data: createdAuth,
+      error: authCreateError,
+    } = await adminClient.auth.admin.createUser({
+      email,
+      password: initialPassword,
+      email_confirm: true,
+      user_metadata: {
+        full_name: fullName,
+        role: "doctor",
+        clinic_id: user.id,
+        clinic_name: clinic.name ?? clinicProfile.clinic_name ?? null,
+        specialization,
+      },
+    });
+
+    if (authCreateError || !createdAuth.user) {
       return jsonResponse(
         {
           error: "Unable to create doctor account.",
-          details: inviteError?.message ?? "Unknown error.",
+          details: authCreateError?.message ?? "Unknown error.",
         },
         400,
       );
     }
 
-    const doctorUserId = invitedUser.user.id;
+    const doctorUserId = createdAuth.user.id;
 
     // ---------------------------------------------------------
-    // 10. Create doctor profile
+    // 10. Create doctor profile (pending Platform Admin approval)
     // ---------------------------------------------------------
 
     const { error: profileInsertError } = await adminClient
@@ -311,8 +348,12 @@ Deno.serve(async (req: Request) => {
       .insert({
         id: doctorUserId,
         full_name: fullName,
+        email: email,
         role: "doctor",
+        status: "pending",
         phone: phone || null,
+        qualification: qualification || null,
+        registration_number: registrationNumber || null,
       });
 
     if (profileInsertError) {
@@ -335,7 +376,7 @@ Deno.serve(async (req: Request) => {
       `DOC-${crypto.randomUUID().replaceAll("-", "").slice(0, 8).toUpperCase()}`;
 
     // ---------------------------------------------------------
-    // 12. Create doctor record
+    // 12. Create doctor record (approval_status = pending_admin)
     // ---------------------------------------------------------
 
     const { error: doctorInsertError } = await adminClient
@@ -345,9 +386,12 @@ Deno.serve(async (req: Request) => {
         doctor_id: doctorId,
         specialization: specialization,
         qualification: qualification || null,
+        registration_number: registrationNumber || null,
+        bio: bio || null,
         experience: experience,
         consultation_fee: consultationFee,
-        is_available: true,
+        is_available: false,
+        approval_status: "pending_admin",
       });
 
     if (doctorInsertError) {
@@ -368,16 +412,20 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---------------------------------------------------------
-    // 13. Assign doctor to the clinic
+    // 13. Assign doctor to the clinic as pending_admin (hidden until Platform Admin approves)
     // ---------------------------------------------------------
 
+    const nowIso = new Date().toISOString();
     const { error: assignmentError } = await adminClient
       .from("clinic_doctors")
       .insert({
         clinic_id: user.id,
         doctor_id: doctorUserId,
-        active: true,
-        is_available: true,
+        active: false,
+        status: "pending_admin",
+        is_available: false,
+        consultation_fee: consultationFee,
+        activated_at: null,
       });
 
     if (assignmentError) {
@@ -402,25 +450,43 @@ Deno.serve(async (req: Request) => {
       );
     }
 
+    if (consultationFee !== null) {
+      await adminClient
+        .from("careflow_doctor_clinic_fees")
+        .upsert({
+          clinic_id: user.id,
+          doctor_id: doctorUserId,
+          approved_fee: consultationFee,
+          proposed_fee: consultationFee,
+          proposal_status: "approved",
+          reviewed_at: nowIso,
+          reviewed_by: user.id,
+        }, { onConflict: "clinic_id,doctor_id" });
+    }
+
     // ---------------------------------------------------------
-    // 14. Success
+    // 14. Success (return credentials so Clinic can share once Platform Admin approves)
     // ---------------------------------------------------------
 
     return jsonResponse({
       success: true,
-
-      message: "Doctor created and assigned to the clinic successfully.",
+      message:
+        "Doctor account submitted for Platform Admin approval. Once approved in the Platform Control Panel, the doctor can log in immediately using these credentials.",
       doctor: {
         id: doctorUserId,
         doctor_id: doctorId,
         full_name: fullName,
         email: email,
+        initial_password: initialPassword,
         phone: phone || null,
         specialization: specialization,
         qualification: qualification || null,
+        registration_number: registrationNumber || null,
         experience: experience,
         consultation_fee: consultationFee,
         clinic_id: user.id,
+        status: "pending_admin",
+        approval_status: "pending_admin",
       },
     });
   } catch (error) {

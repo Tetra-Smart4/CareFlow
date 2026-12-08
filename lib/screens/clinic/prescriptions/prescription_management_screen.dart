@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
+import '../patients/clinic_patient_record_screen.dart';
+import '../patients/find_patient_walkin_screen.dart';
 
 class PrescriptionManagementScreen extends StatefulWidget {
   const PrescriptionManagementScreen({super.key});
@@ -81,10 +83,30 @@ class _PrescriptionManagementScreenState extends State<PrescriptionManagementScr
         title: const Text('Prescription Archive'),
         actions: [
           IconButton(
+            tooltip: 'Find Patient & Add Medication',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const FindPatientWalkInScreen()),
+              ).then((_) => _loadPrescriptions());
+            },
+            icon: const Icon(Icons.medication_outlined),
+          ),
+          IconButton(
             onPressed: _loading ? null : _loadPrescriptions,
             icon: const Icon(Icons.refresh_rounded),
           ),
         ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const FindPatientWalkInScreen()),
+          ).then((_) => _loadPrescriptions());
+        },
+        icon: const Icon(Icons.add_rounded),
+        label: const Text('Add Medication for Patient'),
       ),
       body: RefreshIndicator(
         onRefresh: _loadPrescriptions,
@@ -156,6 +178,20 @@ class _PrescriptionManagementScreenState extends State<PrescriptionManagementScr
                               subtitle: Text(
                                 'Dr. $doctor • ${date.length >= 10 ? date.substring(0, 10) : date} • $count medicines',
                               ),
+                              trailing: const Icon(Icons.chevron_right, color: ColorTokens.muted),
+                              onTap: () {
+                                final pid = item['patient_id']?.toString() ?? '';
+                                if (pid.isEmpty) return;
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => ClinicPatientRecordScreen(
+                                      patientId: pid,
+                                      initialPatientName: patient.toString(),
+                                    ),
+                                  ),
+                                );
+                              },
                             ),
                           );
                         },

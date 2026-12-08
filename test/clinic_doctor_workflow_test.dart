@@ -24,10 +24,10 @@ void main() {
 
       expect(find.text('Clinic Approval Required'), findsOneWidget);
       expect(find.textContaining('awaiting platform administrator approval'), findsOneWidget);
-      expect(find.text('Send Doctor Invitation'), findsNothing);
+      expect(find.text('Create Doctor Account'), findsNothing);
     });
 
-    testWidgets('Renders all required initial doctor fields & email invitation guidance', (tester) async {
+    testWidgets('Renders all required initial doctor fields & clinic-set password guidance', (tester) async {
       tester.view.physicalSize = const Size(1200, 2000);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -41,7 +41,8 @@ void main() {
 
       // Form fields
       expect(find.text('Doctor Full Name *'), findsOneWidget);
-      expect(find.text('Email Address (Invitation Recipient) *'), findsOneWidget);
+      expect(find.text('Doctor Login Email *'), findsOneWidget);
+      expect(find.text('Initial Login Password *'), findsOneWidget);
       expect(find.text('Contact Phone'), findsOneWidget);
       expect(find.text('Specialization *'), findsOneWidget);
       expect(find.text('Qualification'), findsOneWidget);
@@ -49,9 +50,9 @@ void main() {
       expect(find.text('Years of Experience'), findsOneWidget);
       expect(find.text('Initial Consultation Fee (₹)'), findsOneWidget);
 
-      // Single-use email invitation explanation
-      expect(find.textContaining('single-use activation link'), findsOneWidget);
-      expect(find.text('Send Doctor Invitation'), findsOneWidget);
+      // Platform Admin approval & password guidance
+      expect(find.textContaining('pending until approved by the Platform Admin'), findsOneWidget);
+      expect(find.text('Create Doctor Account'), findsOneWidget);
     });
 
     testWidgets('Validates required fields on submission', (tester) async {
@@ -66,7 +67,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Send Doctor Invitation'));
+      await tester.tap(find.text('Create Doctor Account'));
       await tester.pumpAndSettle();
 
       expect(find.text('Doctor full name is required'), findsOneWidget);

@@ -36,7 +36,7 @@ class AdminProfileScreen extends StatelessWidget {
           ),
         TextButton(
           onPressed: () =>
-              Navigator.pushReplacementNamed(context, '/auth/login'),
+              Navigator.pushReplacementNamed(context, '/auth/roles'),
           child: const Text('Logout', style: TextStyle(color: Colors.red)),
         ),
       ],

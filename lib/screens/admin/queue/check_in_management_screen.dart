@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:careflow/screens/clinic/queue/scanner_screen.dart';
 import 'package:careflow/services/appointment_service.dart';
 
 class CheckInManagementScreen extends StatefulWidget {
@@ -32,9 +33,17 @@ class _CheckInManagementScreenState extends State<CheckInManagementScreen> {
   }
 
   Future<void> _checkIn(Map<String, dynamic> appt) async {
-    final qrToken = appt['qr_token'] ?? 'CF-QR-${appt['id']}';
+    final qrToken = appt['qr_token']?.toString();
+    final clinicId = appt['clinic_id']?.toString();
     try {
-      await _service.checkInByQr(qrToken.toString());
+      if (qrToken != null && qrToken.isNotEmpty) {
+        await _service.checkInByQr(qrToken, clinicId: clinicId);
+      } else {
+        await _service.repository.checkIn(
+          appt['id'].toString(),
+          clinicId: clinicId,
+        );
+      }
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Patient checked in and queued.')),
@@ -48,12 +57,46 @@ class _CheckInManagementScreenState extends State<CheckInManagementScreen> {
     }
   }
 
+  Future<void> _scanQrAndCheckIn() async {
+    final scanned = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(builder: (_) => const ScannerScreen()),
+    );
+    if (scanned == null || scanned.trim().isEmpty || !mounted) return;
+    try {
+      final res = await _service.checkInByQr(scanned.trim());
+      if (!mounted) return;
+      final ok = res['success'] == true;
+      final token = res['token_number'] ?? res['token_no'] ?? '';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'QR Check-in successful!${token.toString().isNotEmpty ? ' Token #$token' : ''}'
+                : (res['message']?.toString() ?? 'QR check-in failed.'),
+          ),
+        ),
+      );
+      _fetch();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('QR check-in failed: $e')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Check-in Management'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.qr_code_scanner),
+            tooltip: 'Scan QR Pass',
+            onPressed: _scanQrAndCheckIn,
+          ),
           IconButton(icon: const Icon(Icons.refresh), onPressed: _fetch),
         ],
       ),

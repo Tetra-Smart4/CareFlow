@@ -4,22 +4,59 @@ import '../repositories/report_extraction_repository.dart';
 class ReportAnalysisService {
   final ReportExtractionRepository _repository = ReportExtractionRepository();
 
-  /// Loads all past report extractions for a patient.
-  Future<List<Map<String, dynamic>>> loadPatientReports({required String patientId}) =>
+  /// Loads unified medical reports (merged `careflow_reports` and
+  /// `careflow_report_extractions` with fresh signed URLs) for [patientId].
+  Future<List<Map<String, dynamic>>> loadPatientReports({
+    required String patientId,
+  }) =>
       _repository.listReports(patientId: patientId);
 
-  /// Picks, uploads to Storage bucket, and runs Gemini Flash report extraction.
+  /// Uploads to `careflow-reports` (${patientId}/...), runs Gemini Flash
+  /// analysis, and verifies Stage 4 Storage + DB persistence before returning.
   Future<Map<String, dynamic>> uploadAndAnalyze({
     required String patientId,
     required String fileName,
     required Uint8List bytes,
     required String mimeType,
+    String? clinicId,
+    String? doctorId,
+    String? appointmentId,
+    String? consultationId,
   }) =>
       _repository.uploadAndAnalyzeReport(
         patientId: patientId,
         fileName: fileName,
         bytes: bytes,
         mimeType: mimeType,
+        clinicId: clinicId,
+        doctorId: doctorId,
+        appointmentId: appointmentId,
+        consultationId: consultationId,
+      );
+
+  /// Indexes a completed consultation summary into `careflow_reports` and
+  /// `careflow_report_extractions`.
+  Future<void> archiveConsultationSummary({
+    required String patientId,
+    String? clinicId,
+    String? doctorProfileId,
+    String? consultationId,
+    String? appointmentId,
+    required String diagnosis,
+    required String summaryText,
+    List<Map<String, dynamic>> metrics = const [],
+    List<String> flags = const [],
+  }) =>
+      _repository.archiveConsultationSummary(
+        patientId: patientId,
+        clinicId: clinicId,
+        doctorProfileId: doctorProfileId,
+        consultationId: consultationId,
+        appointmentId: appointmentId,
+        diagnosis: diagnosis,
+        summaryText: summaryText,
+        metrics: metrics,
+        flags: flags,
       );
 
   /// Fetches the Doctor's 30-Second Clinical Brief.

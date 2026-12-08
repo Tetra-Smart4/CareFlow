@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:careflow/services/appointment_service.dart';
 
 class AppointmentDetailsScreen extends StatefulWidget {
@@ -13,10 +14,10 @@ class _AppointmentDetailsScreenState extends State<AppointmentDetailsScreen> {
   final AppointmentService _service = AppointmentService();
   bool _checkingIn = false;
 
-  Future<void> _checkIn(String qrToken) async {
+  Future<void> _checkIn(String qrToken, {String? clinicId}) async {
     setState(() => _checkingIn = true);
     try {
-      await _service.checkInByQr(qrToken);
+      await _service.checkInByQr(qrToken, clinicId: clinicId);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Checked in successfully! Joined queue.')),
@@ -45,8 +46,8 @@ class _AppointmentDetailsScreenState extends State<AppointmentDetailsScreen> {
     final time = args['appointment_time'] ?? args['time'] ?? '10:00 AM';
     final status = (args['status'] ?? 'Scheduled').toString().toUpperCase();
     final tokenNo = args['token_no']?.toString();
-    final qrToken = args['qr_token']?.toString() ??
-        'CF-QR-${args['id'] ?? DateTime.now().millisecondsSinceEpoch}';
+    final clinicId = args['clinic_id']?.toString();
+    final qrToken = args['qr_token']?.toString() ?? '';
     final reason = args['reason'] ?? args['chief_complaint'] ?? 'General Consultation';
 
     return Scaffold(
@@ -114,30 +115,42 @@ class _AppointmentDetailsScreenState extends State<AppointmentDetailsScreen> {
                   Container(
                     padding: const EdgeInsets.all(16),
                     decoration: BoxDecoration(
-                      color: Colors.grey.shade100,
+                      color: Colors.white,
                       borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.grey.shade200),
                     ),
                     child: Column(
                       children: [
-                        const Icon(Icons.qr_code_2, size: 100, color: Colors.black87),
+                        if (qrToken.isNotEmpty)
+                          QrImageView(
+                            data: qrToken,
+                            version: QrVersions.auto,
+                            size: 180.0,
+                            backgroundColor: Colors.white,
+                          )
+                        else
+                          const Icon(Icons.qr_code_2, size: 100, color: Colors.black87),
                         const SizedBox(height: 8),
                         Text(
-                          qrToken,
+                          qrToken.isNotEmpty ? qrToken : 'Pending server QR token',
                           style: const TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
                             color: Colors.grey,
                           ),
+                          textAlign: TextAlign.center,
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(height: 16),
-                  if (status != 'COMPLETED' && status != 'CANCELLED')
+                  if (status != 'COMPLETED' && status != 'CANCELLED' && qrToken.isNotEmpty)
                     SizedBox(
                       width: double.infinity,
                       child: ElevatedButton.icon(
-                        onPressed: _checkingIn ? null : () => _checkIn(qrToken),
+                        onPressed: _checkingIn
+                            ? null
+                            : () => _checkIn(qrToken, clinicId: clinicId),
                         icon: _checkingIn
                             ? const SizedBox(
                                 width: 18,

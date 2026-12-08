@@ -46,7 +46,7 @@ class _AdminProfileScreenState extends State<AdminProfileScreen> {
   Future<void> _logout() async {
     await Supabase.instance.client.auth.signOut();
     if (mounted) {
-      Navigator.pushNamedAndRemoveUntil(context, '/auth/login', (_) => false);
+      Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (_) => false);
     }
   }
 
@@ -113,7 +113,7 @@ class _AdminProfileScreenState extends State<AdminProfileScreen> {
               leading: const Icon(Icons.lock_outline, size: 22),
               title: const Text('Change Password'),
               trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.pushNamed(context, '/auth/forgot-password'),
+              onTap: () => Navigator.pushNamed(context, '/auth/forgot'),
             ),
           ),
           Card(

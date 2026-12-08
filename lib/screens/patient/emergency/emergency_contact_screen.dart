@@ -22,7 +22,12 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
 
   Future<void> _fetch() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      user = null;
+    }
     if (user != null) {
       final list = await _repo.list(patientId: user.id);
       if (mounted) setState(() => _contacts = list);

@@ -79,7 +79,7 @@ class MedicationRepository {
     Map<String, dynamic>? emergencyContact;
     try {
       final contacts = await client
-          .from('careflow_emergency_contacts')
+          .from('emergency_contacts')
           .select()
           .eq('patient_id', patientId)
           .order('created_at', ascending: false)
@@ -87,7 +87,19 @@ class MedicationRepository {
       if (contacts.isNotEmpty) {
         emergencyContact = Map<String, dynamic>.from(contacts.first);
       }
-    } catch (_) {}
+    } catch (_) {
+      try {
+        final fallback = await client
+            .from('careflow_emergency_contacts')
+            .select()
+            .eq('patient_id', patientId)
+            .order('created_at', ascending: false)
+            .limit(1);
+        if (fallback.isNotEmpty) {
+          emergencyContact = Map<String, dynamic>.from(fallback.first);
+        }
+      } catch (_) {}
+    }
 
     final contactName = emergencyContact?['name']?.toString() ?? 'Emergency Contact';
     final contactPhone = emergencyContact?['phone']?.toString() ?? '';

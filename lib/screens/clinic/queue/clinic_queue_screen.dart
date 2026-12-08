@@ -147,7 +147,7 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
       setState(() => _loading = true);
       try {
         final res = await _queueRepo.checkIn(
-          {'appointment_id': scannedCode, 'clinic_id': _clinicId},
+          {'qr_token': scannedCode.trim(), 'clinic_id': _clinicId},
         );
         if (res['success'] == true) {
           final token = res['token_number'] ?? 'N/A';

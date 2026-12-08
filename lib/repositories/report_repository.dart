@@ -84,32 +84,36 @@ class ReportRepository {
     String? clinicId,
     String? doctorId,
     String? appointmentId,
+    String? consultationId,
+    String? mimeType,
     required Uint8List fileBytes,
     required String fileName,
   }) async {
     final cleanFileName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final storagePath = 'patient_$patientId/${timestamp}_$cleanFileName';
+    // Standard folder ownership path ${patientId}/... matching storage.objects RLS
+    final storagePath = '$patientId/${timestamp}_$cleanFileName';
 
-    // 1. Upload to Supabase Storage bucket
-    try {
-      await client.storage.from(bucketName).uploadBinary(
-            storagePath,
-            fileBytes,
-            fileOptions: const FileOptions(upsert: true),
-          );
-    } catch (e) {
-      // If bucket upload fails, we still allow record creation with a placeholder URL if offline
-      // But let's get the public URL if possible
-    }
+    final lower = cleanFileName.toLowerCase();
+    final resolvedMime = mimeType ??
+        (lower.endsWith('.png')
+            ? 'image/png'
+            : (lower.endsWith('.jpg') || lower.endsWith('.jpeg'))
+                ? 'image/jpeg'
+                : 'application/pdf');
 
-    String fileUrl = '';
-    try {
-      fileUrl = await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
-    } catch (_) {
-      fileUrl = storagePath;
-    }
+    // 1. Upload strictly to Supabase Storage bucket (propagate failures explicitly)
+    await client.storage.from(bucketName).uploadBinary(
+          storagePath,
+          fileBytes,
+          fileOptions: FileOptions(
+            contentType: resolvedMime,
+            upsert: false,
+          ),
+        );
 
+    final fileUrl =
+        await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
     final fileSizeKb = '${(fileBytes.lengthInBytes / 1024).toStringAsFixed(1)} KB';
 
     // 2. Insert metadata record into careflow_reports
@@ -119,14 +123,19 @@ class ReportRepository {
           'patient_id': patientId,
           if (clinicId != null && clinicId.isNotEmpty) 'clinic_id': clinicId,
           if (doctorId != null && doctorId.isNotEmpty) 'doctor_id': doctorId,
-          if (appointmentId != null && appointmentId.isNotEmpty) 'appointment_id': appointmentId,
+          if (appointmentId != null && appointmentId.isNotEmpty)
+            'appointment_id': appointmentId,
+          if (consultationId != null && consultationId.isNotEmpty)
+            'consultation_id': consultationId,
           'title': title,
           'report_type': reportType,
           'report_date': reportDate,
-          if (description != null && description.isNotEmpty) 'description': description,
+          if (description != null && description.isNotEmpty)
+            'description': description,
           'file_url': fileUrl,
           'storage_path': storagePath,
           'file_name': cleanFileName,
+          'mime_type': resolvedMime,
           'file_size': fileSizeKb,
         })
         .select()

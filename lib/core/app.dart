@@ -3,12 +3,16 @@ import 'package:flutter/material.dart';
 import 'routing/app_router.dart';
 import 'theme/app_theme.dart';
 
+final GlobalKey<NavigatorState> careFlowNavigatorKey =
+    GlobalKey<NavigatorState>();
+
 class CareFlowApp extends StatelessWidget {
   const CareFlowApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: careFlowNavigatorKey,
       title: 'CareFlow',
 
       debugShowCheckedModeBanner: false,

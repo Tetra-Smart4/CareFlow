@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
+import '../patients/clinic_patient_record_screen.dart';
+import '../patients/find_patient_walkin_screen.dart';
 
 class PatientRecordsScreen extends StatefulWidget {
   const PatientRecordsScreen({super.key});
@@ -80,10 +82,30 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
         title: const Text('Clinical Records Overview'),
         actions: [
           IconButton(
+            tooltip: 'Find Patient & Add Visit',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const FindPatientWalkInScreen()),
+              ).then((_) => _loadRecords());
+            },
+            icon: const Icon(Icons.person_add_alt_1_outlined),
+          ),
+          IconButton(
             onPressed: _loading ? null : _loadRecords,
             icon: const Icon(Icons.refresh_rounded),
           ),
         ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () {
+          Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const FindPatientWalkInScreen()),
+          ).then((_) => _loadRecords());
+        },
+        icon: const Icon(Icons.note_add_outlined),
+        label: const Text('Find Patient / Add Visit'),
       ),
       body: RefreshIndicator(
         onRefresh: _loadRecords,
@@ -155,10 +177,17 @@ class _PatientRecordsScreenState extends State<PatientRecordsScreen> {
                               ),
                               trailing: const Icon(Icons.chevron_right, color: ColorTokens.muted),
                               onTap: () {
-                                Navigator.pushNamed(
+                                final pid = rec['patient_id']?.toString() ?? '';
+                                if (pid.isEmpty) return;
+                                Navigator.push(
                                   context,
-                                  '/doctor/patients/details',
-                                  arguments: {'patientId': rec['patient_id']},
+                                  MaterialPageRoute(
+                                    builder: (_) => ClinicPatientRecordScreen(
+                                      patientId: pid,
+                                      initialPatientName: patient.toString(),
+                                      initialPatientPhone: rec['patient_phone']?.toString(),
+                                    ),
+                                  ),
                                 );
                               },
                             ),

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../repositories/encounter_repository.dart';
+import '../../../services/ai_health_service.dart';
+import '../../../services/report_analysis_service.dart';
 
 class HealthTimelineScreen extends StatefulWidget {
   const HealthTimelineScreen({super.key});
@@ -10,7 +12,10 @@ class HealthTimelineScreen extends StatefulWidget {
 }
 
 class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
-  final EncounterRepository _repo = EncounterRepository();
+  final EncounterRepository _encounterRepo = EncounterRepository();
+  final ReportAnalysisService _reportService = ReportAnalysisService();
+  final AiHealthService _aiService = AiHealthService();
+
   bool _loading = true;
   List<Map<String, dynamic>> _events = [];
 
@@ -24,10 +29,48 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
     setState(() => _loading = true);
     final user = Supabase.instance.client.auth.currentUser;
     if (user != null) {
-      final data = await _repo.list(patientId: user.id);
+      final results = await Future.wait([
+        _encounterRepo.list(patientId: user.id),
+        _reportService.loadPatientReports(patientId: user.id),
+        _aiService.loadLogs(patientId: user.id),
+      ]);
+
+      final merged = <Map<String, dynamic>>[];
+      for (final c in results[0]) {
+        merged.add({
+          'source': 'Doctor Consultation',
+          'badge_color': Colors.blue,
+          'date': (c['consultation_date'] ?? c['created_at'] ?? '').toString().split('T').first,
+          'title': c['diagnosis'] ?? c['chief_complaint'] ?? 'Consultation',
+          'subtitle': c['notes'] ?? c['symptoms'] ?? '',
+          'raw': c,
+        });
+      }
+      for (final r in results[1]) {
+        merged.add({
+          'source': 'Verified Report',
+          'badge_color': Colors.purple,
+          'date': (r['report_date'] ?? r['created_at'] ?? '').toString().split('T').first,
+          'title': '${r['report_type'] ?? 'Report'}: ${r['file_name'] ?? ''}',
+          'subtitle': r['plain_summary'] ?? '',
+          'raw': r,
+        });
+      }
+      for (final l in results[2]) {
+        merged.add({
+          'source': 'Patient Log',
+          'badge_color': Colors.teal,
+          'date': (l['log_date'] ?? l['created_at'] ?? '').toString().split('T').first,
+          'title': l['raw_message'] ?? 'Health Update',
+          'subtitle': l['ai_reply'] ?? '',
+          'raw': l,
+        });
+      }
+
+      merged.sort((a, b) => (b['date'] ?? '').toString().compareTo((a['date'] ?? '').toString()));
       if (mounted) {
         setState(() {
-          _events = data;
+          _events = merged;
           _loading = false;
         });
       }
@@ -51,12 +94,12 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _events.isEmpty
-              ? Center(
+              ? const Center(
                   child: Padding(
-                    padding: const EdgeInsets.all(24),
+                    padding: EdgeInsets.all(24),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      children: const [
+                      children: [
                         Icon(Icons.timeline_outlined,
                             size: 56, color: Colors.grey),
                         SizedBox(height: 16),
@@ -69,7 +112,7 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
                         ),
                         SizedBox(height: 8),
                         Text(
-                          'Your health journey events, doctor consultations, and prescriptions will appear here.',
+                          'Consultations, uploaded medical reports, and AI health logs will appear here in chronological order.',
                           style: TextStyle(color: Colors.grey),
                           textAlign: TextAlign.center,
                         ),
@@ -77,23 +120,58 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
                     ),
                   ),
                 )
-              : ListView.builder(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: _events.length,
-                  itemBuilder: (context, i) {
-                    final e = _events[i];
-                    final date = e['consultation_date'] ?? e['created_at'] ?? '';
-                    final complaint = e['chief_complaint'] ?? 'Consultation';
-                    final diagnosis = e['diagnosis'] ?? '';
+              : RefreshIndicator(
+                  onRefresh: _fetch,
+                  child: ListView.builder(
+                    padding: const EdgeInsets.all(16),
+                    itemCount: _events.length,
+                    itemBuilder: (context, i) {
+                      final e = _events[i];
+                      final color = e['badge_color'] as Color? ?? Colors.blue;
+                      final source = e['source']?.toString() ?? 'Record';
+                      final date = e['date']?.toString() ?? '';
+                      final title = e['title']?.toString() ?? '';
+                      final subtitle = e['subtitle']?.toString() ?? '';
 
-                    return Card(
-                      child: ListTile(
-                        leading: const Icon(Icons.timeline),
-                        title: Text(complaint),
-                        subtitle: Text('$date ${diagnosis.isNotEmpty ? "• $diagnosis" : ""}'),
-                      ),
-                    );
-                  },
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: color.withValues(alpha: 0.12),
+                            child: Icon(Icons.timeline, color: color),
+                          ),
+                          title: Text(
+                            title,
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                          subtitle: Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '$date • $source',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    color: color,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                if (subtitle.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    subtitle,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ),
     );
   }

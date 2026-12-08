@@ -24,13 +24,16 @@ class PatientRepository {
     return result;
   }
 
-  /// Returns all patient records.
-  ///
-  /// Kept for compatibility with the existing service layer.
+  /// Returns all registered patient profile records for admin governance.
   Future<List<Map<String, dynamic>>> list({String? orderBy}) async {
-    final query = client.from('patients').select();
+    final query = client
+        .from('profiles')
+        .select('id, full_name, email, phone, gender, city, status, date_of_birth, created_at')
+        .eq('role', 'patient');
 
-    final result = orderBy == null ? await query : await query.order(orderBy);
+    final result = orderBy == null
+        ? await query.order('created_at', ascending: false)
+        : await query.order(orderBy);
 
     return List<Map<String, dynamic>>.from(result);
   }

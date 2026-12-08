@@ -16,11 +16,42 @@ class AppointmentService {
         status: status,
       );
 
+  Future<List<String>> getAvailableSlots({
+    required String doctorId,
+    required DateTime date,
+    String? clinicId,
+  }) =>
+      repository.getAvailableSlots(
+        doctorId: doctorId,
+        date: date,
+        clinicId: clinicId,
+      );
+
+  Future<Map<String, dynamic>> bookAppointment({
+    required String patientId,
+    required String doctorId,
+    required String clinicId,
+    required String appointmentDate,
+    required String appointmentTime,
+    String? reason,
+  }) =>
+      repository.bookAppointment(
+        patientId: patientId,
+        doctorId: doctorId,
+        clinicId: clinicId,
+        appointmentDate: appointmentDate,
+        appointmentTime: appointmentTime,
+        reason: reason,
+      );
+
   Future<Map<String, dynamic>> create(Map<String, dynamic> values) =>
       repository.create(values);
 
   Future<void> cancel(String id) => repository.cancel(id);
 
-  Future<Map<String, dynamic>> checkInByQr(String qrToken) =>
-      repository.checkInByQr(qrToken);
+  Future<Map<String, dynamic>> checkInByQr(
+    String qrToken, {
+    String? clinicId,
+  }) =>
+      repository.checkInByQr(qrToken, clinicId: clinicId);
 }

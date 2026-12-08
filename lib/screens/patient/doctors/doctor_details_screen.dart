@@ -42,9 +42,17 @@ class DoctorDetailsScreen extends StatelessWidget {
 
     final rawName = args['full_name']?.toString() ?? args['name']?.toString() ?? 'Doctor';
     final name = rawName.toLowerCase().startsWith('dr.') ? rawName : 'Dr. $rawName';
+    final specialization = args['specialization']?.toString().trim() ?? 'General Physician';
+    final qualification = args['qualification']?.toString().trim() ?? '';
+    final experience = args['experience'];
+    final clinicName = args['clinic_name']?.toString().trim() ?? '';
+    final clinicCity = args['clinic_city']?.toString().trim() ?? '';
+    final clinicAddress = args['clinic_address']?.toString().trim() ?? '';
+    final fee = args['approved_fee'] ?? args['consultation_fee'];
     final phone = args['phone']?.toString() ?? '';
     final gender = args['gender']?.toString() ?? '';
     final age = args['age']?.toString() ?? '';
+    final bio = args['bio']?.toString().trim() ?? '';
 
     return Scaffold(
       appBar: AppBar(title: Text(name)),
@@ -70,7 +78,20 @@ class DoctorDetailsScreen extends StatelessWidget {
                           style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
                         ),
                         const SizedBox(height: 4),
-                        const Text('Registered Doctor', style: TextStyle(color: Colors.grey)),
+                        Text(
+                          [
+                            specialization,
+                            if (qualification.isNotEmpty) qualification,
+                          ].join(' • '),
+                          style: const TextStyle(color: Colors.grey),
+                        ),
+                        if (experience != null) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            '$experience years experience',
+                            style: const TextStyle(fontSize: 12, color: Colors.grey),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -79,6 +100,27 @@ class DoctorDetailsScreen extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 12),
+          if (clinicName.isNotEmpty)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.local_hospital_outlined),
+                title: Text(clinicName),
+                subtitle: Text(
+                  [clinicAddress, clinicCity].where((s) => s.isNotEmpty).join(', '),
+                ),
+              ),
+            ),
+          if (fee != null)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.currency_rupee),
+                title: const Text('Approved Consultation Fee'),
+                subtitle: Text(
+                  '₹$fee',
+                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16),
+                ),
+              ),
+            ),
           if (phone.isNotEmpty)
             Card(
               child: ListTile(
@@ -98,6 +140,14 @@ class DoctorDetailsScreen extends StatelessWidget {
                 ].join(' • ')),
               ),
             ),
+          if (bio.isNotEmpty)
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.description_outlined),
+                title: const Text('About'),
+                subtitle: Text(bio),
+              ),
+            ),
           const SizedBox(height: 20),
           ElevatedButton.icon(
             onPressed: () {
@@ -108,7 +158,7 @@ class DoctorDetailsScreen extends StatelessWidget {
               );
             },
             icon: const Icon(Icons.calendar_month),
-            label: const Text('Book Appointment'),
+            label: const Text('Book Clinic Visit'),
           ),
         ],
       ),

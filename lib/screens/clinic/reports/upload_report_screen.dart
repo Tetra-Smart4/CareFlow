@@ -29,6 +29,7 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
 
   final _titleController = TextEditingController();
   final _descriptionController = TextEditingController();
+  final _patientSearchController = TextEditingController();
 
   String _selectedReportType = 'Laboratory Report';
   DateTime _selectedDate = DateTime.now();
@@ -39,6 +40,7 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
 
   Uint8List? _fileBytes;
   String? _fileName;
+  String? _fileExtension;
   bool _isUploading = false;
   String? _errorMessage;
 
@@ -73,45 +75,84 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
   void dispose() {
     _titleController.dispose();
     _descriptionController.dispose();
+    _patientSearchController.dispose();
     super.dispose();
   }
 
-  Future<void> _loadClinicPatients() async {
+  Future<void> _loadClinicPatients({String query = ''}) async {
     setState(() => _loadingPatients = true);
     try {
-      final user = Supabase.instance.client.auth.currentUser;
+      final client = Supabase.instance.client;
+      final user = client.auth.currentUser;
       final clinicId = await _clinicRepo.getCurrentUserClinicId() ?? user?.id;
+      final cleanQuery = query.trim();
 
-      if (clinicId != null) {
-        // Query appointments for clinic to find authorized patients
-        final appts = await Supabase.instance.client
-            .from('careflow_appointments')
-            .select('patient_id')
-            .eq('clinic_id', clinicId);
+      final loaded = <Map<String, dynamic>>[];
 
-        final pIds = (appts as List)
-            .map((e) => e['patient_id']?.toString())
-            .whereType<String>()
-            .toSet()
-            .toList();
-
-        if (pIds.isNotEmpty) {
-          final profiles = await Supabase.instance.client
+      if (cleanQuery.isNotEmpty) {
+        try {
+          final rpcRes = await client.rpc(
+            'careflow_search_registered_patients',
+            params: {'p_query': cleanQuery},
+          );
+          if (rpcRes is List) {
+            loaded.addAll(List<Map<String, dynamic>>.from(rpcRes));
+          }
+        } catch (_) {
+          var q = client
               .from('profiles')
-              .select('id, full_name, phone')
-              .inFilter('id', pIds);
-
-          _patients = List<Map<String, dynamic>>.from(profiles);
-        } else {
-          // Fallback to all patients if clinic has not had appointments yet
-          final profiles = await Supabase.instance.client
-              .from('profiles')
-              .select('id, full_name, phone')
-              .eq('role', 'patient')
-              .limit(50);
-          _patients = List<Map<String, dynamic>>.from(profiles);
+              .select('id, full_name, phone, email')
+              .eq('role', 'patient');
+          if (RegExp(r'^[0-9+]+$').hasMatch(cleanQuery)) {
+            q = q.ilike('phone', '%$cleanQuery%');
+          } else {
+            q = q.ilike('full_name', '%$cleanQuery%');
+          }
+          final profiles = await q.limit(25);
+          loaded.addAll(List<Map<String, dynamic>>.from(profiles));
+        }
+      } else {
+        if (clinicId != null) {
+          try {
+            final rpcRes = await client.rpc(
+              'careflow_search_registered_patients',
+              params: {'p_query': ''},
+            );
+            if (rpcRes is List) {
+              loaded.addAll(List<Map<String, dynamic>>.from(rpcRes));
+            }
+          } catch (_) {
+            final profiles = await client
+                .from('profiles')
+                .select('id, full_name, phone')
+                .eq('role', 'patient')
+                .limit(30);
+            loaded.addAll(List<Map<String, dynamic>>.from(profiles));
+          }
         }
       }
+
+      if (_selectedPatientId != null &&
+          !loaded.any((p) => p['id']?.toString() == _selectedPatientId)) {
+        try {
+          final exact = await client
+              .from('profiles')
+              .select('id, full_name, phone')
+              .eq('id', _selectedPatientId!)
+              .maybeSingle();
+          if (exact != null) {
+            loaded.insert(0, Map<String, dynamic>.from(exact));
+          } else if (widget.initialPatientName != null) {
+            loaded.insert(0, {
+              'id': _selectedPatientId,
+              'full_name': widget.initialPatientName,
+              'phone': '',
+            });
+          }
+        } catch (_) {}
+      }
+
+      _patients = loaded;
     } catch (_) {} finally {
       if (mounted) setState(() => _loadingPatients = false);
     }
@@ -120,14 +161,18 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
   Future<void> _pickFile() async {
     final result = await FilePicker.pickFile(
       type: FileType.custom,
-      allowedExtensions: ['pdf'],
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
     );
 
     if (result != null) {
       final bytes = await result.readAsBytes();
+      final ext = (result.extension ??
+              (result.name.contains('.') ? result.name.split('.').last : 'pdf'))
+          .toLowerCase();
       setState(() {
         _fileBytes = bytes;
         _fileName = result.name;
+        _fileExtension = ext;
       });
     }
   }
@@ -148,7 +193,7 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
     if (_fileBytes == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Please select a PDF document.'),
+          content: Text('Please select a PDF or photo file (JPG/PNG).'),
           backgroundColor: ColorTokens.warning,
         ),
       );
@@ -163,6 +208,12 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
     try {
       final user = Supabase.instance.client.auth.currentUser;
       final clinicId = await _clinicRepo.getCurrentUserClinicId() ?? user?.id;
+      final ext = (_fileExtension ?? 'pdf').toLowerCase();
+      final mimeType = ext == 'png'
+          ? 'image/png'
+          : (ext == 'jpg' || ext == 'jpeg')
+              ? 'image/jpeg'
+              : 'application/pdf';
 
       await _reportRepo.uploadAndCreateReport(
         patientId: _selectedPatientId!,
@@ -171,8 +222,9 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
         reportDate: _selectedDate.toIso8601String().split('T').first,
         description: _descriptionController.text.trim(),
         clinicId: clinicId,
+        mimeType: mimeType,
         fileBytes: _fileBytes!,
-        fileName: _fileName ?? 'clinical_report.txt',
+        fileName: _fileName ?? 'clinical_report.pdf',
       );
 
       if (mounted) {
@@ -246,13 +298,46 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
                         style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: ColorTokens.darkNavy),
                       ),
                       const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _patientSearchController,
+                              decoration: InputDecoration(
+                                hintText: 'Search patient by name, phone, or email...',
+                                prefixIcon: const Icon(Icons.search_rounded, size: 19),
+                                filled: true,
+                                fillColor: AppColors.background,
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: const BorderSide(color: ColorTokens.border),
+                                ),
+                              ),
+                              onSubmitted: (val) => _loadClinicPatients(query: val),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          OutlinedButton(
+                            onPressed: _loadingPatients
+                                ? null
+                                : () => _loadClinicPatients(query: _patientSearchController.text),
+                            child: const Text('Find'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
                       if (_loadingPatients)
                         const LinearProgressIndicator()
                       else if (_patients.isEmpty)
-                        const Text('No patients registered under this clinic.', style: TextStyle(color: ColorTokens.muted, fontSize: 13))
+                        const Text('No matching registered patient found.', style: TextStyle(color: ColorTokens.muted, fontSize: 13))
                       else
                         DropdownButtonFormField<String>(
-                          initialValue: _selectedPatientId,
+                          key: ValueKey('${_patients.length}_$_selectedPatientId'),
+                          initialValue: _patients.any((p) => p['id'].toString() == _selectedPatientId)
+                              ? _selectedPatientId
+                              : null,
+                          isExpanded: true,
                           decoration: InputDecoration(
                             filled: true,
                             fillColor: AppColors.background,
@@ -265,7 +350,10 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
                             final phone = p['phone'] ?? '';
                             return DropdownMenuItem<String>(
                               value: p['id'].toString(),
-                              child: Text(phone.isNotEmpty ? '$name ($phone)' : name),
+                              child: Text(
+                                phone.isNotEmpty ? '$name ($phone)' : name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             );
                           }).toList(),
                           onChanged: (val) {
@@ -405,7 +493,7 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
                               const Icon(Icons.cloud_upload_outlined, size: 36, color: ColorTokens.primaryBlue),
                               const SizedBox(height: 8),
                               Text(
-                                _fileName != null ? 'Selected: $_fileName' : 'Tap to select PDF document',
+                                _fileName != null ? 'Selected: $_fileName' : 'Tap to select PDF or Photo (JPG/PNG)',
                                 style: const TextStyle(fontWeight: FontWeight.w700, color: ColorTokens.darkNavy),
                                 textAlign: TextAlign.center,
                               ),
@@ -413,9 +501,23 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
                               Text(
                                 _fileName != null
                                     ? '${(_fileBytes!.lengthInBytes / 1024).toStringAsFixed(1)} KB'
-                                    : 'Upload a .pdf file',
+                                    : 'Upload a .pdf, .jpg, .jpeg, or .png file',
                                 style: const TextStyle(fontSize: 12, color: ColorTokens.textSecondary),
                               ),
+                              if (_fileBytes != null &&
+                                  (_fileExtension == 'jpg' ||
+                                      _fileExtension == 'jpeg' ||
+                                      _fileExtension == 'png')) ...[
+                                const SizedBox(height: 10),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Image.memory(
+                                    _fileBytes!,
+                                    height: 130,
+                                    fit: BoxFit.contain,
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ),

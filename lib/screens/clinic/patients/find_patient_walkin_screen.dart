@@ -4,6 +4,8 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/appointment_repository.dart';
 import '../../../repositories/clinic_repository.dart';
 import '../../../repositories/doctor_repository.dart';
+import '../reports/upload_report_screen.dart';
+import 'clinic_patient_record_screen.dart';
 
 class FindPatientWalkInScreen extends StatefulWidget {
   const FindPatientWalkInScreen({super.key});
@@ -68,24 +70,36 @@ class _FindPatientWalkInScreenState extends State<FindPatientWalkInScreen> {
     });
 
     try {
-      // Search patient profiles by phone, full_name, or exact ID
       final client = Supabase.instance.client;
-      var queryBuilder = client
-          .from('profiles')
-          .select('id, full_name, phone, date_of_birth, gender')
-          .eq('role', 'patient');
+      List<Map<String, dynamic>> found = [];
 
-      // If digits, search phone or ID
-      if (RegExp(r'^[0-9+]+$').hasMatch(query)) {
-        queryBuilder = queryBuilder.ilike('phone', '%$query%');
-      } else {
-        queryBuilder = queryBuilder.ilike('full_name', '%$query%');
+      try {
+        final rpcRes = await client.rpc(
+          'careflow_search_registered_patients',
+          params: {'p_query': query},
+        );
+        if (rpcRes is List) {
+          found = List<Map<String, dynamic>>.from(rpcRes);
+        }
+      } catch (_) {
+        var queryBuilder = client
+            .from('profiles')
+            .select('id, full_name, phone, email, date_of_birth, gender')
+            .eq('role', 'patient');
+
+        if (RegExp(r'^[0-9+]+$').hasMatch(query)) {
+          queryBuilder = queryBuilder.ilike('phone', '%$query%');
+        } else {
+          queryBuilder = queryBuilder.ilike('full_name', '%$query%');
+        }
+
+        final res = await queryBuilder.limit(20);
+        found = List<Map<String, dynamic>>.from(res);
       }
 
-      final res = await queryBuilder.limit(20);
       if (mounted) {
         setState(() {
-          _searchResults = List<Map<String, dynamic>>.from(res);
+          _searchResults = found;
           _isSearching = false;
         });
       }
@@ -339,6 +353,51 @@ class _FindPatientWalkInScreenState extends State<FindPatientWalkInScreen> {
                         : const Icon(Icons.how_to_reg_rounded, size: 18),
                     label: const Text('Walk-in Check In'),
                     onPressed: _isProcessingAction ? null : () => _startWalkInCheckIn(patient),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: ColorTokens.primaryBlue,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.folder_shared_outlined, size: 18),
+                    label: const Text('Visits, Rx & Records'),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => ClinicPatientRecordScreen(
+                            patientId: patient['id'].toString(),
+                            initialPatientName: name.toString(),
+                            initialPatientPhone: phone.toString(),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.upload_file_rounded, size: 18),
+                    label: const Text('Upload Report'),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => UploadReportScreen(
+                            initialPatientId: patient['id'].toString(),
+                            initialPatientName: name.toString(),
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ],

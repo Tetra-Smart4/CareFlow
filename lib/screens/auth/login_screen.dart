@@ -1,10 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../services/auth_service.dart';
+
 enum LoginRole {
   patient,
   doctor,
   clinic,
+  platformAdmin,
+  family,
+  staff,
 }
 
 class LoginScreen extends StatefulWidget {
@@ -51,6 +56,12 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'Doctor';
       case LoginRole.clinic:
         return 'Clinic';
+      case LoginRole.platformAdmin:
+        return 'Platform Admin';
+      case LoginRole.family:
+        return 'Family';
+      case LoginRole.staff:
+        return 'Staff';
     }
   }
 
@@ -62,6 +73,12 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'Manage appointments, patients and consultations.';
       case LoginRole.clinic:
         return 'Manage your clinic, doctors, patients and daily operations.';
+      case LoginRole.platformAdmin:
+        return 'Review clinic approvals and govern the CareFlow platform.';
+      case LoginRole.family:
+        return 'Monitor authorized family medication adherence and alerts.';
+      case LoginRole.staff:
+        return 'Manage check-ins, front desk operations, and patient queue.';
     }
   }
 
@@ -77,6 +94,12 @@ class _LoginScreenState extends State<LoginScreen> {
         return 'doctor';
       case LoginRole.clinic:
         return 'clinic';
+      case LoginRole.platformAdmin:
+        return 'platform_admin';
+      case LoginRole.family:
+        return 'family';
+      case LoginRole.staff:
+        return 'staff';
     }
   }
 
@@ -87,9 +110,14 @@ class _LoginScreenState extends State<LoginScreen> {
       case 'doctor':
         return LoginRole.doctor;
       case 'clinic':
-        return LoginRole.clinic;
       case 'admin':
         return LoginRole.clinic;
+      case 'platform_admin':
+        return LoginRole.platformAdmin;
+      case 'family':
+        return LoginRole.family;
+      case 'staff':
+        return LoginRole.staff;
       default:
         return null;
     }
@@ -176,14 +204,24 @@ class _LoginScreenState extends State<LoginScreen> {
       final actualDatabaseRole =
           _roleToDatabaseValue(actualRole);
 
-      if (selectedDatabaseRole != actualDatabaseRole) {
+      // Platform admins may sign in from the Clinic/Admin login portal seamlessly.
+      final isCompatibleAdmin = _selectedRole == LoginRole.clinic &&
+          actualRole == LoginRole.platformAdmin;
+
+      if (selectedDatabaseRole != actualDatabaseRole && !isCompatibleAdmin) {
         await Supabase.instance.client.auth.signOut();
 
-        final actualRoleName = actualRole == LoginRole.clinic
-            ? 'Clinic'
-            : actualRole == LoginRole.doctor
-                ? 'Doctor'
-                : 'Patient';
+        final actualRoleName = actualRole == LoginRole.platformAdmin
+            ? 'Platform Admin'
+            : actualRole == LoginRole.clinic
+                ? 'Clinic'
+                : actualRole == LoginRole.doctor
+                    ? 'Doctor'
+                    : actualRole == LoginRole.family
+                        ? 'Family'
+                        : actualRole == LoginRole.staff
+                            ? 'Staff'
+                            : 'Patient';
 
         _showError(
           'This account is registered as $actualRoleName, not $_roleTitle.',
@@ -192,20 +230,57 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
-      String destination;
+      if (actualRole == LoginRole.doctor) {
+        final docStatus = await AuthService().getDoctorApprovalStatus(user.id);
+        if (docStatus != 'approved') {
+          await Supabase.instance.client.auth.signOut();
+          if (!mounted) return;
+          if (docStatus == 'rejected' || docStatus == 'suspended') {
+            _showError(
+              'Your doctor account is $docStatus by Platform Administration. Please contact support.',
+            );
+          } else {
+            _showError(
+              'Your doctor account is awaiting Platform Admin approval. You can log in once approved.',
+            );
+          }
+          return;
+        }
+      }
 
-      switch (actualRole) {
-        case LoginRole.patient:
-          destination = '/patient/dashboard';
-          break;
+      if (actualRole == LoginRole.patient) {
+        final pStatus = await AuthService().getProfileStatus(user.id);
+        if (pStatus == 'suspended' || pStatus == 'rejected') {
+          await Supabase.instance.client.auth.signOut();
+          if (!mounted) return;
+          _showError(
+            'Your account has been $pStatus by Platform Administration.',
+          );
+          return;
+        }
+      }
 
-        case LoginRole.doctor:
-          destination = '/doctor/dashboard';
-          break;
+      final destination = await AuthService().resolveRouteForRole(
+        userId: user.id,
+        role: databaseRole,
+      );
 
-        case LoginRole.clinic:
-          destination = '/admin/dashboard';
-          break;
+      Object? destinationArgs;
+      if (destination == '/clinic/rejected') {
+        try {
+          final clinic = await Supabase.instance.client
+              .from('clinics')
+              .select('status, rejection_reason')
+              .eq('id', user.id)
+              .maybeSingle();
+          final reason = clinic?['rejection_reason']?.toString().trim();
+          final status = clinic?['status']?.toString().trim().toLowerCase();
+          if (reason != null && reason.isNotEmpty) {
+            destinationArgs = reason;
+          } else if (status == 'suspended') {
+            destinationArgs = 'Your clinic account has been suspended by platform administration.';
+          }
+        } catch (_) {}
       }
 
       loginCompleted = true;
@@ -218,6 +293,7 @@ class _LoginScreenState extends State<LoginScreen> {
         context,
         destination,
         (route) => false,
+        arguments: destinationArgs,
       );
     } on AuthException catch (error) {
       if (!mounted) {
@@ -263,10 +339,14 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _openRegister() {
-    Navigator.pushNamed(
-      context,
-      '/auth/register',
-    );
+    if (_selectedRole == LoginRole.clinic) {
+      Navigator.pushNamed(context, '/auth/register-clinic');
+      return;
+    }
+    if (_selectedRole == LoginRole.patient) {
+      Navigator.pushNamed(context, '/auth/register-patient');
+      return;
+    }
   }
 
   @override
@@ -634,32 +714,44 @@ class _LoginScreenState extends State<LoginScreen> {
 
                           const SizedBox(height: 22),
 
-                          Row(
-                            mainAxisAlignment:
-                                MainAxisAlignment.center,
-                            children: [
-                              const Flexible(
-                                child: Text(
-                                  "Don't have an account? ",
-                                  style: TextStyle(
-                                    color: textSecondary,
+                          if (_selectedRole == LoginRole.patient ||
+                              _selectedRole == LoginRole.clinic)
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _selectedRole == LoginRole.clinic
+                                        ? 'New clinic? '
+                                        : "Don't have an account? ",
+                                    style: const TextStyle(
+                                      color: textSecondary,
+                                    ),
                                   ),
                                 ),
-                              ),
-                              TextButton(
-                                onPressed: _isLoading
-                                    ? null
-                                    : _openRegister,
-                                child: const Text(
-                                  'Create account',
-                                  style: TextStyle(
-                                    fontWeight:
-                                        FontWeight.w700,
+                                TextButton(
+                                  onPressed: _isLoading ? null : _openRegister,
+                                  child: Text(
+                                    _selectedRole == LoginRole.clinic
+                                        ? 'Register as Clinic'
+                                        : 'Register as Patient',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                    ),
                                   ),
                                 ),
+                              ],
+                            )
+                          else if (_selectedRole == LoginRole.doctor)
+                            const Text(
+                              'Doctor accounts are created by your Clinic. Sign in using the email and password provided by your clinic administrator.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: textSecondary,
+                                height: 1.4,
                               ),
-                            ],
-                          ),
+                            ),
                         ],
                       ),
                     ),

@@ -166,43 +166,35 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "patient_id is required." }, 400);
     }
 
-    // 3. Confirm active, non-revoked grant exists
+    // 3. Confirm active, non-revoked, unexpired grant in careflow_doctor_access_grants
     let hasGrant = false;
-
     try {
-      const { data: grant } = await supabaseClient
+      const { data: grants, error: grantError } = await supabaseClient
         .from("careflow_doctor_access_grants")
-        .select("id, status, is_active, revoked_at")
+        .select("id, is_revoked, expires_at, granted_at")
         .eq("patient_id", patientId)
         .eq("doctor_id", doctorId)
-        .maybeSingle();
+        .eq("is_revoked", false)
+        .order("granted_at", { ascending: false })
+        .limit(10);
 
-      if (
-        grant &&
-        (grant.status === "active" || grant.is_active === true) &&
-        !grant.revoked_at
-      ) {
-        hasGrant = true;
+      if (grantError) {
+        console.error(
+          "[careflow-doctor-brief] Grant lookup error:",
+          grantError,
+        );
+      } else if (Array.isArray(grants)) {
+        const nowMs = Date.now();
+        hasGrant = grants.some((grant) => {
+          const notRevoked = grant.is_revoked === false;
+          const notExpired =
+            !grant.expires_at ||
+            new Date(String(grant.expires_at)).getTime() > nowMs;
+          return notRevoked && notExpired;
+        });
       }
-    } catch (_) {}
-
-    if (!hasGrant) {
-      try {
-        const { data: altGrant } = await supabaseClient
-          .from("careflow_record_access_grants")
-          .select("id, status, is_active, revoked_at")
-          .eq("patient_id", patientId)
-          .eq("doctor_id", doctorId)
-          .maybeSingle();
-
-        if (
-          altGrant &&
-          (altGrant.status === "active" || altGrant.is_active === true) &&
-          !altGrant.revoked_at
-        ) {
-          hasGrant = true;
-        }
-      } catch (_) {}
+    } catch (grantErr) {
+      console.error("[careflow-doctor-brief] Grant lookup exception:", grantErr);
     }
 
     if (!hasGrant) {
@@ -219,11 +211,15 @@ Deno.serve(async (req: Request) => {
     const [
       rawProfileRes,
       aiMemoryRes,
+      conditionsRes,
+      allergiesRes,
+      medicalHistoryRes,
       dailyLogsRes,
       reportExtractionsRes,
       prescriptionsRes,
       consultationsRes,
       vitalsRes,
+      adherenceRes,
     ] = await Promise.all([
       // LAYER 1: Identity
       supabaseClient
@@ -243,6 +239,31 @@ Deno.serve(async (req: Request) => {
         .then((r) => r.data || [])
         .catch(() => []),
 
+      // LAYER 1 supplemental: conditions
+      supabaseClient
+        .from("careflow_patient_conditions")
+        .select("*")
+        .eq("patient_id", patientId)
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // LAYER 1 supplemental: allergies
+      supabaseClient
+        .from("careflow_patient_allergies")
+        .select("*")
+        .eq("patient_id", patientId)
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // LAYER 1 supplemental: medical questionnaire
+      supabaseClient
+        .from("careflow_patient_medical_history")
+        .select("questionnaire_data, status, completion_percentage, last_reviewed_at")
+        .eq("patient_id", patientId)
+        .maybeSingle()
+        .then((r) => (r.data as Record<string, unknown> | null) ?? null)
+        .catch(() => null),
+
       // LAYER 2: Daily AI Health Logs
       supabaseClient
         .from("careflow_ai_daily_logs")
@@ -253,7 +274,7 @@ Deno.serve(async (req: Request) => {
         .then((r) => r.data || [])
         .catch(() => []),
 
-      // LAYER 3: Extracted Reports
+      // LAYER 3: Extracted Reports (up to 25, newest first)
       supabaseClient
         .from("careflow_report_extractions")
         .select(
@@ -261,7 +282,7 @@ Deno.serve(async (req: Request) => {
         )
         .eq("patient_id", patientId)
         .order("report_date", { ascending: false })
-        .limit(15)
+        .limit(25)
         .then((r) => r.data || [])
         .catch(() => []),
 
@@ -294,10 +315,22 @@ Deno.serve(async (req: Request) => {
         .limit(5)
         .then((r) => r.data || [])
         .catch(() => []),
+
+      // LAYER 2: Medication Adherence
+      supabaseClient
+        .from("careflow_medication_adherence")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("recorded_at", { ascending: false })
+        .limit(20)
+        .then((r) => r.data || [])
+        .catch(() => []),
     ]);
 
     const patientProfile = buildIdentitySummary(rawProfileRes);
     const aiMemory = Array.isArray(aiMemoryRes) ? aiMemoryRes : [];
+    const conditions = Array.isArray(conditionsRes) ? conditionsRes : [];
+    const allergies = Array.isArray(allergiesRes) ? allergiesRes : [];
     const dailyLogs = Array.isArray(dailyLogsRes) ? dailyLogsRes : [];
     const reportExtractions = Array.isArray(reportExtractionsRes)
       ? reportExtractionsRes
@@ -309,6 +342,7 @@ Deno.serve(async (req: Request) => {
       ? consultationsRes
       : [];
     const vitals = Array.isArray(vitalsRes) ? vitalsRes : [];
+    const adherenceLogs = Array.isArray(adherenceRes) ? adherenceRes : [];
 
     // 5. Call Gemini to synthesize 30-Second Clinical Brief across all 3 layers
     const systemPrompt = `You are CareFlow Clinical AI, an expert medical summarizer for licensed physicians.
@@ -344,11 +378,15 @@ RULES:
       patient_id: patientId,
       patient_profile: patientProfile,
       permanent_memory: aiMemory,
+      conditions,
+      allergies,
+      medical_questionnaire: medicalHistoryRes,
       daily_logs: dailyLogs,
       past_reports: reportExtractions,
       prescriptions,
       past_consultations: consultations,
       recent_vitals: vitals,
+      medication_adherence: adherenceLogs,
     };
 
     const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
