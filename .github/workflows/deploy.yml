@@ -24,8 +24,8 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
-      - name: Build Flutter Web (Release)
-        run: flutter build web --release
+      - name: Build Dual-Portal Flutter Web (Public + Admin)
+        run: bash build.sh
 
       - name: Deploy to Vercel
         env:
