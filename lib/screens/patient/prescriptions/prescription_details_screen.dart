@@ -1,18 +1,45 @@
 import 'package:flutter/material.dart';
 
 class PrescriptionDetailsScreen extends StatelessWidget {
-  const PrescriptionDetailsScreen({super.key});
+  final Map<String, dynamic>? prescription;
+
+  const PrescriptionDetailsScreen({super.key, this.prescription});
 
   @override
   Widget build(BuildContext context) {
-    final args = ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
+    final routeArgs = ModalRoute.of(context)?.settings.arguments;
+    final args = prescription ??
+        (routeArgs is Map<String, dynamic>
+            ? routeArgs
+            : (routeArgs is Map ? Map<String, dynamic>.from(routeArgs) : null));
 
-    final date = args?['created_at']?.toString().split('T').first ?? args?['date'] ?? '';
-    final doctor = args?['doctor_name'] ?? args?['doctor']?['full_name'] ?? '';
+    final date = args?['created_at']?.toString().split('T').first ??
+        args?['start_date']?.toString() ??
+        args?['date']?.toString() ??
+        '';
+    final doctor = (args?['doctor_name'] ?? args?['doctor']?['full_name'] ?? '').toString();
     final instructions = args?['instructions']?.toString() ?? '';
-    final medicines = args?['medicines'] is List
+    final medicineName = (args?['medicine_name'] ?? '').toString().trim();
+    final dosage = (args?['dosage'] ?? '').toString().trim();
+    final frequency = (args?['frequency'] ?? '').toString().trim();
+    final duration = (args?['duration'] ?? '').toString().trim();
+    final rawMeds = args?['medicines'] is List
         ? List<Map<String, dynamic>>.from(args!['medicines'])
         : <Map<String, dynamic>>[];
+    final medicines = rawMeds.isNotEmpty
+        ? rawMeds
+        : (medicineName.isNotEmpty
+            ? [
+                {
+                  'medicine_name': medicineName,
+                  'dosage': [
+                    if (dosage.isNotEmpty) dosage,
+                    if (frequency.isNotEmpty) frequency,
+                    if (duration.isNotEmpty) duration,
+                  ].join(' • '),
+                }
+              ]
+            : <Map<String, dynamic>>[]);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Prescription Details')),

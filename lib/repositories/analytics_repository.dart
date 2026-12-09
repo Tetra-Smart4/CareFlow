@@ -97,6 +97,8 @@ class AnalyticsRepository {
   /// Clinic operations aggregated statistics from PostgreSQL.
   Future<Map<String, int>> getClinicStats(String clinicId) async {
     int todayAppointments = 0;
+    int todayPending = 0;
+    int todayCompleted = 0;
     int activeDoctors = 0;
     int waitingPatients = 0;
     int completedConsultations = 0;
@@ -119,8 +121,13 @@ class AnalyticsRepository {
         final status = (a['status'] ?? '').toString().toLowerCase();
         final date = (a['appointment_date'] ?? '').toString();
 
-        if (date.startsWith(todayStr)) {
+        if (date.startsWith(todayStr) && status != 'cancelled') {
           todayAppointments++;
+          if (status == 'completed') {
+            todayCompleted++;
+          } else if (status != 'no_show' && status != 'rejected') {
+            todayPending++;
+          }
         }
         if (status == 'checked_in' || status == 'waiting') {
           waitingPatients++;
@@ -165,6 +172,9 @@ class AnalyticsRepository {
 
     return {
       'todayAppointments': todayAppointments,
+      'todayScheduled': todayAppointments,
+      'todayPending': todayPending,
+      'todayCompleted': todayCompleted,
       'activeDoctors': activeDoctors,
       'totalPatients': distinctPatients.length,
       'waitingPatients': waitingPatients,

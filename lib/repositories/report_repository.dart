@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/report.dart';
+import 'notification_repository.dart';
 
 class ReportRepository {
   SupabaseClient get client => Supabase.instance.client;
@@ -141,16 +142,14 @@ class ReportRepository {
         .select()
         .single();
 
-    // 3. Notify the patient
-    try {
-      await client.from('careflow_notifications').insert({
-        'user_id': patientId,
-        'title': 'New Medical Report Available',
-        'body': 'Your $reportType ("$title") has been uploaded to your health records.',
-        'type': 'report',
-        'is_read': false,
-      });
-    } catch (_) {}
+    // 3. Notify the patient immediately in CareFlow
+    await NotificationRepository().notifyPatient(
+      patientId: patientId,
+      title: 'New Medical Report Available',
+      body: 'Your $reportType ("$title") has been uploaded to your health records.',
+      type: 'report',
+      referenceId: inserted['id']?.toString(),
+    );
 
     return Report.fromJson(inserted);
   }

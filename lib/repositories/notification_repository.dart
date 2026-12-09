@@ -68,4 +68,39 @@ class NotificationRepository {
       return Map<String, dynamic>.from(data);
     }
   }
+
+  /// Sends a notification directly to a patient account via RPC (with table fallback).
+  Future<void> notifyPatient({
+    required String patientId,
+    required String title,
+    required String body,
+    String type = 'general',
+    String? referenceId,
+  }) async {
+    try {
+      await client.rpc(
+        'careflow_clinic_notify_patient',
+        params: {
+          'p_patient_id': patientId,
+          'p_title': title,
+          'p_body': body,
+          'p_type': type,
+          'p_reference_id': ?referenceId,
+        },
+      );
+      return;
+    } catch (_) {}
+
+    try {
+      await client.from('careflow_notifications').insert({
+        'user_id': patientId,
+        'title': title,
+        'body': body,
+        'message': body,
+        'type': type,
+        'reference_id': ?referenceId,
+        'is_read': false,
+      });
+    } catch (_) {}
+  }
 }

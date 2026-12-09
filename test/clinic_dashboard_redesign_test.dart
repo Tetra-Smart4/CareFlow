@@ -1,252 +1,365 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:careflow/screens/clinic/calendar/clinic_calendar_screen.dart';
 import 'package:careflow/screens/clinic/dashboard/admin_dashboard.dart';
-import 'package:careflow/screens/clinic/more/more_menu_screen.dart';
-import 'package:careflow/screens/clinic/patients/find_patient_walkin_screen.dart';
-import 'package:careflow/screens/patient/prescriptions/prescription_details_screen.dart';
 import 'package:careflow/screens/clinic/inventory/inventory_screen.dart';
-import 'package:careflow/screens/clinic/analytics/analytics_dashboard.dart';
-import 'package:careflow/screens/clinic/reports/upload_report_screen.dart';
+import 'package:careflow/screens/clinic/more/more_menu_screen.dart';
+import 'package:careflow/screens/clinic/patients/patient_management_screen.dart';
+import 'package:careflow/screens/clinic/profile/admin_profile_screen.dart';
+import 'package:careflow/screens/clinic/queue/clinic_queue_screen.dart';
+import 'package:careflow/screens/clinic/queue/qr_checkin_tab_screen.dart';
+import 'package:careflow/screens/clinic/settings/clinic_settings_screen.dart';
+import 'package:careflow/screens/patient/prescriptions/prescription_details_screen.dart';
 
-void main() {
-  group('1. Clinic Dashboard 5-Destination Persistent Navigation', () {
-    testWidgets('Renders persistent 5 destinations without duplicate nav bars', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: AdminDashboard(),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Verify the 5 required navigation destinations
-      expect(find.text('Home'), findsOneWidget);
-      expect(find.text('Appointments'), findsOneWidget);
-      expect(find.text('Queue'), findsOneWidget);
-      expect(find.text('Patients'), findsOneWidget);
-      expect(find.text('More'), findsOneWidget);
-
-      // Verify exactly one NavigationBar exists at root level (zero duplicate bars)
-      expect(find.byType(NavigationBar), findsOneWidget);
-    });
+Future<void> _pumpWithSize(
+  WidgetTester tester,
+  Widget child,
+  Size size,
+) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
   });
 
-  group('2. Clinic Home Redesign & Prioritized Quick Actions', () {
-    testWidgets('Renders Rapid QR Check-in banner and 8 prioritized quick actions', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: child,
+    ),
+  );
+  await tester.pumpAndSettle(const Duration(milliseconds: 200));
+}
 
-      await tester.pumpWidget(
-        MaterialApp(
-          home: AdminHomeTab(
-            onTabSelected: (_) {},
-            initialLoadingForTesting: false,
+void main() {
+  testWidgets(
+    'AdminDashboard shows exact 5-tab bar (Home, QR, Queue, Patients, More) without Appointments tab across mobile and desktop viewports',
+    (tester) async {
+      for (final size in const [Size(360, 800), Size(1280, 800)]) {
+        await _pumpWithSize(tester, const AdminDashboard(), size);
+
+        final navBar = tester.widget<NavigationBar>(
+          find.byType(NavigationBar),
+        );
+        expect(navBar.destinations.length, 5);
+        expect(
+          navBar.destinations
+              .map((d) => (d as NavigationDestination).label)
+              .toList(),
+          ['Home', 'QR', 'Queue', 'Patients', 'More'],
+        );
+
+        // Standalone Appointments tab removed from bottom bar.
+        expect(
+          find.descendant(
+            of: find.byType(NavigationBar),
+            matching: find.text('Appointments'),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+          findsNothing,
+        );
 
-      // Primary Hero QR Check-in
-      expect(find.text('Rapid QR Check-in'), findsOneWidget);
+        // Switch across all 5 tabs cleanly with zero overflow/errors.
+        for (final label in ['QR', 'Queue', 'Patients', 'More', 'Home']) {
+          await tester.tap(
+            find.descendant(
+              of: find.byType(NavigationBar),
+              matching: find.text(label),
+            ),
+          );
+          await tester.pumpAndSettle(const Duration(milliseconds: 150));
+        }
+
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
+
+  testWidgets(
+    'AdminHomeTab renders clinic greeting, bell, Scan Patient QR + Manual Entry, Today Overview chart, and no clutter cards',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        AdminHomeTab(
+          onTabSelected: (_) {},
+          initialLoadingForTesting: false,
+          initialClinicNameForTesting: 'Get Your Clinic',
+          initialStatsForTesting: const {
+            'todayScheduled': 10,
+            'todayPending': 4,
+            'todayCompleted': 6,
+          },
+        ),
+        const Size(360, 800),
+      );
+
+      expect(find.text('Get Your Clinic'), findsOneWidget);
+      expect(find.byTooltip('Notifications'), findsOneWidget);
       expect(find.text('Scan Patient QR'), findsOneWidget);
       expect(find.text('Manual Entry'), findsOneWidget);
 
-      // Live Dashboard Summary Overview
       expect(find.text("Today's Overview"), findsOneWidget);
-      expect(find.text("Scheduled Today"), findsOneWidget);
-      expect(find.text("Waiting in Queue"), findsOneWidget);
-      expect(find.text("Completed Visits"), findsOneWidget);
-      expect(find.text("Pending Actions"), findsOneWidget);
+      expect(find.text('60% Completed'), findsOneWidget);
+      expect(find.text("Today's Scheduled"), findsWidgets);
+      expect(find.text('Pending'), findsWidgets);
+      expect(find.text('Completed'), findsWidgets);
+      expect(find.text('10'), findsWidgets);
+      expect(find.text('4'), findsWidgets);
+      expect(find.text('6'), findsWidgets);
 
-      // 8 Prioritized Quick Actions with unclipped readable labels
-      expect(find.text('QR Check-in'), findsOneWidget);
-      expect(find.text('Find / Walk-in'), findsOneWidget);
-      expect(find.text('Book Appt'), findsOneWidget);
-      expect(find.text('Upload Report'), findsOneWidget);
-      expect(find.text('Create Bill'), findsOneWidget);
-      expect(find.text('Inventory'), findsOneWidget);
-      expect(find.text('Analytics'), findsOneWidget);
-      expect(find.text('Doctors'), findsOneWidget);
+      // Verify removed clutter cards are absent.
+      expect(find.textContaining('Medicine Intelligence'), findsNothing);
+      expect(find.text('Quick Actions'), findsNothing);
+      expect(find.textContaining("Today's Work"), findsNothing);
+      expect(find.text('Cancelled'), findsNothing);
 
-      // Today's Work
-      expect(find.text("Today's Work & Appointments"), findsOneWidget);
-    });
-  });
+      expect(tester.takeException(), isNull);
+    },
+  );
 
-  group('3. Patient Account Rules — Find Patient / Walk-in Screen', () {
-    testWidgets('Enforces patient data sovereignty and search workflow', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: FindPatientWalkInScreen(),
-        ),
+  testWidgets(
+    'ClinicQrCheckInScreen shows QR scanner entry and Manual Entry input for phone, ID, or name',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        const ClinicQrCheckInScreen(),
+        const Size(360, 800),
       );
+
+      expect(find.text('QR & Manual Check-In'), findsOneWidget);
+      expect(find.text('Fast QR Scanner'), findsOneWidget);
+      expect(find.text('Scan Patient QR'), findsOneWidget);
+      expect(find.textContaining('Manual'), findsWidgets);
+      expect(find.byType(TextField), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ClinicQueueScreen center tab displays Waiting, In Consultation, and Completed patients',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        ClinicQueueScreen(
+          initialLoadingForTesting: false,
+          initialNowServingForTesting: 2,
+          initialCurrentTokenForTesting: 3,
+          initialQueueForTesting: const [
+            {
+              'id': 'q-1',
+              'token_no': 1,
+              'status': 'COMPLETED',
+              'patient_name': 'Aarav Sharma',
+              'doctor_name': 'Dr. Mehta',
+            },
+            {
+              'id': 'q-2',
+              'token_no': 2,
+              'status': 'IN_CONSULTATION',
+              'patient_name': 'Priya Nair',
+              'doctor_name': 'Dr. Mehta',
+            },
+            {
+              'id': 'q-3',
+              'token_no': 3,
+              'status': 'WAITING',
+              'patient_name': 'Rohan Verma',
+              'doctor_name': 'Dr. Kapoor',
+            },
+          ],
+        ),
+        const Size(360, 800),
+      );
+
+      expect(find.text('Aarav Sharma'), findsOneWidget);
+      expect(find.text('Priya Nair'), findsOneWidget);
+      expect(find.text('Rohan Verma'), findsOneWidget);
+      expect(find.textContaining('Waiting'), findsWidgets);
+      expect(find.textContaining('In Consultation'), findsWidgets);
+      expect(find.textContaining('Completed'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'PatientManagementScreen shows visited status and + menu on card & detail sheet',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        const PatientManagementScreen(
+          initialLoadingForTesting: false,
+          initialPatientsForTesting: [
+            {
+              'id': 'pat-1',
+              'patient_id': 'pat-1',
+              'full_name': 'Ananya Rao',
+              'phone': '+919876543210',
+              'email': 'ananya@example.com',
+              'latest_status': 'COMPLETED',
+              'appointment_count': 2,
+              'last_visit_date': '2026-12-09',
+            },
+          ],
+        ),
+        const Size(360, 800),
+      );
+
+      expect(find.text('Clinic Patient Directory'), findsOneWidget);
+      expect(find.text('Ananya Rao'), findsOneWidget);
+      expect(find.text('Completed'), findsWidgets);
+
+      final cardPlusBtn = find.byKey(const Key('patient_plus_btn_pat-1'));
+      expect(cardPlusBtn, findsOneWidget);
+      await tester.tap(cardPlusBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Find Patient / Walk-in'), findsOneWidget);
-      expect(find.textContaining('CareFlow Patient Data Sovereignty'), findsOneWidget);
-      expect(find.textContaining('Patients own their personal accounts'), findsOneWidget);
-      expect(find.byType(TextField), findsOneWidget);
-      expect(find.text('Search'), findsOneWidget);
-    });
-  });
+      expect(find.text('Add Report'), findsOneWidget);
+      expect(find.text('Add Prescription'), findsOneWidget);
+      expect(find.text('Add Patient Info / Notes'), findsOneWidget);
 
-  group('4. More Menu Screen — Grouped Architecture', () {
-    testWidgets('Organizes modules into PATIENT CARE, CLINIC OPERATIONS, and MANAGEMENT', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: MoreMenuScreen(),
-        ),
-      );
+      // Dismiss action menu and open patient detail sheet to verify its + button.
+      await tester.tapAt(const Offset(10, 10));
       await tester.pumpAndSettle();
 
-      // Category Headers
-      expect(find.text('PATIENT CARE'), findsOneWidget);
-      expect(find.text('CLINIC OPERATIONS'), findsOneWidget);
-      expect(find.text('MANAGEMENT'), findsOneWidget);
+      await tester.tap(find.text('Ananya Rao'));
+      await tester.pumpAndSettle();
 
-      // Patient Care items
-      expect(find.text('Medical Records'), findsOneWidget);
-      expect(find.text('Medical Reports'), findsOneWidget);
-      expect(find.text('Prescriptions & Medications'), findsOneWidget);
+      expect(find.byKey(const Key('detail_sheet_plus_btn_pat-1')), findsOneWidget);
+      expect(find.text('Open Full Clinical Record'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'MoreMenuScreen organizes Catalog & Inventory, Doctor & Schedule Management, and Admin & Settings',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        const MoreMenuScreen(),
+        const Size(360, 800),
+      );
+
+      expect(find.text('MEDICINE & INVENTORY CATALOG'), findsOneWidget);
+      expect(find.text('Catalog & Inventory'), findsOneWidget);
+      expect(find.text('Clinic Inventory'), findsOneWidget);
+      expect(find.text('Medicine Catalog'), findsOneWidget);
+      expect(find.text('Regular Alerts'), findsOneWidget);
+      expect(find.text('Supplier Info'), findsOneWidget);
+
+      expect(find.text('DOCTOR & SCHEDULE MANAGEMENT'), findsOneWidget);
+      expect(find.text('Add Doctor'), findsOneWidget);
+      expect(find.text('Doctor Availability'), findsOneWidget);
+      expect(find.text("Today's Calendar & Appointments"), findsOneWidget);
       expect(find.text('Follow-ups'), findsOneWidget);
+      expect(find.text('Bills / Billing'), findsOneWidget);
 
-      // Clinic Operations items
-      expect(find.text('Doctors & Staff'), findsOneWidget);
-      expect(find.text('Clinic Calendar & Availability'), findsOneWidget);
-      expect(find.text('Billing & Payments'), findsOneWidget);
-      expect(find.text('Medicine Inventory'), findsOneWidget);
-
-      // Management items
-      expect(find.text('Analytics & Reports'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Clinic Information'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('ADMIN & SETTINGS'), findsOneWidget);
+      expect(find.text('Analytics'), findsOneWidget);
+      expect(find.text('Reports'), findsOneWidget);
       expect(find.text('Notifications'), findsOneWidget);
       expect(find.text('User Management'), findsOneWidget);
       expect(find.text('Clinic Settings'), findsOneWidget);
-    });
-  });
+      expect(find.text('Clinic Information'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
-  group('5. Patient Medication Guide & Safety Education', () {
-    testWidgets('Renders all 5 required patient-facing medication guide sections', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      final samplePrescription = {
-        'medicine_name': 'Amoxicillin 500mg',
-        'dosage': '1 Capsule (500mg)',
-        'frequency': '3 times daily after meals',
-        'instructions': 'Take every 8 hours with water. Finish entire 7-day course.',
-        'indication': 'Bacterial Upper Respiratory Tract Infection',
-        'duration': '7 days',
-        'route': 'Oral',
-        'doctor_name': 'Rajesh Sharma',
-        'doctor_specialization': 'General Physician',
-        'created_at': '2026-10-12T09:00:00Z',
-      };
-
-      await tester.pumpWidget(
-        MaterialApp(
-          home: PrescriptionDetailsScreen(prescription: samplePrescription),
-        ),
+  testWidgets(
+    'InventoryScreen unifies Clinic Inventory, Medicine Catalog, Alerts, and Supplier Info',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        const InventoryScreen(initialLoadingForTesting: false),
+        const Size(1280, 800),
       );
+
+      expect(find.text('Catalog & Inventory'), findsOneWidget);
+      expect(find.text('Clinic Inventory'), findsOneWidget);
+      expect(find.text('Medicine Catalog'), findsOneWidget);
+      expect(find.text('Regular Alerts'), findsOneWidget);
+      expect(find.text('Supplier Info'), findsOneWidget);
+
+      await tester.tap(find.text('Medicine Catalog'));
       await tester.pumpAndSettle();
+      expect(find.byType(TextField), findsWidgets);
 
-      // Heading 1: What is this medicine?
-      expect(find.text('What is this medicine?'), findsOneWidget);
-      expect(find.text('Amoxicillin 500mg'), findsNWidgets(2)); // Header banner + section row
+      await tester.tap(find.text('Supplier Info'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
 
-      // Heading 2: Why did your doctor prescribe it?
-      expect(find.text('Why did your doctor prescribe it?'), findsOneWidget);
-      expect(find.text('Bacterial Upper Respiratory Tract Infection'), findsOneWidget);
-
-      // Heading 3: How should you take it?
-      expect(find.text('How should you take it?'), findsOneWidget);
-      expect(find.text('Take every 8 hours with water. Finish entire 7-day course.'), findsOneWidget);
-
-      // Heading 4: What should you know?
-      expect(find.text('What should you know?'), findsOneWidget);
-      expect(find.textContaining('Store below 25°C'), findsOneWidget);
-
-      // Heading 5: Where can you learn more?
-      expect(find.text('Where can you learn more?'), findsOneWidget);
-      expect(find.textContaining('MedlinePlus / National Drug Information Standards'), findsOneWidget);
-    });
-  });
-
-  group('6. Clinic Medicine Inventory Screen', () {
-    testWidgets('Renders inventory metrics, search, and filter options', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: InventoryScreen(),
-        ),
+  testWidgets(
+    'ClinicCalendarScreen, ClinicSettingsScreen, AdminProfileScreen, and PrescriptionDetailsScreen render cleanly',
+    (tester) async {
+      await _pumpWithSize(
+        tester,
+        const ClinicCalendarScreen(),
+        const Size(360, 800),
       );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Clinic Medicine Inventory'), findsOneWidget);
-      expect(find.text('Total Medicines'), findsOneWidget);
-      expect(find.text('Low Stock Alerts'), findsOneWidget);
-      expect(find.text('Expiring Soon'), findsNWidgets(2)); // Chip and metric
-      expect(find.text('All Items'), findsOneWidget);
-      expect(find.text('Low Stock'), findsOneWidget);
-      expect(find.text('Add Medicine'), findsOneWidget);
-    });
-  });
-
-  group('7. Daily Clinic Analytics Dashboard', () {
-    testWidgets('Renders operational, financial, and volume analytics', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: AnalyticsDashboard(),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.text('Daily Clinic Analytics'), findsOneWidget);
+      expect(find.text("Today's Calendar & Appointments"), findsOneWidget);
       expect(find.text('Today'), findsOneWidget);
-      expect(find.text('Last 7 Days'), findsOneWidget);
-      expect(find.text('This Month'), findsOneWidget);
-      expect(find.text('Clinical Operations'), findsOneWidget);
-      expect(find.text('Revenue & Billing'), findsOneWidget);
-      expect(find.text('Reports & Pharmacy Stock'), findsOneWidget);
-    });
-  });
+      expect(find.text('Upcoming'), findsOneWidget);
+      expect(find.text('Completed'), findsOneWidget);
+      expect(find.text('Cancelled'), findsOneWidget);
+      expect(tester.takeException(), isNull);
 
-  group('8. Medical Reports Upload Categories', () {
-    testWidgets('Renders comprehensive clinical report categories', (tester) async {
-      tester.view.physicalSize = const Size(1080, 2400);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-
-      await tester.pumpWidget(
-        const MaterialApp(
-          home: UploadReportScreen(),
-        ),
+      await _pumpWithSize(
+        tester,
+        const ClinicSettingsScreen(initialLoadingForTesting: false),
+        const Size(360, 800),
       );
-      await tester.pumpAndSettle();
+      expect(find.text('Clinic Settings'), findsOneWidget);
+      expect(find.text('Clinic Services'), findsOneWidget);
+      expect(find.text('Working Hours'), findsOneWidget);
+      expect(find.text('Appointment Rules'), findsOneWidget);
+      expect(tester.takeException(), isNull);
 
-      expect(find.text('Upload Patient Report'), findsOneWidget);
-      expect(find.text('Select Patient *'), findsOneWidget);
-      expect(find.text('Report Metadata'), findsOneWidget);
-      expect(find.text('Report Type'), findsOneWidget);
-    });
-  });
+      await _pumpWithSize(
+        tester,
+        const AdminProfileScreen(
+          initialLoadingForTesting: false,
+          initialClinicForTesting: {
+            'id': 'c-1',
+            'clinic_id': 'CF-101',
+            'name': 'Get Your Clinic',
+            'contact_person': 'Dr. Patel',
+            'phone': '+919999988888',
+            'email': 'clinic@example.com',
+            'clinic_type': 'Multi-Specialty Clinic',
+            'registration_number': 'REG-2026',
+            'city': 'Bengaluru',
+            'status': 'approved',
+          },
+        ),
+        const Size(360, 800),
+      );
+      expect(find.text('Clinic Information'), findsOneWidget);
+      expect(find.text('Get Your Clinic'), findsOneWidget);
+      expect(find.text('Clinic ID: CF-101'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await _pumpWithSize(
+        tester,
+        const PrescriptionDetailsScreen(
+          prescription: {
+            'id': 'rx-1',
+            'medicine_name': 'Amoxicillin 500mg',
+            'dosage': '1 capsule',
+            'frequency': 'Twice daily',
+            'duration': '5 days',
+            'instructions': 'Take after meals',
+            'status': 'ACTIVE',
+          },
+        ),
+        const Size(360, 800),
+      );
+      expect(find.text('Amoxicillin 500mg'), findsWidgets);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

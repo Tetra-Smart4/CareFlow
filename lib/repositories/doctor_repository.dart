@@ -573,4 +573,83 @@ class DoctorRepository {
     if (res is Map) return Map<String, dynamic>.from(res);
     return {'success': true, 'status': 'removed'};
   }
+
+  /// Loads weekly consultation schedule rows from `careflow_doctor_availability`.
+  Future<List<Map<String, dynamic>>> getConsultationSchedule(
+    String doctorId, {
+    String? clinicId,
+  }) async {
+    var q = client
+        .from('careflow_doctor_availability')
+        .select()
+        .eq('doctor_id', doctorId);
+    if (clinicId != null && clinicId.isNotEmpty) {
+      q = q.eq('clinic_id', clinicId);
+    }
+    final data = await q.order('day_of_week', ascending: true);
+    return List<Map<String, dynamic>>.from(data);
+  }
+
+  /// Persists the doctor's weekly consultation days & slot hours into
+  /// `careflow_doctor_availability` and updates availability status so
+  /// patients immediately see accurate booking days and slots.
+  Future<void> saveConsultationSchedule({
+    required String doctorId,
+    List<String> clinicIds = const [],
+    required Set<int> enabledDays,
+    required String startTime24,
+    required String endTime24,
+    int slotDurationMinutes = 30,
+  }) async {
+    final normalizedStart =
+        startTime24.length == 5 ? '$startTime24:00' : startTime24;
+    final normalizedEnd = endTime24.length == 5 ? '$endTime24:00' : endTime24;
+    final targetClinicIds = clinicIds
+        .map((id) => id.trim())
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList();
+
+    if (targetClinicIds.isEmpty) {
+      await client
+          .from('careflow_doctor_availability')
+          .delete()
+          .eq('doctor_id', doctorId);
+      for (final day in enabledDays.toList()..sort()) {
+        await client.from('careflow_doctor_availability').insert({
+          'doctor_id': doctorId,
+          'day_of_week': day,
+          'start_time': normalizedStart,
+          'end_time': normalizedEnd,
+          'slot_duration_minutes': slotDurationMinutes,
+        });
+      }
+    } else {
+      for (final cid in targetClinicIds) {
+        for (int day = 1; day <= 7; day++) {
+          if (enabledDays.contains(day)) {
+            await client.from('careflow_doctor_availability').upsert({
+              'doctor_id': doctorId,
+              'clinic_id': cid,
+              'day_of_week': day,
+              'start_time': normalizedStart,
+              'end_time': normalizedEnd,
+              'slot_duration_minutes': slotDurationMinutes,
+            }, onConflict: 'doctor_id, clinic_id, day_of_week');
+          } else {
+            await client
+                .from('careflow_doctor_availability')
+                .delete()
+                .eq('doctor_id', doctorId)
+                .eq('clinic_id', cid)
+                .eq('day_of_week', day);
+          }
+        }
+      }
+    }
+
+    try {
+      await setAvailability(doctorId, enabledDays.isNotEmpty);
+    } catch (_) {}
+  }
 }

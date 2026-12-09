@@ -3,7 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../repositories/notification_repository.dart';
 
 class PatientNotificationsScreen extends StatefulWidget {
-  const PatientNotificationsScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialNotificationsForTesting;
+
+  const PatientNotificationsScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialNotificationsForTesting,
+  });
 
   @override
   State<PatientNotificationsScreen> createState() =>
@@ -19,23 +26,37 @@ class _PatientNotificationsScreenState
   @override
   void initState() {
     super.initState();
-    _fetch();
+    if (widget.initialNotificationsForTesting != null) {
+      _notifications = List<Map<String, dynamic>>.from(
+        widget.initialNotificationsForTesting!,
+      );
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _fetch();
+    }
   }
 
   Future<void> _fetch() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {}
     if (user != null) {
-      final data = await _repo.list(userId: user.id);
-      if (mounted) {
-        setState(() {
-          _notifications = data;
-          _loading = false;
-        });
-      }
-    } else {
-      if (mounted) setState(() => _loading = false);
+      try {
+        final data = await _repo.list(userId: user.id);
+        if (mounted) {
+          setState(() {
+            _notifications = data;
+            _loading = false;
+          });
+        }
+        return;
+      } catch (_) {}
     }
+    if (mounted) setState(() => _loading = false);
   }
 
   @override

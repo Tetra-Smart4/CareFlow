@@ -30,14 +30,19 @@ class _DoctorQueueScreenState extends State<DoctorQueueScreen> {
 
   Future<void> _fetchDoctorQueue() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {}
     if (user != null) {
       _doctorId = user.id;
       await _loadData(user.id);
 
-      _queueSub ??= _realtimeService.watchQueue(user.id).listen((_) {
-        if (mounted) _loadData(user.id);
-      });
+      try {
+        _queueSub ??= _realtimeService.watchQueue(user.id).listen((_) {
+          if (mounted) _loadData(user!.id);
+        });
+      } catch (_) {}
     }
     if (mounted) setState(() => _loading = false);
   }

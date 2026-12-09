@@ -3,7 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/services/follow_up_service.dart';
 
 class FollowUpsScreen extends StatefulWidget {
-  const FollowUpsScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialFollowUpsForTesting;
+
+  const FollowUpsScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialFollowUpsForTesting,
+  });
 
   @override
   State<FollowUpsScreen> createState() => _FollowUpsScreenState();
@@ -17,15 +24,28 @@ class _FollowUpsScreenState extends State<FollowUpsScreen> {
   @override
   void initState() {
     super.initState();
-    _fetch();
+    if (widget.initialFollowUpsForTesting != null) {
+      _followUps =
+          List<Map<String, dynamic>>.from(widget.initialFollowUpsForTesting!);
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _fetch();
+    }
   }
 
   Future<void> _fetch() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {}
     if (user != null) {
-      final list = await _service.load(patientId: user.id);
-      if (mounted) setState(() => _followUps = list);
+      try {
+        final list = await _service.load(patientId: user.id);
+        if (mounted) setState(() => _followUps = list);
+      } catch (_) {}
     }
     if (mounted) setState(() => _loading = false);
   }

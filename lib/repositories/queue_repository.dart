@@ -118,16 +118,184 @@ class QueueRepository {
         'clinic_id': scanResult['clinic_id'],
         'doctor_id': scanResult['doctor_id'],
         'patient_id': pid,
-        if (patientName != null) 'patient_name': patientName,
+        'patient_name': ?patientName,
         'token_no': scanResult['token_number'],
         'status': 'WAITING',
       });
     } catch (_) {}
   }
 
-  /// Update queue status: WAITING -> CALLED -> IN_CONSULTATION -> COMPLETED
-  Future<void> updateStatus(String id, String status) async {
+  /// Loads unified today's token queue for a clinic (merging `careflow_queue`
+  /// and today's `careflow_appointments` with patient & doctor names).
+  Future<List<Map<String, dynamic>>> listClinicTodayQueue(String clinicId) async {
+    final now = DateTime.now();
+    final todayStr =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+
+    List<Map<String, dynamic>> queueRows = [];
+    List<Map<String, dynamic>> apptRows = [];
+
+    try {
+      final qData = await client
+          .from('careflow_queue')
+          .select()
+          .eq('clinic_id', clinicId)
+          .order('token_no', ascending: true);
+      queueRows = List<Map<String, dynamic>>.from(qData);
+    } catch (_) {}
+
+    try {
+      final aData = await client
+          .from('careflow_appointments')
+          .select()
+          .eq('clinic_id', clinicId)
+          .eq('appointment_date', todayStr)
+          .inFilter('status', [
+            'checked_in',
+            'waiting',
+            'called',
+            'in_consultation',
+            'completed',
+          ])
+          .order('token_number', ascending: true);
+      apptRows = List<Map<String, dynamic>>.from(aData);
+    } catch (_) {}
+
+    final byApptId = <String, Map<String, dynamic>>{};
+    final standalone = <Map<String, dynamic>>[];
+
+    for (final a in apptRows) {
+      final apptId = a['id']?.toString() ?? '';
+      if (apptId.isEmpty) continue;
+      byApptId[apptId] = {
+        ...a,
+        'appointment_id': apptId,
+        'token_number': (a['token_number'] as num?)?.toInt() ?? 0,
+        'status': (a['status'] ?? 'checked_in').toString().toLowerCase(),
+      };
+    }
+
+    for (final q in queueRows) {
+      final createdStr = (q['created_at'] ?? '').toString();
+      final isToday = createdStr.isEmpty || createdStr.startsWith(todayStr);
+      final apptId = q['appointment_id']?.toString() ?? '';
+      final token = (q['token_no'] ?? q['token_number'] as num?) is num
+          ? ((q['token_no'] ?? q['token_number']) as num).toInt()
+          : 0;
+      final qStatus = _normalizeStatus(q['status']?.toString() ?? 'WAITING');
+
+      if (apptId.isNotEmpty && byApptId.containsKey(apptId)) {
+        final merged = byApptId[apptId]!;
+        merged['queue_id'] = q['id']?.toString();
+        if ((merged['token_number'] as int? ?? 0) == 0 && token > 0) {
+          merged['token_number'] = token;
+        }
+        if ((merged['patient_name'] ?? '').toString().trim().isEmpty &&
+            (q['patient_name'] ?? '').toString().trim().isNotEmpty) {
+          merged['patient_name'] = q['patient_name'];
+        }
+        // Keep the further-progressed status if careflow_queue was updated directly
+        if (_statusRank(qStatus) > _statusRank(merged['status'].toString())) {
+          merged['status'] = qStatus;
+        }
+      } else if (isToday) {
+        standalone.add({
+          ...q,
+          'queue_id': q['id']?.toString(),
+          'token_number': token,
+          'status': qStatus,
+        });
+      }
+    }
+
+    final mergedList = <Map<String, dynamic>>[
+      ...byApptId.values,
+      ...standalone,
+    ];
+
+    // Enrich missing patient & doctor names
+    final idsToFetch = <String>{};
+    for (final item in mergedList) {
+      final pName = (item['patient_name'] ?? '').toString().trim();
+      final dName = (item['doctor_name'] ?? '').toString().trim();
+      final pid = item['patient_id']?.toString() ?? '';
+      final did = item['doctor_id']?.toString() ?? '';
+      if (pName.isEmpty && pid.isNotEmpty) idsToFetch.add(pid);
+      if (dName.isEmpty && did.isNotEmpty) idsToFetch.add(did);
+    }
+
+    if (idsToFetch.isNotEmpty) {
+      try {
+        final profiles = await client
+            .from('profiles')
+            .select('id, full_name')
+            .inFilter('id', idsToFetch.toList());
+        final nameMap = <String, String>{};
+        for (final p in profiles) {
+          final id = p['id']?.toString() ?? '';
+          final name = p['full_name']?.toString().trim() ?? '';
+          if (id.isNotEmpty && name.isNotEmpty) nameMap[id] = name;
+        }
+        for (final item in mergedList) {
+          final pid = item['patient_id']?.toString() ?? '';
+          final did = item['doctor_id']?.toString() ?? '';
+          if ((item['patient_name'] ?? '').toString().trim().isEmpty &&
+              nameMap.containsKey(pid)) {
+            item['patient_name'] = nameMap[pid];
+          }
+          if ((item['doctor_name'] ?? '').toString().trim().isEmpty &&
+              nameMap.containsKey(did)) {
+            item['doctor_name'] = nameMap[did];
+          }
+        }
+      } catch (_) {}
+    }
+
+    mergedList.sort((a, b) {
+      final ta = (a['token_number'] as num?)?.toInt() ?? 0;
+      final tb = (b['token_number'] as num?)?.toInt() ?? 0;
+      return ta.compareTo(tb);
+    });
+    return mergedList;
+  }
+
+  static String _normalizeStatus(String raw) {
+    final s = raw.trim().toLowerCase();
+    if (s == 'waiting' || s == 'checked_in') return 'checked_in';
+    if (s == 'called') return 'called';
+    if (s == 'in_consultation') return 'in_consultation';
+    if (s == 'completed') return 'completed';
+    if (s == 'no_show') return 'no_show';
+    if (s == 'cancelled') return 'cancelled';
+    return s;
+  }
+
+  static int _statusRank(String s) {
+    switch (s) {
+      case 'checked_in':
+        return 1;
+      case 'called':
+        return 2;
+      case 'in_consultation':
+        return 3;
+      case 'completed':
+      case 'no_show':
+      case 'cancelled':
+        return 4;
+      default:
+        return 0;
+    }
+  }
+
+  /// Update queue status: WAITING -> CALLED -> IN_CONSULTATION -> COMPLETED (syncing appointment when present)
+  Future<void> updateStatus(
+    String id,
+    String status, {
+    String? queueId,
+    String? appointmentId,
+  }) async {
     final upper = status.toUpperCase();
+    final lower = status.toLowerCase();
     final updates = <String, dynamic>{
       'status': upper,
     };
@@ -139,7 +307,35 @@ class QueueRepository {
       updates['consultation_end'] = DateTime.now().toIso8601String();
     }
 
-    await client.from('careflow_queue').update(updates).eq('id', id);
+    final targetQueueId = queueId ?? id;
+    try {
+      await client.from('careflow_queue').update(updates).eq('id', targetQueueId);
+    } catch (_) {}
+
+    final resolvedApptId = appointmentId ?? (queueId == null ? id : null);
+    if (resolvedApptId != null && resolvedApptId.isNotEmpty) {
+      final apptStatus = lower == 'waiting' ? 'checked_in' : lower;
+      final apptUpdates = <String, dynamic>{'status': apptStatus};
+      if (apptStatus == 'in_consultation') {
+        apptUpdates['consultation_started_at'] =
+            DateTime.now().toUtc().toIso8601String();
+      } else if (apptStatus == 'completed') {
+        apptUpdates['consultation_completed_at'] =
+            DateTime.now().toUtc().toIso8601String();
+      }
+      try {
+        await client
+            .from('careflow_appointments')
+            .update(apptUpdates)
+            .eq('id', resolvedApptId);
+      } catch (_) {}
+      try {
+        await client
+            .from('careflow_queue')
+            .update(updates)
+            .eq('appointment_id', resolvedApptId);
+      } catch (_) {}
+    }
   }
 
   /// Clinic-level race-safe "Call Next Patient" backed by `careflow_call_next_patient` RPC (`FOR UPDATE SKIP LOCKED`).

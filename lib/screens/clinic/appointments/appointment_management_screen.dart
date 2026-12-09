@@ -6,10 +6,16 @@ import '../../../repositories/appointment_repository.dart';
 import '../../../repositories/clinic_repository.dart';
 
 class AppointmentManagementScreen extends StatefulWidget {
-  const AppointmentManagementScreen({super.key});
+  final String title;
+
+  const AppointmentManagementScreen({
+    super.key,
+    this.title = 'Clinic Appointments',
+  });
 
   @override
-  State<AppointmentManagementScreen> createState() => _AppointmentManagementScreenState();
+  State<AppointmentManagementScreen> createState() =>
+      _AppointmentManagementScreenState();
 }
 
 class _AppointmentManagementScreenState extends State<AppointmentManagementScreen>
@@ -156,7 +162,7 @@ class _AppointmentManagementScreenState extends State<AppointmentManagementScree
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
-        title: const Text('Clinic Appointments'),
+        title: Text(widget.title),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),

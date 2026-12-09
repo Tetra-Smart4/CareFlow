@@ -932,6 +932,11 @@ class AppRouter {
       (_) => const clinic_ui.AdminProfileScreen(),
     ),
 
+    '/clinic/info': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AdminProfileScreen(),
+    ),
+
     '/clinic/quick-actions': _guarded(
       _clinicRoles,
       (_) => const clinic_ui.AdminQuickActionsScreen(),

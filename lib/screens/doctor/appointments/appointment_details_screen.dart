@@ -90,7 +90,7 @@ class DoctorAppointmentDetailsScreen extends StatelessWidget {
               );
             },
             icon: const Icon(Icons.medical_services_outlined),
-            label: const Text('Start Consultation'),
+            label: const Text('Treat Now'),
           ),
         ],
       ),

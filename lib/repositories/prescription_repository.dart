@@ -18,7 +18,38 @@ class PrescriptionRepository {
     final result = orderBy == null
         ? await query.order('created_at', ascending: false)
         : await query.order(orderBy);
-    return List<Map<String, dynamic>>.from(result);
+    final rows = List<Map<String, dynamic>>.from(result);
+    if (rows.isEmpty) return rows;
+
+    try {
+      final docIds = rows
+          .map((r) => r['doctor_id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+      if (docIds.isEmpty) return rows;
+
+      final profs = await client
+          .from('profiles')
+          .select('id, full_name')
+          .inFilter('id', docIds);
+      final docNames = <String, String>{};
+      for (final p in List<Map<String, dynamic>>.from(profs)) {
+        docNames[p['id'].toString()] = (p['full_name'] ?? '').toString().trim();
+      }
+
+      return rows.map((r) {
+        final dName = docNames[r['doctor_id']?.toString() ?? ''] ?? '';
+        return {
+          ...r,
+          if ((r['doctor_name'] ?? '').toString().trim().isEmpty &&
+              dName.isNotEmpty)
+            'doctor_name': dName,
+        };
+      }).toList();
+    } catch (_) {
+      return rows;
+    }
   }
 
   Future<Map<String, dynamic>> create(Map<String, dynamic> values) async {

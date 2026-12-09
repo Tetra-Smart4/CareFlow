@@ -31,7 +31,75 @@ class AppointmentRepository {
         .order('appointment_date', ascending: true)
         .order('appointment_time', ascending: true);
 
-    return List<Map<String, dynamic>>.from(data);
+    final appointments = List<Map<String, dynamic>>.from(data);
+    if (appointments.isEmpty) return appointments;
+
+    try {
+      final patientIds = appointments
+          .map((a) => a['patient_id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+      final doctorIds = appointments
+          .map((a) => a['doctor_id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+      final clinicIds = appointments
+          .map((a) => a['clinic_id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toSet()
+          .toList();
+
+      final profileIds = {...patientIds, ...doctorIds}.toList();
+      final profileById = <String, Map<String, dynamic>>{};
+      if (profileIds.isNotEmpty) {
+        final profRows = await client
+            .from('profiles')
+            .select('id, full_name, phone, email, gender, date_of_birth')
+            .inFilter('id', profileIds);
+        for (final p in List<Map<String, dynamic>>.from(profRows)) {
+          profileById[p['id'].toString()] = p;
+        }
+      }
+
+      final clinicById = <String, Map<String, dynamic>>{};
+      if (clinicIds.isNotEmpty) {
+        final clinicRows = await client
+            .from('clinics')
+            .select('id, name, city')
+            .inFilter('id', clinicIds);
+        for (final c in List<Map<String, dynamic>>.from(clinicRows)) {
+          clinicById[c['id'].toString()] = c;
+        }
+      }
+
+      return appointments.map((a) {
+        final pid = a['patient_id']?.toString() ?? '';
+        final did = a['doctor_id']?.toString() ?? '';
+        final cid = a['clinic_id']?.toString() ?? '';
+        final p = profileById[pid];
+        final d = profileById[did];
+        final c = clinicById[cid];
+        return {
+          ...a,
+          if ((a['patient_name'] ?? '').toString().trim().isEmpty &&
+              p?['full_name'] != null)
+            'patient_name': p!['full_name'].toString(),
+          if (p?['phone'] != null) 'patient_phone': p!['phone'].toString(),
+          if (p?['email'] != null) 'patient_email': p!['email'].toString(),
+          if ((a['doctor_name'] ?? '').toString().trim().isEmpty &&
+              d?['full_name'] != null)
+            'doctor_name': d!['full_name'].toString(),
+          if ((a['clinic_name'] ?? '').toString().trim().isEmpty &&
+              c?['name'] != null)
+            'clinic_name': c!['name'].toString(),
+          if (c?['city'] != null) 'clinic_city': c!['city'].toString(),
+        };
+      }).toList();
+    } catch (_) {
+      return appointments;
+    }
   }
 
   /// Loads real available time slots for [doctorId] on [date] via `careflow_get_available_slots`.

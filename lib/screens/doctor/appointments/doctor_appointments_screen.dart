@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../repositories/appointment_repository.dart';
+import '../patients/doctor_patient_action_helper.dart';
 
 class DoctorAppointmentsScreen extends StatefulWidget {
   const DoctorAppointmentsScreen({super.key});
@@ -23,18 +24,23 @@ class _DoctorAppointmentsScreenState extends State<DoctorAppointmentsScreen> {
 
   Future<void> _fetch() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {}
     if (user != null) {
-      final data = await _repo.list(doctorId: user.id);
-      if (mounted) {
-        setState(() {
-          _appointments = data;
-          _loading = false;
-        });
-      }
-    } else {
-      if (mounted) setState(() => _loading = false);
+      try {
+        final data = await _repo.list(doctorId: user.id);
+        if (mounted) {
+          setState(() {
+            _appointments = data;
+            _loading = false;
+          });
+        }
+        return;
+      } catch (_) {}
     }
+    if (mounted) setState(() => _loading = false);
   }
 
   @override
@@ -52,14 +58,17 @@ class _DoctorAppointmentsScreenState extends State<DoctorAppointmentsScreen> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _appointments.isEmpty
-              ? Center(
+              ? const Center(
                   child: Padding(
-                    padding: const EdgeInsets.all(24),
+                    padding: EdgeInsets.all(24),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      children: const [
-                        Icon(Icons.calendar_today_outlined,
-                            size: 56, color: Colors.grey),
+                      children: [
+                        Icon(
+                          Icons.calendar_today_outlined,
+                          size: 56,
+                          color: Colors.grey,
+                        ),
                         SizedBox(height: 16),
                         Text(
                           'No Appointments Scheduled',
@@ -70,7 +79,7 @@ class _DoctorAppointmentsScreenState extends State<DoctorAppointmentsScreen> {
                         ),
                         SizedBox(height: 8),
                         Text(
-                          'Appointments booked by patients will appear here for today.',
+                          'Appointments booked by patients will appear here.',
                           style: TextStyle(color: Colors.grey),
                           textAlign: TextAlign.center,
                         ),
@@ -86,8 +95,10 @@ class _DoctorAppointmentsScreenState extends State<DoctorAppointmentsScreen> {
                     final patientName = a['patient_name'] ??
                         a['patient']?['full_name'] ??
                         'Patient';
+                    final date = a['appointment_date'] ?? a['date'] ?? '';
                     final time = a['appointment_time'] ?? a['time'] ?? '';
-                    final reason = a['reason'] ?? a['chief_complaint'] ?? 'Consultation';
+                    final reason =
+                        a['reason'] ?? a['chief_complaint'] ?? 'Consultation';
                     final status = (a['status'] ?? 'Scheduled').toString();
 
                     return Card(
@@ -96,15 +107,21 @@ class _DoctorAppointmentsScreenState extends State<DoctorAppointmentsScreen> {
                           child: Icon(Icons.person),
                         ),
                         title: Text(
-                          patientName,
+                          patientName.toString(),
                           style: const TextStyle(fontWeight: FontWeight.w700),
                         ),
-                        subtitle: Text('$time • $reason'),
+                        subtitle: Text(
+                          [
+                            if (date.toString().isNotEmpty) date,
+                            if (time.toString().isNotEmpty) time,
+                            reason,
+                          ].join(' • '),
+                        ),
                         trailing: Chip(label: Text(status)),
-                        onTap: () => Navigator.pushNamed(
-                          context,
-                          '/doctor/appointments/detail',
-                          arguments: a,
+                        onTap: () => showDoctorPatientClinicalSheet(
+                          context: context,
+                          patientOrAppt: a,
+                          onUpdated: _fetch,
                         ),
                       ),
                     );

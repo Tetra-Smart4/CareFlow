@@ -1,287 +1,338 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:careflow/core/theme/app_colors.dart';
-import 'package:careflow/widgets/common/module_card.dart';
-import 'package:careflow/widgets/medicine/medicine_search_bar_card.dart';
-
-IconData iconFor(String name) {
-  const map = <String, IconData>{
-    'search': Icons.search,
-    'calendar': Icons.calendar_month,
-    'queue': Icons.people_alt_outlined,
-    'records': Icons.folder_open,
-    'prescription': Icons.receipt_long,
-    'medication': Icons.medication_outlined,
-    'health': Icons.insights,
-    'followup': Icons.event_repeat,
-    'notification': Icons.notifications_none,
-    'emergency': Icons.emergency,
-    'profile': Icons.person_outline,
-    'appointments': Icons.calendar_today,
-    'patients': Icons.person_search,
-    'consultation': Icons.medical_information,
-    'history': Icons.history,
-    'adherence': Icons.fact_check,
-    'settings': Icons.settings,
-    'quick': Icons.flash_on,
-    'doctors': Icons.medical_services,
-    'checkin': Icons.how_to_reg,
-    'reports': Icons.description,
-    'users': Icons.manage_accounts,
-    'menu': Icons.menu,
-    'more': Icons.more_horiz,
-  };
-  return map[name] ?? Icons.medical_services_outlined;
-}
+import 'package:careflow/core/theme/color_tokens.dart';
+import 'package:careflow/repositories/appointment_repository.dart';
+import 'package:careflow/services/realtime_service.dart';
+import 'package:careflow/widgets/common/careflow_brand_title.dart';
+import '../patients/doctor_patient_action_helper.dart';
+import '../patients/patient_list_screen.dart';
+import '../profile/doctor_profile_screen.dart';
 
 class DoctorDashboard extends StatefulWidget {
-  const DoctorDashboard({super.key});
+  final int initialIndex;
+
+  const DoctorDashboard({super.key, this.initialIndex = 0});
+
   @override
   State<DoctorDashboard> createState() => _DoctorDashboardState();
 }
 
 class _DoctorDashboardState extends State<DoctorDashboard> {
-  int selected = 0;
-  String _doctorName = 'Doctor';
-  String _specialization = '';
-  String _qualification = '';
-  String _doctorCode = '';
-  String _affiliatedClinics = '';
-  int _todayAppointmentsCount = 0;
-  int _completedCount = 0;
-  int _followupsCount = 0;
+  late int _selectedIndex;
 
   @override
   void initState() {
     super.initState();
-    _loadDoctorData();
+    _selectedIndex = widget.initialIndex.clamp(0, 2);
   }
 
-  Future<void> _loadDoctorData() async {
-    try {
-      final client = Supabase.instance.client;
-      final user = client.auth.currentUser;
-      if (user != null) {
-        try {
-          final profile = await client
-              .from('profiles')
-              .select('full_name, qualification')
-              .eq('id', user.id)
-              .maybeSingle();
-          if (profile != null && profile['full_name'] != null) {
-            final name = profile['full_name'].toString().trim();
-            if (name.isNotEmpty) {
-              _doctorName = name.toLowerCase().startsWith('dr.') ? name : 'Dr. $name';
-            }
-            _qualification = (profile['qualification'] ?? '').toString().trim();
-          } else {
-            final meta = user.userMetadata ?? {};
-            final metaName = meta['full_name'] ?? meta['name'];
-            if (metaName is String && metaName.trim().isNotEmpty) {
-              _doctorName = metaName.toLowerCase().startsWith('dr.') ? metaName : 'Dr. $metaName';
-            }
-          }
-        } catch (_) {}
-
-        try {
-          final docRow = await client
-              .from('doctors')
-              .select('doctor_id, specialization, qualification')
-              .eq('id', user.id)
-              .maybeSingle();
-          if (docRow != null) {
-            _doctorCode = (docRow['doctor_id'] ?? '').toString().trim();
-            _specialization = (docRow['specialization'] ?? '').toString().trim();
-            final q = (docRow['qualification'] ?? '').toString().trim();
-            if (q.isNotEmpty) _qualification = q;
-          }
-        } catch (_) {}
-
-        try {
-          final assocRows = await client
-              .from('clinic_doctors')
-              .select('clinic_id')
-              .eq('doctor_id', user.id)
-              .eq('active', true);
-          final clinicIds = (assocRows as List)
-              .map((e) => e['clinic_id']?.toString() ?? '')
-              .where((id) => id.isNotEmpty)
-              .toSet()
-              .toList();
-          if (clinicIds.isNotEmpty) {
-            final clinics = await client
-                .from('clinics')
-                .select('name, city')
-                .inFilter('id', clinicIds);
-            final names = (clinics as List)
-                .map((c) {
-                  final n = (c['name'] ?? '').toString().trim();
-                  final city = (c['city'] ?? '').toString().trim();
-                  return city.isNotEmpty ? '$n ($city)' : n;
-                })
-                .where((s) => s.isNotEmpty)
-                .toList();
-            _affiliatedClinics = names.join(' • ');
-          }
-        } catch (_) {}
-
-        final todayStr = DateTime.now().toIso8601String().split('T')[0];
-
-        try {
-          final todayAppts = await client
-              .from('careflow_appointments')
-              .select('id')
-              .eq('doctor_id', user.id)
-              .eq('appointment_date', todayStr);
-          _todayAppointmentsCount = (todayAppts as List).length;
-        } catch (_) {}
-
-        try {
-          final completedAppts = await client
-              .from('careflow_appointments')
-              .select('id')
-              .eq('doctor_id', user.id)
-              .eq('status', 'completed');
-          _completedCount = (completedAppts as List).length;
-        } catch (_) {}
-
-        try {
-          final followups = await client
-              .from('careflow_followups')
-              .select('id')
-              .eq('doctor_id', user.id);
-          _followupsCount = (followups as List).length;
-        } catch (_) {}
-      }
-    } catch (_) {
-    } finally {
-      if (mounted) {
-        setState(() {});
-      }
-    }
-  }
-
-  void nav(int i) {
-    if (i == 0) {
-      setState(() => selected = 0);
-      return;
-    }
-    final routes = [
-      '/doctor/dashboard',
-      '/doctor/appointments',
-      '/doctor/patients',
-      '/doctor/notifications',
-      '/doctor/profile',
-    ];
-    Navigator.pushReplacementNamed(context, routes[i]);
+  void _onTabSelected(int index) {
+    setState(() => _selectedIndex = index.clamp(0, 2));
   }
 
   @override
   Widget build(BuildContext context) {
-    final modules = <Map<String, String>>[
-      {
-        'title': "Today's Appointments",
-        'subtitle': 'Manage your day',
-        'icon': 'appointments',
-        'route': '/doctor/appointments',
-      },
-      {
-        'title': 'Patient Queue',
-        'subtitle': 'Next patients',
-        'icon': 'queue',
-        'route': '/doctor/queue',
-      },
-      {
-        'title': 'Patients',
-        'subtitle': 'Search records',
-        'icon': 'patients',
-        'route': '/doctor/patients',
-      },
-      {
-        'title': 'New Consultation',
-        'subtitle': 'Record visit',
-        'icon': 'consultation',
-        'route': '/doctor/consultation',
-      },
-      {
-        'title': 'Medical History',
-        'subtitle': 'Past visits',
-        'icon': 'history',
-        'route': '/doctor/medical-history',
-      },
-      {
-        'title': 'Prescriptions',
-        'subtitle': 'Prescription history',
-        'icon': 'prescription',
-        'route': '/doctor/prescriptions',
-      },
-      {
-        'title': 'Medication Adherence',
-        'subtitle': 'Patient adherence',
-        'icon': 'adherence',
-        'route': '/doctor/medication-adherence',
-      },
-      {
-        'title': 'Follow-ups',
-        'subtitle': 'Schedule reviews',
-        'icon': 'followup',
-        'route': '/doctor/followups',
-      },
-      {
-        'title': 'Calendar',
-        'subtitle': 'Availability',
-        'icon': 'calendar',
-        'route': '/doctor/calendar',
-      },
-      {
-        'title': 'Notifications',
-        'subtitle': 'Alerts',
-        'icon': 'notification',
-        'route': '/doctor/notifications',
-      },
-      {
-        'title': 'Profile & Settings',
-        'subtitle': 'Account settings',
-        'icon': 'settings',
-        'route': '/doctor/profile',
-      },
-      {
-        'title': 'Quick Actions',
-        'subtitle': 'Common actions',
-        'icon': 'quick',
-        'route': '/doctor/quick-actions',
-      },
-    ];
     return Scaffold(
+      body: IndexedStack(
+        index: _selectedIndex,
+        children: [
+          DoctorHomeTab(onTabSelected: _onTabSelected),
+          const PatientListScreen(),
+          const DoctorProfileScreen(),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selectedIndex,
+        onDestinationSelected: _onTabSelected,
+        backgroundColor: Colors.white,
+        indicatorColor: ColorTokens.lightBlue,
+        elevation: 3,
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.home_outlined),
+            selectedIcon: Icon(Icons.home_rounded, color: ColorTokens.primaryBlue),
+            label: 'Home',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.people_outline_rounded),
+            selectedIcon: Icon(Icons.people_rounded, color: ColorTokens.primaryBlue),
+            label: 'Patients',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.person_outline_rounded),
+            selectedIcon: Icon(Icons.person_rounded, color: ColorTokens.primaryBlue),
+            label: 'Profile',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Clean Doctor Home Tab:
+/// - Header greeting (`"Hello, Dr. <Name>"`) + Notifications & Profile icons
+/// - No Medicine Intelligence, Today's Highlights, Amount Gained, or Quick Actions clutter
+/// - Today's Summary Cards (Today's Appointments, Completed, Follow-ups)
+/// - Live Booked Appointments List (tapping opens Clinical Sheet with "Treat Now")
+class DoctorHomeTab extends StatefulWidget {
+  final ValueChanged<int> onTabSelected;
+  final bool? initialLoadingForTesting;
+  final String? initialDoctorNameForTesting;
+  final Map<String, int>? initialCountsForTesting;
+  final List<Map<String, dynamic>>? initialAppointmentsForTesting;
+
+  const DoctorHomeTab({
+    super.key,
+    required this.onTabSelected,
+    this.initialLoadingForTesting,
+    this.initialDoctorNameForTesting,
+    this.initialCountsForTesting,
+    this.initialAppointmentsForTesting,
+  });
+
+  @override
+  State<DoctorHomeTab> createState() => _DoctorHomeTabState();
+}
+
+class _DoctorHomeTabState extends State<DoctorHomeTab> {
+  final AppointmentRepository _apptRepo = AppointmentRepository();
+  final RealtimeService _realtimeService = RealtimeService();
+
+  late bool _loading;
+  late String _doctorName;
+  String _specialization = '';
+  String _qualification = '';
+  String _affiliatedClinics = '';
+  int _todayAppointmentsCount = 0;
+  int _completedCount = 0;
+  int _followupsCount = 0;
+  List<Map<String, dynamic>> _appointments = [];
+
+  StreamSubscription? _apptSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _loading = widget.initialLoadingForTesting ?? true;
+    _doctorName = _formatGreetingName(widget.initialDoctorNameForTesting ?? '');
+    if (widget.initialCountsForTesting != null) {
+      _todayAppointmentsCount =
+          widget.initialCountsForTesting!['todayAppointments'] ?? 0;
+      _completedCount = widget.initialCountsForTesting!['completed'] ?? 0;
+      _followupsCount = widget.initialCountsForTesting!['followups'] ?? 0;
+    }
+    if (widget.initialAppointmentsForTesting != null) {
+      _appointments = List<Map<String, dynamic>>.from(
+        widget.initialAppointmentsForTesting!,
+      );
+    }
+    if (widget.initialLoadingForTesting != false) {
+      _loadDoctorData();
+    }
+  }
+
+  @override
+  void dispose() {
+    _apptSub?.cancel();
+    super.dispose();
+  }
+
+  static String _formatGreetingName(String raw) {
+    final cleaned = raw.trim();
+    if (cleaned.isEmpty) return 'Doctor';
+    final noPrefix = cleaned.replaceFirst(
+      RegExp(r'^dr\.?\s*', caseSensitive: false),
+      '',
+    );
+    return noPrefix.isEmpty ? 'Doctor' : 'Dr. $noPrefix';
+  }
+
+  Future<void> _loadDoctorData() async {
+    if (mounted) setState(() => _loading = true);
+
+    try {
+      final client = Supabase.instance.client;
+      final user = client.auth.currentUser;
+      if (user == null) {
+        if (mounted) setState(() => _loading = false);
+        return;
+      }
+
+      _subscribeRealtime(user.id);
+
+      try {
+        final profile = await client
+            .from('profiles')
+            .select('full_name, qualification')
+            .eq('id', user.id)
+            .maybeSingle();
+        if (profile != null && profile['full_name'] != null) {
+          _doctorName =
+              _formatGreetingName(profile['full_name'].toString());
+          _qualification = (profile['qualification'] ?? '').toString().trim();
+        } else {
+          final meta = user.userMetadata ?? {};
+          final metaName = meta['full_name'] ?? meta['name'];
+          if (metaName is String && metaName.trim().isNotEmpty) {
+            _doctorName = _formatGreetingName(metaName);
+          }
+        }
+      } catch (_) {}
+
+      try {
+        final docRow = await client
+            .from('doctors')
+            .select('specialization, qualification')
+            .eq('id', user.id)
+            .maybeSingle();
+        if (docRow != null) {
+          _specialization =
+              (docRow['specialization'] ?? '').toString().trim();
+          final q = (docRow['qualification'] ?? '').toString().trim();
+          if (q.isNotEmpty) _qualification = q;
+        }
+      } catch (_) {}
+
+      try {
+        final assocRows = await client
+            .from('clinic_doctors')
+            .select('clinic_id')
+            .eq('doctor_id', user.id)
+            .eq('active', true);
+        final clinicIds = (assocRows as List)
+            .map((e) => e['clinic_id']?.toString() ?? '')
+            .where((id) => id.isNotEmpty)
+            .toSet()
+            .toList();
+        if (clinicIds.isNotEmpty) {
+          final clinics = await client
+              .from('clinics')
+              .select('name, city')
+              .inFilter('id', clinicIds);
+          final names = (clinics as List)
+              .map((c) {
+                final n = (c['name'] ?? '').toString().trim();
+                final city = (c['city'] ?? '').toString().trim();
+                return city.isNotEmpty ? '$n ($city)' : n;
+              })
+              .where((s) => s.isNotEmpty)
+              .toList();
+          _affiliatedClinics = names.join(' • ');
+        }
+      } catch (_) {}
+
+      final now = DateTime.now();
+      final todayStr =
+          '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+
+      final loadedAppts = await _apptRepo
+          .list(doctorId: user.id)
+          .catchError((_) => <Map<String, dynamic>>[]);
+
+      var todayCount = 0;
+      var doneCount = 0;
+      for (final a in loadedAppts) {
+        final st = (a['status'] ?? '').toString().toLowerCase();
+        final date = (a['appointment_date'] ?? '').toString();
+        if (date == todayStr && st != 'cancelled' && st != 'rejected') {
+          todayCount++;
+        }
+        if (st == 'completed' || st == 'visited') {
+          doneCount++;
+        }
+      }
+
+      var followupsCount = 0;
+      try {
+        final fRows = await client
+            .from('careflow_followups')
+            .select('id')
+            .eq('doctor_id', user.id);
+        followupsCount = (fRows as List).length;
+      } catch (_) {}
+
+      loadedAppts.sort((a, b) {
+        final stA = (a['status'] ?? '').toString().toLowerCase();
+        final stB = (b['status'] ?? '').toString().toLowerCase();
+        final rankA = _apptSortRank(stA, (a['appointment_date'] ?? '').toString(), todayStr);
+        final rankB = _apptSortRank(stB, (b['appointment_date'] ?? '').toString(), todayStr);
+        if (rankA != rankB) return rankA.compareTo(rankB);
+        return (a['appointment_date'] ?? '')
+            .toString()
+            .compareTo((b['appointment_date'] ?? '').toString());
+      });
+
+      if (mounted) {
+        setState(() {
+          _appointments = loadedAppts;
+          _todayAppointmentsCount = todayCount;
+          _completedCount = doneCount;
+          _followupsCount = followupsCount;
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _subscribeRealtime(String doctorId) {
+    try {
+      _apptSub ??=
+          _realtimeService.watchDoctorAppointments(doctorId).listen((_) {
+        if (mounted) _loadDoctorData();
+      });
+    } catch (_) {}
+  }
+
+  int _apptSortRank(String status, String dateStr, String todayStr) {
+    if (status == 'in_consultation' || status == 'checked_in' || status == 'waiting') {
+      return 0;
+    }
+    if (dateStr == todayStr && status != 'completed' && status != 'cancelled') {
+      return 1;
+    }
+    if (status == 'confirmed' || status == 'scheduled') return 2;
+    if (status == 'completed' || status == 'visited') return 3;
+    return 4;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final activeAppointments = _appointments
+        .where((a) {
+          final st = (a['status'] ?? '').toString().toLowerCase();
+          return st != 'cancelled' && st != 'rejected';
+        })
+        .toList();
+
+    return Scaffold(
+      backgroundColor: ColorTokens.background,
       appBar: AppBar(
-        title: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.asset(
-                'assets/images/careflow_logo.png',
-                height: 36,
-                fit: BoxFit.contain,
-              ),
-            ),
-            const SizedBox(width: 8),
-            const Text('CareFlow'),
-          ],
-        ),
+        title: const CareFlowBrandTitle(),
         actions: [
           IconButton(
+            key: const Key('doctor_home_notifications_btn'),
+            tooltip: 'Notifications',
             onPressed: () =>
                 Navigator.pushNamed(context, '/doctor/notifications'),
-            icon: const Icon(Icons.notifications_none, size: 22),
+            icon: const Icon(Icons.notifications_none_rounded, size: 23),
           ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(20),
-              onTap: () => Navigator.pushNamed(context, '/doctor/profile'),
-              child: const CircleAvatar(
-                child: Icon(Icons.person_outline, size: 22),
+            child: IconButton(
+              key: const Key('doctor_home_profile_btn'),
+              tooltip: 'Profile',
+              onPressed: () => widget.onTabSelected(2),
+              icon: const CircleAvatar(
+                radius: 15,
+                backgroundColor: ColorTokens.lightBlue,
+                child: Icon(
+                  Icons.person_outline_rounded,
+                  size: 19,
+                  color: ColorTokens.primaryBlue,
+                ),
               ),
             ),
           ),
@@ -294,225 +345,438 @@ class _DoctorDashboardState extends State<DoctorDashboard> {
             child: RefreshIndicator(
               onRefresh: _loadDoctorData,
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-          children: [
-            const Text(
-              'Good morning,',
-              style: TextStyle(fontSize: 13, color: AppColors.muted),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              _doctorName,
-              style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900),
-            ),
-            const SizedBox(height: 4),
-            if (_specialization.isNotEmpty || _qualification.isNotEmpty || _affiliatedClinics.isNotEmpty) ...[
-              Text(
-                [
-                  if (_specialization.isNotEmpty) _specialization,
-                  if (_qualification.isNotEmpty) _qualification,
-                  if (_doctorCode.isNotEmpty) _doctorCode,
-                ].join(' • '),
-                style: const TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.primary,
-                ),
-              ),
-              if (_affiliatedClinics.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  'Clinic: $_affiliatedClinics',
-                  style: const TextStyle(fontSize: 12.5, color: AppColors.muted),
-                ),
-              ],
-            ] else
-              const Text(
-                'Connected care, organized for today.',
-                style: TextStyle(color: AppColors.muted),
-              ),
-            const SizedBox(height: 16),
-            const MedicineSearchBarCard(role: MedicineCardRole.doctor),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => Navigator.pushNamed(context, '/doctor/appointments'),
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _todayAppointmentsCount.toString(),
-                              style: const TextStyle(
-                                fontSize: 21,
-                                fontWeight: FontWeight.w800,
-                                color: AppColors.primary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              "Today's Appointments",
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: AppColors.muted,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+                children: [
+                  // Personal Doctor Greeting Header
+                  Text(
+                    'Hello, $_doctorName',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w900,
+                      color: ColorTokens.navy,
                     ),
                   ),
-                ),
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => Navigator.pushNamed(context, '/doctor/consultation'),
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _completedCount.toString(),
-                              style: const TextStyle(
-                                fontSize: 21,
-                                fontWeight: FontWeight.w800,
-                                color: AppColors.primary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              'Completed',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: AppColors.muted,
-                              ),
-                            ),
-                          ],
+                  const SizedBox(height: 4),
+                  if (_specialization.isNotEmpty ||
+                      _qualification.isNotEmpty ||
+                      _affiliatedClinics.isNotEmpty) ...[
+                    if (_specialization.isNotEmpty || _qualification.isNotEmpty)
+                      Text(
+                        [
+                          if (_specialization.isNotEmpty) _specialization,
+                          if (_qualification.isNotEmpty) _qualification,
+                        ].join(' • '),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: ColorTokens.primaryBlue,
                         ),
                       ),
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () => Navigator.pushNamed(context, '/doctor/followups'),
-                    child: Card(
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _followupsCount.toString(),
-                              style: const TextStyle(
-                                fontSize: 21,
-                                fontWeight: FontWeight.w800,
-                                color: AppColors.primary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            const Text(
-                              'Follow-ups',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: AppColors.muted,
-                              ),
-                            ),
-                          ],
+                    if (_affiliatedClinics.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        _affiliatedClinics,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: ColorTokens.textSecondary,
                         ),
                       ),
+                    ],
+                  ] else
+                    const Text(
+                      'Ready for today\'s consultations.',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: ColorTokens.textSecondary,
+                      ),
                     ),
+                  const SizedBox(height: 16),
+
+                  // Today's Summary Cards (Appointments, Completed, Follow-ups)
+                  Row(
+                    children: [
+                      _SummaryMetricCard(
+                        value: '$_todayAppointmentsCount',
+                        label: "Today's Appointments",
+                        color: ColorTokens.primaryBlue,
+                        bgTint: ColorTokens.lightBlue,
+                        onTap: () =>
+                            Navigator.pushNamed(context, '/doctor/appointments'),
+                      ),
+                      const SizedBox(width: 8),
+                      _SummaryMetricCard(
+                        value: '$_completedCount',
+                        label: 'Completed',
+                        color: ColorTokens.careGreen,
+                        bgTint: ColorTokens.lightGreen,
+                        onTap: () => widget.onTabSelected(1),
+                      ),
+                      const SizedBox(width: 8),
+                      _SummaryMetricCard(
+                        value: '$_followupsCount',
+                        label: 'Follow-ups',
+                        color: ColorTokens.warning,
+                        bgTint: ColorTokens.lightWarning,
+                        onTap: () =>
+                            Navigator.pushNamed(context, '/doctor/followups'),
+                      ),
+                    ],
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            const Text(
-              'Quick Access',
-              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 10),
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final w = constraints.maxWidth;
-                final cols = w < 340 ? 2 : (w >= 680 ? 4 : 3);
-                final aspect = w < 340 ? 1.1 : (w >= 680 ? 1.08 : 0.86);
-                return GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: cols,
-                    crossAxisSpacing: 9,
-                    mainAxisSpacing: 9,
-                    childAspectRatio: aspect,
+                  const SizedBox(height: 20),
+
+                  // Booked Appointments List Header
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Appointments',
+                        style: TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w800,
+                          color: ColorTokens.darkNavy,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            Navigator.pushNamed(context, '/doctor/appointments'),
+                        child: const Text('See All'),
+                      ),
+                    ],
                   ),
-                  itemCount: modules.length,
-                  itemBuilder: (context, i) => ModuleCard(
-                    icon: iconFor(modules[i]['icon']!),
-                    title: modules[i]['title']!,
-                    subtitle: modules[i]['subtitle']!,
-                    onTap: () => Navigator.pushNamed(context, modules[i]['route']!),
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 18),
-            Card(
-              child: ListTile(
-                onTap: () => Navigator.pushNamed(context, '/doctor/queue'),
-                leading: const CircleAvatar(child: Icon(Icons.auto_awesome, size: 22)),
-                title: const Text(
-                  "Today's highlight",
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: const Text(
-                  'Start the next consultation and keep the queue moving.',
-                ),
-                trailing: const Icon(Icons.chevron_right),
+                  const SizedBox(height: 8),
+
+                  if (_loading)
+                    const Center(
+                      child: Padding(
+                        padding: EdgeInsets.symmetric(vertical: 36),
+                        child: CircularProgressIndicator(),
+                      ),
+                    )
+                  else if (activeAppointments.isEmpty)
+                    Container(
+                      padding: const EdgeInsets.all(24),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: ColorTokens.border),
+                      ),
+                      child: Column(
+                        children: [
+                          const Icon(
+                            Icons.calendar_today_outlined,
+                            size: 42,
+                            color: ColorTokens.muted,
+                          ),
+                          const SizedBox(height: 10),
+                          const Text(
+                            'No Booked Appointments Yet',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w800,
+                              color: ColorTokens.darkNavy,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Patient bookings will appear here immediately with symptoms and Treat Now actions.',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: ColorTokens.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          OutlinedButton.icon(
+                            onPressed: () => widget.onTabSelected(1),
+                            icon: const Icon(Icons.people_outline_rounded, size: 18),
+                            label: const Text('Go to Patients Tab'),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    ...activeAppointments.map((a) {
+                      final pid = (a['patient_id'] ?? a['id'] ?? '').toString();
+                      final patientName = (a['patient_name'] ??
+                              a['patient']?['full_name'] ??
+                              'Patient')
+                          .toString();
+                      final dateStr =
+                          (a['appointment_date'] ?? a['date'] ?? '').toString();
+                      final timeStr =
+                          (a['appointment_time'] ?? a['time'] ?? '').toString();
+                      final clinicName = (a['clinic_name'] ?? '').toString();
+                      final reason = (a['reason'] ??
+                              a['chief_complaint'] ??
+                              a['symptoms'] ??
+                              '')
+                          .toString()
+                          .trim();
+                      final status =
+                          (a['status'] ?? 'confirmed').toString().toLowerCase();
+                      final badge = _homeStatusStyle(status);
+
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 10),
+                        elevation: 0,
+                        color: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                          side: const BorderSide(color: ColorTokens.border),
+                        ),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(16),
+                          onTap: () => showDoctorPatientClinicalSheet(
+                            context: context,
+                            patientOrAppt: a,
+                            onUpdated: _loadDoctorData,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 20,
+                                      backgroundColor: ColorTokens.lightBlue,
+                                      child: Text(
+                                        patientName.isNotEmpty
+                                            ? patientName[0].toUpperCase()
+                                            : 'P',
+                                        style: const TextStyle(
+                                          color: ColorTokens.primaryBlue,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            patientName,
+                                            style: const TextStyle(
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w800,
+                                              color: ColorTokens.darkNavy,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            [
+                                              if (dateStr.isNotEmpty) dateStr,
+                                              if (timeStr.isNotEmpty) timeStr,
+                                              if (clinicName.isNotEmpty)
+                                                clinicName,
+                                            ].join(' • '),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: ColorTokens.textSecondary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 4,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: badge.bg,
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Text(
+                                        badge.label,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: badge.color,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: ColorTokens.background,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text(
+                                          reason.isNotEmpty
+                                              ? 'Symptoms: $reason'
+                                              : 'General Consultation',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: ColorTokens.darkNavy,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    ElevatedButton(
+                                      key: Key('home_treat_btn_$pid'),
+                                      onPressed: () =>
+                                          showDoctorPatientClinicalSheet(
+                                        context: context,
+                                        patientOrAppt: a,
+                                        onUpdated: _loadDoctorData,
+                                      ),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: ColorTokens.primaryBlue,
+                                        foregroundColor: Colors.white,
+                                        elevation: 0,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 8,
+                                        ),
+                                        minimumSize: const Size(0, 34),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius:
+                                              BorderRadius.circular(10),
+                                        ),
+                                      ),
+                                      child: const Text(
+                                        'Treat Now',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }),
+                ],
               ),
             ),
-          ],
+          ),
         ),
-            ),
-          ),
-        ),
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: selected,
-        onDestinationSelected: nav,
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            label: 'Home',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.calendar_month),
-            label: 'Appointments',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.people_outline),
-            label: 'Patients',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.notifications_none),
-            label: 'Notifications',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            label: 'Profile',
-          ),
-        ],
       ),
     );
   }
+}
+
+class _SummaryMetricCard extends StatelessWidget {
+  final String value;
+  final String label;
+  final Color color;
+  final Color bgTint;
+  final VoidCallback onTap;
+
+  const _SummaryMetricCard({
+    required this.value,
+    required this.label,
+    required this.color,
+    required this.bgTint,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Material(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(14),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: ColorTokens.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bgTint,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    value,
+                    style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w900,
+                      color: color,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: ColorTokens.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+({String label, Color color, Color bg}) _homeStatusStyle(String status) {
+  if (status == 'completed' || status == 'visited') {
+    return (
+      label: 'Completed',
+      color: ColorTokens.careGreen,
+      bg: ColorTokens.lightGreen,
+    );
+  }
+  if (status == 'in_consultation' || status == 'called') {
+    return (
+      label: 'In Consultation',
+      color: ColorTokens.primaryBlue,
+      bg: ColorTokens.lightBlue,
+    );
+  }
+  if (status == 'checked_in' || status == 'waiting') {
+    return (
+      label: 'Checked In',
+      color: ColorTokens.warning,
+      bg: ColorTokens.lightWarning,
+    );
+  }
+  return (
+    label: 'Confirmed',
+    color: ColorTokens.primaryBlue,
+    bg: ColorTokens.lightBlue,
+  );
 }

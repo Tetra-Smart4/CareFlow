@@ -134,6 +134,45 @@ class RealtimeService {
     yield* controller.stream;
   }
 
+  /// Subscribes to live appointment updates for a doctor (`careflow_appointments`).
+  Stream<List<Map<String, dynamic>>> watchDoctorAppointments(
+    String doctorId,
+  ) async* {
+    if (!SupabaseConfig.isConfigured) {
+      yield const [];
+      return;
+    }
+    final controller = StreamController<List<Map<String, dynamic>>>();
+    final channel = Supabase.instance.client.channel('doctor_appts:$doctorId');
+    _appointmentsChannel = channel;
+
+    Future<void> fetchAppointments() async {
+      try {
+        final rows = await Supabase.instance.client
+            .from('careflow_appointments')
+            .select()
+            .eq('doctor_id', doctorId)
+            .order('appointment_date', ascending: true)
+            .order('appointment_time', ascending: true);
+        if (!controller.isClosed) {
+          controller.add(List<Map<String, dynamic>>.from(rows));
+        }
+      } catch (_) {}
+    }
+
+    channel
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'careflow_appointments',
+          callback: (_) => fetchAppointments(),
+        )
+        .subscribe();
+
+    await fetchAppointments();
+    yield* controller.stream;
+  }
+
   Future<void> dispose() async {
     if (_queueChannel != null) {
       await Supabase.instance.client.removeChannel(_queueChannel!);

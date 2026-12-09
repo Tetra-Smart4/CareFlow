@@ -3,7 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/services/prescription_service.dart';
 
 class PrescriptionsScreen extends StatefulWidget {
-  const PrescriptionsScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialPrescriptionsForTesting;
+
+  const PrescriptionsScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialPrescriptionsForTesting,
+  });
 
   @override
   State<PrescriptionsScreen> createState() => _PrescriptionsScreenState();
@@ -17,15 +24,28 @@ class _PrescriptionsScreenState extends State<PrescriptionsScreen> {
   @override
   void initState() {
     super.initState();
-    _fetch();
+    if (widget.initialPrescriptionsForTesting != null) {
+      _prescriptions =
+          List<Map<String, dynamic>>.from(widget.initialPrescriptionsForTesting!);
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _fetch();
+    }
   }
 
   Future<void> _fetch() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {}
     if (user != null) {
-      final list = await _service.load(patientId: user.id);
-      if (mounted) setState(() => _prescriptions = list);
+      try {
+        final list = await _service.load(patientId: user.id);
+        if (mounted) setState(() => _prescriptions = list);
+      } catch (_) {}
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -77,10 +97,26 @@ class _PrescriptionsScreenState extends State<PrescriptionsScreen> {
                   itemBuilder: (context, index) {
                     final item = _prescriptions[index];
                     final date = item['created_at']?.toString().split('T').first ??
-                        item['date'] ??
+                        item['start_date']?.toString() ??
+                        item['date']?.toString() ??
                         '';
-                    final doctor = item['doctor_name'] ?? 'Doctor';
-                    final instructions = item['instructions'] ?? 'Follow doctor dosage';
+                    final medName = (item['medicine_name'] ?? '').toString().trim();
+                    final dosage = (item['dosage'] ?? '').toString().trim();
+                    final frequency = (item['frequency'] ?? '').toString().trim();
+                    final doctor = (item['doctor_name'] ?? '').toString().trim();
+                    final title = medName.isNotEmpty
+                        ? (dosage.isNotEmpty ? '$medName ($dosage)' : medName)
+                        : (doctor.isNotEmpty ? doctor : 'Prescription');
+                    final instructions = (item['instructions'] ?? '').toString().trim();
+                    final subtitleParts = [
+                      if (date.isNotEmpty) date,
+                      if (doctor.isNotEmpty && medName.isNotEmpty)
+                        (doctor.toLowerCase().startsWith('dr.')
+                            ? doctor
+                            : 'Dr. $doctor'),
+                      if (frequency.isNotEmpty) frequency,
+                      if (instructions.isNotEmpty) instructions else 'Follow prescribed dosage',
+                    ];
 
                     return Card(
                       margin: const EdgeInsets.only(bottom: 12),
@@ -89,10 +125,10 @@ class _PrescriptionsScreenState extends State<PrescriptionsScreen> {
                           child: Icon(Icons.receipt_long),
                         ),
                         title: Text(
-                          doctor,
+                          title,
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
-                        subtitle: Text('$date\n$instructions'),
+                        subtitle: Text(subtitleParts.join(' • ')),
                         isThreeLine: true,
                         trailing: OutlinedButton(
                           onPressed: () => Navigator.pushNamed(

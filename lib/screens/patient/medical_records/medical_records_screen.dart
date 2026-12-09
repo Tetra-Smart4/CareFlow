@@ -6,11 +6,21 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../repositories/encounter_repository.dart';
 import '../../../repositories/medical_record_repository.dart';
+import '../../../repositories/prescription_repository.dart';
 import '../../../services/ai_health_service.dart';
 import '../../../services/report_analysis_service.dart';
 
 class MedicalRecordsScreen extends StatefulWidget {
-  const MedicalRecordsScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialReportsForTesting;
+  final List<Map<String, dynamic>>? initialEncountersForTesting;
+
+  const MedicalRecordsScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialReportsForTesting,
+    this.initialEncountersForTesting,
+  });
 
   @override
   State<MedicalRecordsScreen> createState() => _MedicalRecordsScreenState();
@@ -20,6 +30,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     with SingleTickerProviderStateMixin {
   final MedicalRecordRepository _recordRepo = MedicalRecordRepository();
   final EncounterRepository _encounterRepo = EncounterRepository();
+  final PrescriptionRepository _rxRepo = PrescriptionRepository();
   final AiHealthService _aiService = AiHealthService();
   final ReportAnalysisService _reportService = ReportAnalysisService();
   final TextEditingController _searchCtrl = TextEditingController();
@@ -37,7 +48,17 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
-    _loadData();
+    if (widget.initialReportsForTesting != null) {
+      _reports = List<Map<String, dynamic>>.from(widget.initialReportsForTesting!);
+    }
+    if (widget.initialEncountersForTesting != null) {
+      _encounters = List<Map<String, dynamic>>.from(widget.initialEncountersForTesting!);
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _loadData();
+    }
   }
 
   @override
@@ -99,17 +120,39 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
 
   Future<void> _loadData() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
     if (user != null) {
       final results = await Future.wait([
-        _reportService.loadPatientReports(patientId: user.id),
-        _encounterRepo.list(patientId: user.id),
-        _aiService.loadLogs(patientId: user.id),
-        _recordRepo.list(patientId: user.id),
+        _reportService
+            .loadPatientReports(patientId: user.id)
+            .catchError((_) => <Map<String, dynamic>>[]),
+        _encounterRepo
+            .list(patientId: user.id)
+            .catchError((_) => <Map<String, dynamic>>[]),
+        _aiService
+            .loadLogs(patientId: user.id)
+            .catchError((_) => <Map<String, dynamic>>[]),
+        _recordRepo
+            .list(patientId: user.id)
+            .catchError((_) => <Map<String, dynamic>>[]),
+        _rxRepo
+            .list(patientId: user.id)
+            .catchError((_) => <Map<String, dynamic>>[]),
       ]);
 
+      final rxList = results[4];
       final timeline = <Map<String, dynamic>>[];
       for (final c in results[1]) {
+        final cid = c['id']?.toString() ?? '';
+        final linkedRx = rxList
+            .where((rx) => rx['consultation_id']?.toString() == cid)
+            .toList();
         timeline.add({
           ...c,
           'source': 'Doctor Consultation',
@@ -118,6 +161,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               .split('T')
               .first,
           'title': c['diagnosis'] ?? c['chief_complaint'] ?? 'Consultation',
+          if (linkedRx.isNotEmpty) 'prescriptions': linkedRx,
         });
       }
       for (final l in results[2]) {
@@ -530,23 +574,29 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
           indicatorColor: AppColors.primaryBlue,
           tabs: [
             Tab(
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.timeline_rounded, size: 17),
-                  const SizedBox(width: 6),
-                  Text('Reports (${_filteredReports.length})'),
-                ],
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.timeline_rounded, size: 17),
+                    const SizedBox(width: 6),
+                    Text('Reports (${_filteredReports.length})'),
+                  ],
+                ),
               ),
             ),
             Tab(
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.medical_information_outlined, size: 17),
-                  const SizedBox(width: 6),
-                  Text('Date History (${_filteredEncounters.length})'),
-                ],
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.medical_information_outlined, size: 17),
+                    const SizedBox(width: 6),
+                    Text('Date History (${_filteredEncounters.length})'),
+                  ],
+                ),
               ),
             ),
           ],
@@ -911,6 +961,17 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
         final title = (item['title'] ?? item['diagnosis'] ?? 'Clinical Event')
             .toString();
         final source = (item['source'] ?? 'Record').toString();
+        final doctorName = (item['doctor_name'] ?? '').toString().trim();
+        final followUpDate = (item['follow_up_date'] ?? '').toString().trim();
+        final subParts = [
+          if (date.isNotEmpty) date,
+          source,
+          if (doctorName.isNotEmpty)
+            doctorName.toLowerCase().startsWith('dr.')
+                ? doctorName
+                : 'Dr. $doctorName',
+          if (followUpDate.isNotEmpty) 'Follow-up: $followUpDate',
+        ];
 
         return Card(
           margin: const EdgeInsets.only(bottom: 10),
@@ -923,7 +984,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               ),
             ),
             title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text('$date • $source'),
+            subtitle: Text(subParts.join(' • ')),
             trailing: const Icon(Icons.chevron_right_rounded),
             onTap: () => Navigator.pushNamed(
               context,

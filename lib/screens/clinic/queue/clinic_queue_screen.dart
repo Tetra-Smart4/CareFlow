@@ -5,12 +5,23 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/clinic_repository.dart';
 import '../../../repositories/queue_repository.dart';
 import '../../../services/realtime_service.dart';
-import 'scanner_screen.dart';
+import 'qr_checkin_tab_screen.dart';
 
 class ClinicQueueScreen extends StatefulWidget {
   final String? clinicId;
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialQueueForTesting;
+  final int? initialNowServingForTesting;
+  final int? initialCurrentTokenForTesting;
 
-  const ClinicQueueScreen({super.key, this.clinicId});
+  const ClinicQueueScreen({
+    super.key,
+    this.clinicId,
+    this.initialLoadingForTesting,
+    this.initialQueueForTesting,
+    this.initialNowServingForTesting,
+    this.initialCurrentTokenForTesting,
+  });
 
   @override
   State<ClinicQueueScreen> createState() => _ClinicQueueScreenState();
@@ -21,12 +32,13 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
   final _clinicRepo = ClinicRepository();
   final _realtimeService = RealtimeService();
 
-  bool _loading = true;
+  late bool _loading;
   String? _error;
   String? _clinicId;
   int _nowServing = 0;
   int _currentToken = 0;
   List<Map<String, dynamic>> _queueList = [];
+  String _selectedFilter = 'all'; // 'all', 'waiting', 'in_consultation', 'completed'
 
   StreamSubscription? _queueSub;
   StreamSubscription? _apptSub;
@@ -34,7 +46,13 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
   @override
   void initState() {
     super.initState();
-    _initData();
+    _loading = widget.initialLoadingForTesting ?? true;
+    _queueList = widget.initialQueueForTesting ?? [];
+    _nowServing = widget.initialNowServingForTesting ?? 0;
+    _currentToken = widget.initialCurrentTokenForTesting ?? 0;
+    if (widget.initialLoadingForTesting != false) {
+      _initData();
+    }
   }
 
   @override
@@ -51,8 +69,14 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
     });
 
     try {
-      final user = Supabase.instance.client.auth.currentUser;
-      final cid = widget.clinicId ?? await _clinicRepo.getCurrentUserClinicId() ?? user?.id;
+      String? userId;
+      try {
+        userId = Supabase.instance.client.auth.currentUser?.id;
+      } catch (_) {}
+
+      final cid = widget.clinicId ??
+          (userId != null ? await _clinicRepo.getCurrentUserClinicId() : null) ??
+          userId;
       _clinicId = cid;
 
       if (cid != null) {
@@ -72,18 +96,20 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
         });
       }
 
-      setState(() => _loading = false);
+      if (mounted) setState(() => _loading = false);
     } catch (e) {
-      setState(() {
-        _loading = false;
-        _error = 'Unable to load clinic queue.';
-      });
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _error = 'Unable to load clinic queue.';
+        });
+      }
     }
   }
 
   Future<void> _fetchQueue(String cid) async {
     final counter = await _queueRepo.getCounter(cid);
-    final items = await _queueRepo.list(clinicId: cid);
+    final items = await _queueRepo.listClinicTodayQueue(cid);
 
     if (mounted) {
       setState(() {
@@ -96,7 +122,7 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
 
   Future<void> _refreshQueueOnly(String cid) async {
     try {
-      final items = await _queueRepo.list(clinicId: cid);
+      final items = await _queueRepo.listClinicTodayQueue(cid);
       final counter = await _queueRepo.getCounter(cid);
       if (mounted) {
         setState(() {
@@ -108,12 +134,25 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
     } catch (_) {}
   }
 
+  String _bucketFor(Map<String, dynamic> item) {
+    final status = (item['status'] ?? 'checked_in').toString().toLowerCase();
+    final token = (item['token_number'] ?? item['token_no'] as num?) is num
+        ? ((item['token_number'] ?? item['token_no']) as num).toInt()
+        : 0;
+    if (status == 'completed') return 'completed';
+    if (status == 'in_consultation' || (token > 0 && token == _nowServing && status != 'completed')) {
+      return 'in_consultation';
+    }
+    if (status == 'no_show' || status == 'cancelled') return 'other';
+    return 'waiting';
+  }
+
   Future<void> _handleCallNext() async {
     if (_clinicId == null) return;
     try {
       final res = await _queueRepo.callNext(_clinicId!);
       final newNow = (res['now_serving'] as num?)?.toInt();
-      if (newNow != null) {
+      if (newNow != null && mounted) {
         setState(() => _nowServing = newNow);
       }
       await _refreshQueueOnly(_clinicId!);
@@ -138,57 +177,33 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
   }
 
   Future<void> _handleScanQR() async {
-    final scannedCode = await Navigator.push<String>(
-      context,
-      MaterialPageRoute(builder: (context) => const ScannerScreen()),
+    await launchQrScannerAndCheckIn(
+      context: context,
+      clinicId: _clinicId,
+      onCheckedIn: () {
+        if (_clinicId != null) _refreshQueueOnly(_clinicId!);
+      },
     );
-    
-    if (scannedCode != null && scannedCode.isNotEmpty && _clinicId != null) {
-      setState(() => _loading = true);
-      try {
-        final res = await _queueRepo.checkIn(
-          {'qr_token': scannedCode.trim(), 'clinic_id': _clinicId},
-        );
-        if (res['success'] == true) {
-          final token = res['token_number'] ?? 'N/A';
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('Patient Checked In! Token: #$token'), backgroundColor: ColorTokens.careGreen),
-            );
-          }
-          await _refreshQueueOnly(_clinicId!);
-        } else {
-          final msg = res['message'] ?? 'Check-in failed.';
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(msg), backgroundColor: ColorTokens.error),
-            );
-          }
-        }
-      } catch (e) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Error validating QR: $e'), backgroundColor: ColorTokens.error),
-          );
-        }
-      } finally {
-        if (mounted) {
-          setState(() => _loading = false);
-        }
-      }
-    }
   }
 
-  Future<void> _updateStatus(String appointmentId, String status) async {
+  Future<void> _updateStatus(Map<String, dynamic> item, String status) async {
+    final id = item['id'].toString();
+    final queueId = item['queue_id']?.toString();
+    final apptId = item['appointment_id']?.toString();
     try {
-      await _queueRepo.updateStatus(appointmentId, status);
+      await _queueRepo.updateStatus(
+        id,
+        status,
+        queueId: queueId,
+        appointmentId: apptId,
+      );
       if (_clinicId != null) {
         await _refreshQueueOnly(_clinicId!);
       }
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Appointment marked as $status.'),
+            content: Text('Queue entry marked as ${status.replaceAll('_', ' ')}.'),
             backgroundColor: ColorTokens.primaryBlue,
           ),
         );
@@ -207,12 +222,27 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final waitingList = _queueList.where((e) => _bucketFor(e) == 'waiting').toList();
+    final inConsultList =
+        _queueList.where((e) => _bucketFor(e) == 'in_consultation').toList();
+    final completedList =
+        _queueList.where((e) => _bucketFor(e) == 'completed').toList();
+
+    final visibleList = _selectedFilter == 'waiting'
+        ? waitingList
+        : _selectedFilter == 'in_consultation'
+            ? inConsultList
+            : _selectedFilter == 'completed'
+                ? completedList
+                : _queueList.where((e) => _bucketFor(e) != 'other').toList();
+
     return Scaffold(
       backgroundColor: ColorTokens.background,
       appBar: AppBar(
-        title: const Text('Live Clinic Queue'),
+        title: const Text('Live Token Queue'),
         actions: [
           IconButton(
+            tooltip: 'Refresh',
             onPressed: () {
               if (_clinicId != null) _fetchQueue(_clinicId!);
             },
@@ -238,78 +268,141 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                     ],
                   ),
                 )
-              : RefreshIndicator(
-                  onRefresh: () async {
-                    if (_clinicId != null) await _fetchQueue(_clinicId!);
-                  },
-                  child: ListView(
-                    padding: const EdgeInsets.all(16),
-                    children: [
-                      _buildControlCard(),
-                      const SizedBox(height: 20),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            'Waiting Queue',
-                            style: TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w800,
-                              color: ColorTokens.navy,
+              : SafeArea(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 960),
+                      child: RefreshIndicator(
+                        onRefresh: () async {
+                          if (_clinicId != null) await _fetchQueue(_clinicId!);
+                        },
+                        child: ListView(
+                          padding: const EdgeInsets.all(16),
+                          children: [
+                            _buildControlCard(),
+                            const SizedBox(height: 16),
+
+                            // Today's Status Summary Pills / Filters
+                            SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  _buildFilterChip(
+                                    id: 'all',
+                                    label: 'All Today',
+                                    count: waitingList.length +
+                                        inConsultList.length +
+                                        completedList.length,
+                                    color: ColorTokens.primaryBlue,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _buildFilterChip(
+                                    id: 'waiting',
+                                    label: 'Waiting',
+                                    count: waitingList.length,
+                                    color: ColorTokens.warning,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _buildFilterChip(
+                                    id: 'in_consultation',
+                                    label: 'In Consultation',
+                                    count: inConsultList.length,
+                                    color: ColorTokens.primaryBlue,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  _buildFilterChip(
+                                    id: 'completed',
+                                    label: 'Completed',
+                                    count: completedList.length,
+                                    color: ColorTokens.careGreen,
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                          Text(
-                            '${_queueList.length} waiting',
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: ColorTokens.muted,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      if (_queueList.isEmpty)
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
-                            child: Column(
-                              children: const [
-                                Icon(
-                                  Icons.check_circle_outline_rounded,
-                                  size: 48,
-                                  color: ColorTokens.careGreen,
+                            const SizedBox(height: 14),
+
+                            if (visibleList.isEmpty)
+                              Card(
+                                elevation: 0,
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(14),
+                                  side: const BorderSide(color: ColorTokens.border),
                                 ),
-                                SizedBox(height: 12),
-                                Text(
-                                  'Queue is Clear',
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w700,
-                                    color: ColorTokens.navy,
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    vertical: 40,
+                                    horizontal: 20,
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      Icon(
+                                        Icons.check_circle_outline_rounded,
+                                        size: 48,
+                                        color: ColorTokens.careGreen,
+                                      ),
+                                      SizedBox(height: 12),
+                                      Text(
+                                        'No Queue Tokens in This View',
+                                        style: TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w700,
+                                          color: ColorTokens.navy,
+                                        ),
+                                      ),
+                                      SizedBox(height: 4),
+                                      Text(
+                                        'Checked-in patients for today will appear here with live token status.',
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(color: ColorTokens.muted),
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                SizedBox(height: 4),
-                                Text(
-                                  'No patients currently waiting in queue.',
-                                  style: TextStyle(color: ColorTokens.muted),
-                                ),
-                              ],
-                            ),
-                          ),
-                        )
-                      else
-                        ..._queueList.map(_buildQueueItem),
-                    ],
+                              )
+                            else
+                              ...visibleList.map(_buildQueueItem),
+                          ],
+                        ),
+                      ),
+                    ),
                   ),
                 ),
     );
   }
 
+  Widget _buildFilterChip({
+    required String id,
+    required String label,
+    required int count,
+    required Color color,
+  }) {
+    final selected = _selectedFilter == id;
+    return ChoiceChip(
+      selected: selected,
+      selectedColor: color.withValues(alpha: 0.16),
+      backgroundColor: Colors.white,
+      side: BorderSide(color: selected ? color : ColorTokens.border),
+      label: Text(
+        '$label ($count)',
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+          color: selected ? color : ColorTokens.darkNavy,
+        ),
+      ),
+      onSelected: (_) => setState(() => _selectedFilter = id),
+    );
+  }
+
   Widget _buildControlCard() {
     return Card(
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: ColorTokens.border),
+      ),
       child: Padding(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.all(18),
         child: Column(
           children: [
             Row(
@@ -326,7 +419,7 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                       Text(
                         _nowServing > 0 ? '#$_nowServing' : '--',
                         style: const TextStyle(
-                          fontSize: 32,
+                          fontSize: 30,
                           fontWeight: FontWeight.w900,
                           color: ColorTokens.careGreen,
                         ),
@@ -335,7 +428,7 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                   ),
                 ),
                 Container(width: 1, height: 40, color: ColorTokens.border),
-                const SizedBox(width: 20),
+                const SizedBox(width: 18),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -348,7 +441,7 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                       Text(
                         _currentToken > 0 ? '#$_currentToken' : '--',
                         style: const TextStyle(
-                          fontSize: 32,
+                          fontSize: 30,
                           fontWeight: FontWeight.w900,
                           color: ColorTokens.primaryBlue,
                         ),
@@ -359,30 +452,42 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
               ],
             ),
             const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: ElevatedButton.icon(
-                onPressed: _handleCallNext,
-                icon: const Icon(Icons.campaign_rounded),
-                label: const Text(
-                  'Call Next Patient',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: ElevatedButton.icon(
+                      onPressed: _handleCallNext,
+                      icon: const Icon(Icons.campaign_rounded, size: 18),
+                      label: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Call Next Patient',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-              ),
-            ),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              height: 48,
-              child: OutlinedButton.icon(
-                onPressed: _handleScanQR,
-                icon: const Icon(Icons.qr_code_scanner_rounded),
-                label: const Text(
-                  'Scan Patient QR',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      onPressed: _handleScanQR,
+                      icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                      label: const FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Scan Patient QR',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
-              ),
+              ],
             ),
           ],
         ),
@@ -391,15 +496,40 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
   }
 
   Widget _buildQueueItem(Map<String, dynamic> item) {
-    final token = (item['token_number'] as num?)?.toInt() ?? 0;
-    final patientName = item['patient_name'] ?? 'Patient';
-    final doctorName = item['doctor_name'] ?? 'Doctor';
-    final status = item['status']?.toString() ?? 'checked_in';
-    final apptId = item['id'].toString();
-    final isServing = token == _nowServing || status == 'in_consultation';
+    final token = (item['token_number'] ?? item['token_no'] as num?) is num
+        ? ((item['token_number'] ?? item['token_no']) as num).toInt()
+        : 0;
+    final patientName = (item['patient_name'] ?? 'Patient').toString();
+    final doctorName = (item['doctor_name'] ?? 'Doctor').toString();
+    final bucket = _bucketFor(item);
+    final isServing = bucket == 'in_consultation';
+    final isCompleted = bucket == 'completed';
+
+    final Color badgeBg = isCompleted
+        ? ColorTokens.lightGreen
+        : isServing
+            ? ColorTokens.lightBlue
+            : ColorTokens.lightWarning;
+    final Color badgeFg = isCompleted
+        ? ColorTokens.careGreen
+        : isServing
+            ? ColorTokens.primaryBlue
+            : ColorTokens.warning;
+    final String statusLabel = isCompleted
+        ? 'Completed'
+        : isServing
+            ? 'In Consultation'
+            : 'Waiting';
 
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: isServing ? ColorTokens.primaryBlue.withValues(alpha: 0.45) : ColorTokens.border,
+        ),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(14),
         child: Column(
@@ -410,15 +540,15 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   decoration: BoxDecoration(
-                    color: isServing ? ColorTokens.lightGreen : ColorTokens.lightBlue,
+                    color: badgeBg,
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
-                    '#$token',
+                    token > 0 ? '#$token' : '--',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w900,
-                      color: isServing ? ColorTokens.careGreen : ColorTokens.primaryBlue,
+                      color: badgeFg,
                     ),
                   ),
                 ),
@@ -443,56 +573,59 @@ class _ClinicQueueScreenState extends State<ClinicQueueScreen> {
                   ),
                 ),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                   decoration: BoxDecoration(
-                    color: isServing ? ColorTokens.lightGreen : ColorTokens.background,
+                    color: badgeBg,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Text(
-                    isServing ? 'In Consultation' : 'Waiting',
+                    statusLabel,
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
-                      color: isServing ? ColorTokens.careGreen : ColorTokens.muted,
+                      color: badgeFg,
                     ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                if (!isServing)
-                  OutlinedButton(
-                    onPressed: () => _updateStatus(apptId, 'no_show'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: ColorTokens.error,
-                      side: const BorderSide(color: ColorTokens.error),
-                      visualDensity: VisualDensity.compact,
+            if (!isCompleted) ...[
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  if (!isServing)
+                    OutlinedButton(
+                      onPressed: () => _updateStatus(item, 'no_show'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: ColorTokens.error,
+                        side: const BorderSide(color: ColorTokens.error),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: const Text('No Show'),
                     ),
-                    child: const Text('No Show'),
-                  ),
-                const SizedBox(width: 8),
-                if (!isServing)
-                  ElevatedButton(
-                    onPressed: () => _updateStatus(apptId, 'in_consultation'),
-                    style: ElevatedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
+                  const SizedBox(width: 8),
+                  if (!isServing)
+                    ElevatedButton(
+                      onPressed: () => _updateStatus(item, 'in_consultation'),
+                      style: ElevatedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: const Text('Start'),
+                    )
+                  else
+                    ElevatedButton(
+                      onPressed: () => _updateStatus(item, 'completed'),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: ColorTokens.careGreen,
+                        foregroundColor: Colors.white,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: const Text('Complete'),
                     ),
-                    child: const Text('Start'),
-                  )
-                else
-                  ElevatedButton(
-                    onPressed: () => _updateStatus(apptId, 'completed'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: ColorTokens.careGreen,
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    child: const Text('Complete'),
-                  ),
-              ],
-            ),
+                ],
+              ),
+            ],
           ],
         ),
       ),

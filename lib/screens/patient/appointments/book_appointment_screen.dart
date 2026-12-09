@@ -32,6 +32,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
   bool _loadingSlots = false;
 
   String? clinicId;
+  List<int> _availableDays = const [];
   String? errorMessage;
 
   List<String> timeSlots = const [];
@@ -126,6 +127,9 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
       }
 
       final firstDoc = docs.first;
+      final pickedAvailableDays = firstDoc['available_days'] is List
+          ? List<int>.from(firstDoc['available_days'] as List)
+          : <int>[];
       setState(() {
         _availableDoctors = docs;
         _loadingDoctors = false;
@@ -136,6 +140,16 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         approvedFee = firstDoc['approved_fee'] is num
             ? firstDoc['approved_fee'] as num
             : null;
+        _availableDays = pickedAvailableDays;
+        if (_availableDays.isNotEmpty &&
+            !_availableDays.contains(selectedDate.weekday)) {
+          final upcoming = _nextSevenDays();
+          final match = upcoming.firstWhere(
+            (d) => _availableDays.contains(d.weekday),
+            orElse: () => selectedDate,
+          );
+          selectedDate = match;
+        }
       });
 
       if (clinicId != null && clinicId!.isNotEmpty) {
@@ -409,7 +423,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     final today = DateTime.now();
 
     return List.generate(
-      7,
+      14,
       (index) => DateTime(
         today.year,
         today.month,
@@ -473,6 +487,9 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                             (d) => d['id']?.toString() == newId,
                             orElse: () => {},
                           );
+                          final pickedAvailableDays = picked['available_days'] is List
+                              ? List<int>.from(picked['available_days'] as List)
+                              : <int>[];
                           setState(() {
                             doctorId = newId;
                             doctorName =
@@ -481,6 +498,15 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                             approvedFee = picked['approved_fee'] is num
                                 ? picked['approved_fee'] as num
                                 : null;
+                            _availableDays = pickedAvailableDays;
+                            if (_availableDays.isNotEmpty &&
+                                !_availableDays.contains(selectedDate.weekday)) {
+                              final upcoming = _nextSevenDays();
+                              selectedDate = upcoming.firstWhere(
+                                (d) => _availableDays.contains(d.weekday),
+                                orElse: () => selectedDate,
+                              );
+                            }
                           });
                           final pickedCid = picked['clinic_id']?.toString();
                           if (pickedCid != null && pickedCid.isNotEmpty) {
@@ -501,6 +527,17 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                     Text(
                       '$clinicName${approvedFee != null ? ' • Fee: ₹$approvedFee' : ''}',
                       style: const TextStyle(fontSize: 13, color: Colors.grey),
+                    ),
+                  ],
+                  if (_availableDays.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Available Days: ${_availableDays.map((d) => const ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d - 1]).join(', ')}',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.green,
+                      ),
                     ),
                   ],
                   const SizedBox(height: 16),
