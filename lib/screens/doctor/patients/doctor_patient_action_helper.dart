@@ -611,9 +611,12 @@ Future<bool> showDoctorAddPrescriptionDialog({
 }) async {
   final medCtrl = TextEditingController();
   final dosageCtrl = TextEditingController(text: '500 mg');
-  final freqCtrl = TextEditingController(text: '1-0-1 (Twice daily)');
-  final durCtrl = TextEditingController(text: '5 days');
-  final instrCtrl = TextEditingController(text: 'Take after meals');
+  final freqCtrl = TextEditingController(text: '1-0-1');
+  final durCtrl = TextEditingController(text: '5 Days');
+  final instrCtrl = TextEditingController(text: 'After Food');
+  final caretakerNameCtrl = TextEditingController();
+  final caretakerPhoneCtrl = TextEditingController();
+  var selectedTiming = 'After Food';
   var saving = false;
   var saved = false;
 
@@ -648,11 +651,25 @@ Future<bool> showDoctorAddPrescriptionDialog({
                 TextField(
                   controller: freqCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'Frequency',
+                    labelText: 'Frequency (1-0-1 / 1-0-0 / 0-0-1 / 1-1-1)',
                     border: OutlineInputBorder(),
                   ),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  children: ['After Food', 'Before Food'].map((t) {
+                    return ChoiceChip(
+                      label: Text(t, style: const TextStyle(fontSize: 11.5)),
+                      selected: selectedTiming == t,
+                      onSelected: (_) => setDialogState(() {
+                        selectedTiming = t;
+                        instrCtrl.text = t;
+                      }),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 8),
                 TextField(
                   controller: durCtrl,
                   decoration: const InputDecoration(
@@ -666,6 +683,23 @@ Future<bool> showDoctorAddPrescriptionDialog({
                   maxLines: 2,
                   decoration: const InputDecoration(
                     labelText: 'Instructions',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: caretakerNameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Emergency Contact / Caretaker (Optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: caretakerPhoneCtrl,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Caretaker Phone (Optional)',
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -700,11 +734,34 @@ Future<bool> showDoctorAddPrescriptionDialog({
                       final frequency = freqCtrl.text.trim();
                       final duration = durCtrl.text.trim();
                       final instructions = instrCtrl.text.trim();
+                      final caretakerName = caretakerNameCtrl.text.trim();
+                      final caretakerPhone = caretakerPhoneCtrl.text.trim();
                       final today = DateTime.now().toIso8601String().split('T').first;
+                      final durMatch = RegExp(r'(\d+)').firstMatch(duration);
+                      final durDays = durMatch != null
+                          ? (int.tryParse(durMatch.group(1)!) ?? 5)
+                          : 5;
+                      final endDate = DateTime.now()
+                          .add(Duration(days: (durDays - 1).clamp(0, 90)))
+                          .toIso8601String()
+                          .split('T')
+                          .first;
+                      final lowerFreq = frequency.toLowerCase();
+                      final adminTimes = (lowerFreq.contains('1-1-1') ||
+                              lowerFreq.contains('thrice'))
+                          ? const ['08:00', '14:00', '20:00']
+                          : (lowerFreq.contains('0-0-1') ||
+                                  lowerFreq.contains('night'))
+                              ? const ['21:00']
+                              : (lowerFreq.contains('1-0-0') ||
+                                      lowerFreq.contains('once'))
+                                  ? const ['08:00']
+                                  : const ['08:00', '20:00'];
 
                       final rx = await PrescriptionRepository().create({
                         'patient_id': patientId,
                         'doctor_id': doctor.id,
+                        'added_by_role': 'doctor',
                         if (clinicId != null && clinicId.isNotEmpty)
                           'clinic_id': clinicId,
                         if (appointmentId != null && appointmentId.isNotEmpty)
@@ -712,20 +769,40 @@ Future<bool> showDoctorAddPrescriptionDialog({
                         'medicine_name': medName,
                         'dosage': dosage,
                         'frequency': frequency,
+                        'timing_label': selectedTiming,
                         'duration': duration,
                         'instructions': instructions,
                         'start_date': today,
+                        'end_date': endDate,
+                        'administration_times': adminTimes,
+                        if (caretakerName.isNotEmpty)
+                          'emergency_contact_name': caretakerName,
+                        if (caretakerPhone.isNotEmpty)
+                          'emergency_contact_phone': caretakerPhone,
                         'status': 'active',
                         'medicines': [
                           {
                             'medicine_name': medName,
                             'dosage': dosage,
                             'frequency': frequency,
+                            'timing': selectedTiming,
                             'duration': duration,
                             'instructions': instructions,
                           },
                         ],
                       });
+
+                      if (caretakerName.isNotEmpty && caretakerPhone.isNotEmpty) {
+                        try {
+                          await client.from('emergency_contacts').insert({
+                            'patient_id': patientId,
+                            'name': caretakerName,
+                            'relationship': 'Caretaker',
+                            'phone': caretakerPhone,
+                            'notify_on_missed_dose': true,
+                          });
+                        } catch (_) {}
+                      }
 
                       final rxId = rx['id']?.toString();
                       if (rxId != null && rxId.isNotEmpty) {
@@ -790,6 +867,8 @@ Future<bool> showDoctorAddPrescriptionDialog({
   freqCtrl.dispose();
   durCtrl.dispose();
   instrCtrl.dispose();
+  caretakerNameCtrl.dispose();
+  caretakerPhoneCtrl.dispose();
   return saved;
 }
 

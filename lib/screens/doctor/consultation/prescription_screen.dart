@@ -82,9 +82,9 @@ class _DoctorPrescriptionScreenState extends State<DoctorPrescriptionScreen> {
                 child: ListTile(
                   leading: const Icon(Icons.medication_outlined),
                   title: Text(_medicines[i]),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline, color: Colors.red),
-                    onPressed: () => setState(() => _medicines.removeAt(i)),
+                  trailing: const Chip(
+                    avatar: Icon(Icons.lock_outline_rounded, size: 14),
+                    label: Text('Added', style: TextStyle(fontSize: 11)),
                   ),
                 ),
               ),

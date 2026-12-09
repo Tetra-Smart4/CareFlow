@@ -1,10 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/medication_repository.dart';
 
 class MedicationHistoryScreen extends StatefulWidget {
-  const MedicationHistoryScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialHistoryForTesting;
+
+  const MedicationHistoryScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialHistoryForTesting,
+  });
 
   @override
   State<MedicationHistoryScreen> createState() =>
@@ -13,27 +21,86 @@ class MedicationHistoryScreen extends StatefulWidget {
 
 class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
   final MedicationRepository _repo = MedicationRepository();
+  final MedicationAdherenceRepository _adherenceRepo =
+      MedicationAdherenceRepository();
   bool _loading = true;
   List<Map<String, dynamic>> _history = [];
 
   @override
   void initState() {
     super.initState();
-    _fetch();
+    if (widget.initialLoadingForTesting != null) {
+      _loading = widget.initialLoadingForTesting!;
+    }
+    if (widget.initialHistoryForTesting != null) {
+      _history = List<Map<String, dynamic>>.from(
+        widget.initialHistoryForTesting!,
+      );
+    }
+    if (widget.initialLoadingForTesting == null &&
+        widget.initialHistoryForTesting == null) {
+      _fetch();
+    }
   }
 
   Future<void> _fetch() async {
-    setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    if (mounted) setState(() => _loading = true);
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      user = null;
+    }
+
     if (user != null) {
-      // First try to load adherence log; if empty, load all scheduled doses
-      final adherence = await _repo.loadAdherence(user.id);
-      if (adherence.isNotEmpty) {
-        if (mounted) setState(() => _history = adherence);
-      } else {
-        final doses = await _repo.listScheduledDoses(patientId: user.id);
-        if (mounted) setState(() => _history = doses);
+      final results = await Future.wait<List<Map<String, dynamic>>>([
+        _adherenceRepo.getDoseLogs(user.id),
+        _repo.loadAdherence(user.id),
+      ]);
+      final doseLogs = results[0];
+      final adherence = results[1];
+      final fallbackDoses = adherence.isEmpty && doseLogs.isEmpty
+          ? await _repo.listScheduledDoses(patientId: user.id)
+          : const <Map<String, dynamic>>[];
+
+      final seenKeys = <String>{};
+      final merged = <Map<String, dynamic>>[];
+
+      void addUnique(Map<String, dynamic> item) {
+        final keyId =
+            (item['adherence_id'] ?? item['dose_id'] ?? item['id'] ?? '')
+                .toString();
+        final med = (item['medicine_name'] ?? item['name'] ?? '').toString();
+        final time =
+            (item['scheduled_time'] ?? item['date'] ?? item['created_at'] ?? '')
+                .toString();
+        final compositeKey = keyId.isNotEmpty
+            ? 'id:$keyId'
+            : 'med:${med.toLowerCase()}|$time';
+        if (seenKeys.add(compositeKey)) {
+          merged.add(item);
+        }
       }
+
+      for (final log in doseLogs) {
+        addUnique(log);
+      }
+      for (final a in adherence) {
+        addUnique(a);
+      }
+      for (final d in fallbackDoses) {
+        addUnique(d);
+      }
+
+      merged.sort((a, b) {
+        final tB = (b['scheduled_time'] ?? b['date'] ?? b['created_at'] ?? '')
+            .toString();
+        final tA = (a['scheduled_time'] ?? a['date'] ?? a['created_at'] ?? '')
+            .toString();
+        return tB.compareTo(tA);
+      });
+
+      if (mounted) setState(() => _history = merged);
     }
     if (mounted) setState(() => _loading = false);
   }

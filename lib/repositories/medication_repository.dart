@@ -3,6 +3,23 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class MedicationRepository {
   SupabaseClient get client => Supabase.instance.client;
 
+  /// Pure formatter for the urgent Caretaker Missed Medicine Alert message.
+  static String formatMissedMedicineAlert({
+    required String patientName,
+    required String medicineName,
+    String? dosage,
+    required String scheduledTimeLabel,
+  }) {
+    final pName = patientName.trim().isEmpty ? 'Your Patient' : patientName.trim();
+    final mName =
+        medicineName.trim().isEmpty ? 'Prescribed Medicine' : medicineName.trim();
+    final cleanDosage = dosage?.trim() ?? '';
+    final medWithDose = cleanDosage.isNotEmpty ? '$mName ($cleanDosage)' : mName;
+    final cleanTime =
+        scheduledTimeLabel.trim().isEmpty ? 'Scheduled Time' : scheduledTimeLabel.trim();
+    return 'Missed Medicine Alert: $pName has not taken $medWithDose scheduled for $cleanTime. Please check in with them.';
+  }
+
   /// Loads scheduled doses from `careflow_scheduled_doses`
   Future<List<Map<String, dynamic>>> listScheduledDoses({
     String? patientId,
@@ -25,10 +42,9 @@ class MedicationRepository {
 
   /// Mark dose Taken, Skipped, or Missed
   Future<void> updateDoseStatus(String doseId, String status) async {
-    final updateData = <String, dynamic>{
-      'status': status.toLowerCase(),
-    };
-    if (status.toLowerCase() == 'taken') {
+    final normalized = status.toLowerCase();
+    final updateData = <String, dynamic>{'status': normalized};
+    if (normalized == 'taken') {
       updateData['taken_at'] = DateTime.now().toIso8601String();
     }
     await client
@@ -68,14 +84,25 @@ class MedicationRepository {
     }
   }
 
-  /// Log missed dose escalation to `careflow_medication_alert_events` and in-app `notifications`
+  /// Log missed dose escalation & dispatch caretaker notifications when needed
   Future<Map<String, dynamic>?> logMissedDoseEscalation({
     required String patientId,
     required String medicineName,
+    String? dosage,
     String? doseId,
     String? scheduledTime,
   }) async {
-    // 1. Fetch primary emergency contact
+    String patientName = 'Patient';
+    try {
+      final prof = await client
+          .from('profiles')
+          .select('full_name')
+          .eq('id', patientId)
+          .maybeSingle();
+      final raw = (prof?['full_name'] ?? '').toString().trim();
+      if (raw.isNotEmpty) patientName = raw;
+    } catch (_) {}
+
     Map<String, dynamic>? emergencyContact;
     try {
       final contacts = await client
@@ -101,58 +128,66 @@ class MedicationRepository {
       } catch (_) {}
     }
 
-    final contactName = emergencyContact?['name']?.toString() ?? 'Emergency Contact';
+    final contactName =
+        emergencyContact?['name']?.toString() ?? 'Emergency Contact';
     final contactPhone = emergencyContact?['phone']?.toString() ?? '';
-    final hasContact = emergencyContact != null && contactPhone.isNotEmpty;
+    final alertMsg = formatMissedMedicineAlert(
+      patientName: patientName,
+      medicineName: medicineName,
+      dosage: dosage,
+      scheduledTimeLabel: scheduledTime ?? 'today',
+    );
 
-    // 2. Insert into `careflow_medication_alert_events`
-    try {
-      final alertPayload = <String, dynamic>{
-        'patient_id': patientId,
-        'medicine_name': medicineName,
-        'alert_type': 'MISSED_DOSE_ESCALATION',
-        'emergency_contact_name': contactName,
-        'emergency_contact_phone': contactPhone,
-        'message': hasContact
-            ? 'Missed dose of $medicineName. Escalated to $contactName ($contactPhone).'
-            : 'Missed dose of $medicineName. No emergency contact registered.',
-        'created_at': DateTime.now().toIso8601String(),
-      };
-      if (doseId != null) alertPayload['dose_id'] = doseId;
-      await client.from('careflow_medication_alert_events').insert(alertPayload);
-    } catch (_) {
+    if (doseId != null && doseId.isNotEmpty) {
       try {
-        await client.from('careflow_medication_alert_events').insert({
-          'patient_id': patientId,
-          'medicine_name': medicineName,
-          'message': 'Missed dose of $medicineName.',
-        });
+        final alertPayload = <String, dynamic>{
+          'dose_id': doseId,
+          'event_type': 'caregiver_escalation',
+          'recipient_type': 'emergency_contact',
+          'recipient_id':
+              (emergencyContact?['id'] ?? contactPhone).toString().isNotEmpty
+                  ? (emergencyContact?['id'] ?? contactPhone).toString()
+                  : patientId,
+          'delivery_channel': 'in_app',
+          'payload': {
+            'title': 'Missed Medicine Alert',
+            'body': alertMsg,
+            'contact_name': contactName,
+            'contact_phone': contactPhone,
+            'patient_id': patientId,
+            'medicine_name': medicineName,
+          },
+          'status': 'delivered',
+          'dispatched_at': DateTime.now().toUtc().toIso8601String(),
+        };
+        await client
+            .from('careflow_medication_alert_events')
+            .insert(alertPayload);
       } catch (_) {}
     }
 
-    // 3. Log in-app notification in `notifications` (or `careflow_notifications`)
     try {
-      await client.from('notifications').insert({
-        'user_id': patientId,
-        'title': '🚨 Missed Dose Escalation: $medicineName',
-        'message': hasContact
-            ? 'A scheduled dose of $medicineName was missed. Automated alert flagged for $contactName ($contactPhone).'
-            : 'A scheduled dose of $medicineName was missed. Please add an emergency contact to enable automatic escalation alerts.',
-        'type': 'medication_alert',
-        'is_read': false,
-        'created_at': DateTime.now().toIso8601String(),
-      });
-    } catch (_) {
-      try {
+      final caretakerUserId = emergencyContact?['caretaker_user_id']?.toString();
+      if (caretakerUserId != null && caretakerUserId.isNotEmpty) {
         await client.from('careflow_notifications').insert({
-          'user_id': patientId,
-          'title': '🚨 Missed Dose Escalation: $medicineName',
-          'message': 'A scheduled dose of $medicineName was missed.',
-          'type': 'medication_alert',
+          'user_id': caretakerUserId,
+          'title': 'Missed Medicine Alert',
+          'body': alertMsg,
+          'message': alertMsg,
+          'type': 'caregiver_alert',
+          if (doseId != null && doseId.isNotEmpty) 'dose_id': doseId,
+          'action_type': 'missed_dose_alert',
           'is_read': false,
         });
-      } catch (_) {}
-    }
+      }
+    } catch (_) {}
+
+    // Best-effort Edge Function push dispatch if available
+    try {
+      await client.functions.invoke('medication-scheduler').timeout(
+            const Duration(seconds: 2),
+          );
+    } catch (_) {}
 
     return emergencyContact;
   }

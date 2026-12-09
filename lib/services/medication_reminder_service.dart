@@ -11,40 +11,84 @@ class MedicationReminderService {
     required DateTime time,
   }) async {}
 
-  /// Mark dose as Taken via `careflow_confirm_dose_taken` RPC and keep
-  /// `careflow_scheduled_doses` / adherence records synchronized.
-  Future<void> markTaken({
+  /// Marks a dose permanently as `taken` (`taken_at` timestamp logged in
+  /// `medication_dose_logs` & `careflow_medication_adherence`).
+  Future<Map<String, dynamic>> markTaken({
     required String doseId,
     required String patientId,
     required String medicineName,
+    String? prescriptionId,
     String? dosage,
+    String? scheduledTime,
     String source = 'adherence',
   }) async {
-    if (source == 'adherence') {
-      await _adherenceRepo.confirmDoseTaken(doseId);
-    } else {
-      try {
-        await _adherenceRepo.confirmDoseTaken(doseId);
-      } catch (_) {}
-    }
+    final rpcRes = await _adherenceRepo.logDosePermanent(
+      doseId: source == 'adherence' || doseId.isNotEmpty ? doseId : null,
+      prescriptionId: prescriptionId,
+      patientId: patientId,
+      medicineName: medicineName,
+      dosage: dosage,
+      scheduledTime: scheduledTime,
+      status: 'taken',
+    );
 
     try {
       await _repo.updateDoseStatus(doseId, 'taken');
     } catch (_) {}
 
-    if (source != 'adherence') {
-      await _repo.recordAdherence(
-        patientId: patientId,
-        medicineName: medicineName,
-        status: 'taken',
-        doseId: doseId,
-        dosage: dosage,
-      );
-    }
+    return rpcRes;
   }
 
-  /// Mark dose as Skipped / Not Taken via `careflow_report_dose_not_taken` RPC,
-  /// synchronize adherence, and trigger caregiver/emergency escalation.
+  /// Marks a dose permanently as `missed` in `medication_dose_logs` &
+  /// `careflow_medication_adherence`, looks up Emergency Contact / Caretaker,
+  /// and sends `"Missed Medicine Alert: <Patient Name> has not taken..."`.
+  Future<Map<String, dynamic>> markNotTaken({
+    required String doseId,
+    required String patientId,
+    required String medicineName,
+    String? prescriptionId,
+    String? dosage,
+    String? scheduledTime,
+    String? reason,
+    String source = 'adherence',
+  }) async {
+    final rpcRes = await _adherenceRepo.logDosePermanent(
+      doseId: source == 'adherence' || doseId.isNotEmpty ? doseId : null,
+      prescriptionId: prescriptionId,
+      patientId: patientId,
+      medicineName: medicineName,
+      dosage: dosage,
+      scheduledTime: scheduledTime,
+      status: 'missed',
+      reason: reason ?? 'Marked Not Taken by patient',
+    );
+
+    try {
+      await _repo.updateDoseStatus(doseId, 'not_taken');
+    } catch (_) {}
+
+    if (rpcRes['caretaker_notified'] != true) {
+      final fallbackContact = await _repo.logMissedDoseEscalation(
+        patientId: patientId,
+        medicineName: medicineName,
+        dosage: dosage,
+        doseId: doseId,
+        scheduledTime: scheduledTime,
+      );
+      if (fallbackContact != null) {
+        return {
+          ...rpcRes,
+          'caretaker_notified': true,
+          'caretaker_name': fallbackContact['name']?.toString(),
+          'caretaker_phone': fallbackContact['phone']?.toString(),
+        };
+      }
+    }
+
+    return rpcRes;
+  }
+
+  /// Backward-compatible wrapper calling [markNotTaken].
   Future<Map<String, dynamic>?> markSkipped({
     required String doseId,
     required String patientId,
@@ -54,34 +98,22 @@ class MedicationReminderService {
     String? reason,
     String source = 'adherence',
   }) async {
-    if (source == 'adherence') {
-      await _adherenceRepo.reportDoseNotTaken(doseId, reason: reason);
-    } else {
-      try {
-        await _adherenceRepo.reportDoseNotTaken(doseId, reason: reason);
-      } catch (_) {}
-    }
-
-    try {
-      await _repo.updateDoseStatus(doseId, 'not_taken');
-    } catch (_) {}
-
-    if (source != 'adherence') {
-      await _repo.recordAdherence(
-        patientId: patientId,
-        medicineName: medicineName,
-        status: 'not_taken',
-        doseId: doseId,
-        dosage: dosage,
-      );
-    }
-
-    return await _repo.logMissedDoseEscalation(
+    final res = await markNotTaken(
+      doseId: doseId,
       patientId: patientId,
       medicineName: medicineName,
-      doseId: doseId,
+      dosage: dosage,
       scheduledTime: scheduledTime,
+      reason: reason,
+      source: source,
     );
+    if (res['caretaker_notified'] == true) {
+      return {
+        'name': res['caretaker_name'] ?? 'Emergency Contact',
+        'phone': res['caretaker_phone'] ?? '',
+      };
+    }
+    return null;
   }
 
   Future<List<Map<String, dynamic>>> loadAdherence(String patientId) async {

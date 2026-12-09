@@ -78,6 +78,8 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final _medFrequencyCtrl = TextEditingController(text: '1-0-1');
   final _medDurationCtrl = TextEditingController(text: '5 Days');
   final _medInstructionsCtrl = TextEditingController();
+  final _caretakerNameCtrl = TextEditingController();
+  final _caretakerPhoneCtrl = TextEditingController();
   String _selectedTiming = 'After Food';
   final List<Map<String, dynamic>> _medicines = [];
   List<Map<String, String>> _catalogMedicines = [];
@@ -275,6 +277,8 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
     _medFrequencyCtrl.dispose();
     _medDurationCtrl.dispose();
     _medInstructionsCtrl.dispose();
+    _caretakerNameCtrl.dispose();
+    _caretakerPhoneCtrl.dispose();
     _labTestsCtrl.dispose();
     _followUpDateCtrl.dispose();
     _followUpReasonCtrl.dispose();
@@ -574,20 +578,50 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
 
       // 3. Save prescriptions and generate adherence reminders
       final todayStr = DateTime.now().toIso8601String().split('T').first;
+      final caretakerName = _caretakerNameCtrl.text.trim();
+      final caretakerPhone = _caretakerPhoneCtrl.text.trim();
+
+      if (caretakerName.isNotEmpty && caretakerPhone.isNotEmpty) {
+        try {
+          await client.from('emergency_contacts').insert({
+            'patient_id': _patientId,
+            'name': caretakerName,
+            'relationship': 'Caretaker',
+            'phone': caretakerPhone,
+            'notify_on_missed_dose': true,
+          });
+        } catch (_) {}
+      }
+
       for (final med in _medicines) {
+        final durMatch =
+            RegExp(r'(\d+)').firstMatch((med['duration'] ?? '').toString());
+        final durDays =
+            durMatch != null ? (int.tryParse(durMatch.group(1)!) ?? 5) : 5;
+        final endDateStr = DateTime.now()
+            .add(Duration(days: (durDays - 1).clamp(0, 90)))
+            .toIso8601String()
+            .split('T')
+            .first;
         final rxPayload = <String, dynamic>{
           'patient_id': _patientId,
           'doctor_id': doctor.id,
+          'added_by_role': 'doctor',
           'clinic_id': ?resolvedClinicId,
           if (_appointmentId.isNotEmpty) 'appointment_id': _appointmentId,
           'consultation_id': ?consultationId,
           'medicine_name': med['medicine_name'],
           'dosage': med['dosage'],
           'frequency': med['frequency'],
+          'timing_label': med['timing'] ?? _selectedTiming,
           'duration': med['duration'],
           'instructions': med['instructions'],
           'start_date': todayStr,
+          'end_date': endDateStr,
           'administration_times': med['administration_times'],
+          if (caretakerName.isNotEmpty) 'emergency_contact_name': caretakerName,
+          if (caretakerPhone.isNotEmpty)
+            'emergency_contact_phone': caretakerPhone,
           'medicines': [med],
           'status': 'active',
         };
@@ -1437,6 +1471,43 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
           ),
         ),
         const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const Key('consultation_caretaker_name_field'),
+                controller: _caretakerNameCtrl,
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: Colors.white,
+                  labelText: 'Caretaker / Emergency Name',
+                  hintText: 'Optional',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                key: const Key('consultation_caretaker_phone_field'),
+                controller: _caretakerPhoneCtrl,
+                keyboardType: TextInputType.phone,
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: Colors.white,
+                  labelText: 'Caretaker Phone',
+                  hintText: 'Optional',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
         OutlinedButton.icon(
           key: const Key('consultation_add_med_btn'),
           onPressed: _addMedicine,
@@ -1488,9 +1559,34 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
                 subtitle: Text(
                   '${_medicines[i]['frequency']} • ${_medicines[i]['duration']} • ${_medicines[i]['instructions']}',
                 ),
-                trailing: IconButton(
-                  icon: const Icon(Icons.delete_outline, color: ColorTokens.error),
-                  onPressed: () => setState(() => _medicines.removeAt(i)),
+                trailing: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: ColorTokens.lightGreen,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.lock_outline_rounded,
+                        size: 13,
+                        color: ColorTokens.careGreen,
+                      ),
+                      SizedBox(width: 4),
+                      Text(
+                        'Added',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: ColorTokens.careGreen,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
