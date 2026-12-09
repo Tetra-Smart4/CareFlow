@@ -179,7 +179,9 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
           if (clinicName.isNotEmpty) {
             _clinicName = clinicName;
           }
-          _clinicStatus = (clinic['status'] ?? 'approved').toString().trim().toLowerCase();
+          _clinicStatus = clinic['is_approved'] == true
+              ? 'approved'
+              : (clinic['status'] ?? 'approved').toString().trim().toLowerCase();
           final metaParts = [
             if ((clinic['clinic_type'] ?? '').toString().trim().isNotEmpty)
               clinic['clinic_type'].toString().trim(),

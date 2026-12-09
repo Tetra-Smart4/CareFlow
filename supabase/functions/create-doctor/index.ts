@@ -180,8 +180,9 @@ Deno.serve(async (req: Request) => {
       error: clinicError,
     } = await adminClient
       .from("clinics")
-      .select("id, status, name")
-      .eq("id", user.id)
+      .select("id, status, is_approved, name")
+      .or(`id.eq.${user.id},owner_id.eq.${user.id},user_id.eq.${user.id}`)
+      .limit(1)
       .maybeSingle();
 
     if (clinicError) {
@@ -203,7 +204,11 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    if (String(clinic.status ?? "").toLowerCase() !== "approved") {
+    const clinicApproved =
+      clinic.is_approved === true ||
+      String(clinic.status ?? "").toLowerCase() === "approved";
+
+    if (!clinicApproved) {
       return jsonResponse(
         {
           error:
@@ -419,7 +424,7 @@ Deno.serve(async (req: Request) => {
     const { error: assignmentError } = await adminClient
       .from("clinic_doctors")
       .insert({
-        clinic_id: user.id,
+        clinic_id: clinic.id,
         doctor_id: doctorUserId,
         active: false,
         status: "pending_admin",
@@ -454,7 +459,7 @@ Deno.serve(async (req: Request) => {
       await adminClient
         .from("careflow_doctor_clinic_fees")
         .upsert({
-          clinic_id: user.id,
+          clinic_id: clinic.id,
           doctor_id: doctorUserId,
           approved_fee: consultationFee,
           proposed_fee: consultationFee,
@@ -484,7 +489,7 @@ Deno.serve(async (req: Request) => {
         registration_number: registrationNumber || null,
         experience: experience,
         consultation_fee: consultationFee,
-        clinic_id: user.id,
+        clinic_id: clinic.id,
         status: "pending_admin",
         approval_status: "pending_admin",
       },

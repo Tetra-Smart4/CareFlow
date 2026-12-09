@@ -10,7 +10,18 @@ class ClinicRepository {
   }
 
   Future<Map<String, dynamic>?> getById(String id) async {
-    return await client.from('clinics').select().eq('id', id).maybeSingle();
+    final direct = await client.from('clinics').select().eq('id', id).maybeSingle();
+    if (direct != null) return direct;
+    try {
+      return await client
+          .from('clinics')
+          .select()
+          .or('owner_id.eq.$id,user_id.eq.$id')
+          .limit(1)
+          .maybeSingle();
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Resolves the clinic ID associated with the currently logged-in clinic owner or staff user.

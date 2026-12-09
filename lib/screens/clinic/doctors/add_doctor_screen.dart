@@ -78,13 +78,15 @@ class _AddDoctorScreenState extends State<AddDoctorScreen> {
       final clinicId = await _clinicRepo.getCurrentUserClinicId() ?? user.id;
       final clinic = await _clinicRepo.getById(clinicId);
 
-      final status = (clinic?['status'] ?? 'approved').toString().toLowerCase();
-      if (status != 'approved') {
+      final isApprovedFlag = clinic?['is_approved'] == true;
+      final status = (clinic?['status'] ?? 'pending').toString().trim().toLowerCase();
+      if (!isApprovedFlag && status != 'approved') {
         setState(() {
           _isCheckingClinic = false;
           _isClinicApproved = false;
-          _clinicStatusMessage =
-              'Your clinic registration status is currently "$status". Only platform-approved clinics can invite and add doctors.';
+          _clinicStatusMessage = clinic == null
+              ? 'Clinic record not found or awaiting platform administrator approval.'
+              : 'Your clinic registration status is currently "$status". Only platform-approved clinics can invite and add doctors.';
         });
         return;
       }

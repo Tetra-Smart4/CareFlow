@@ -272,14 +272,16 @@ class AuthService {
         clinicName: (clinicName != null && clinicName.isNotEmpty)
             ? clinicName
             : fullName,
-        contactName: meta['contact_person']?.toString().trim().isNotEmpty == true
+        contactName:
+            meta['contact_person']?.toString().trim().isNotEmpty == true
             ? meta['contact_person'].toString().trim()
             : fullName,
         phone: phone ?? '',
         address: address,
         city: city,
         clinicType: meta['clinic_type']?.toString(),
-        licenseNumber: (meta['registration_number'] ?? meta['license_number'])?.toString(),
+        licenseNumber: (meta['registration_number'] ?? meta['license_number'])
+            ?.toString(),
         specialties: meta['specialties']?.toString(),
         about: meta['description']?.toString(),
         latitude: (meta['latitude'] as num?)?.toDouble(),
@@ -561,6 +563,9 @@ class AuthService {
     final cleanContact = contactName.trim();
     final cleanClinic = clinicName.trim();
     final cleanPhone = phone.trim();
+    final cleanHex = userId.replaceAll('-', '').toUpperCase();
+    final clinicCode =
+        'CLN-${cleanHex.length >= 8 ? cleanHex.substring(0, 8) : cleanHex}';
 
     final profilePayload = <String, dynamic>{
       'id': userId,
@@ -593,6 +598,7 @@ class AuthService {
 
     final clinicPayload = <String, dynamic>{
       'id': userId,
+      'clinic_id': clinicCode,
       'owner_id': userId,
       'user_id': userId,
       'name': cleanClinic,
@@ -624,6 +630,7 @@ class AuthService {
       // Fallback if newer optional columns haven't been pushed yet, still surfacing any real RLS/DB error
       await _client.from('clinics').upsert({
         'id': userId,
+        'clinic_id': clinicCode,
         'name': cleanClinic,
         'email': email,
         'phone': cleanPhone,
@@ -633,7 +640,8 @@ class AuthService {
         if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
         if (clinicType != null && clinicType.trim().isNotEmpty)
           'clinic_type': clinicType.trim(),
-        if (about != null && about.trim().isNotEmpty) 'description': about.trim(),
+        if (about != null && about.trim().isNotEmpty)
+          'description': about.trim(),
         'latitude': ?latitude,
         'longitude': ?longitude,
       });
@@ -641,7 +649,10 @@ class AuthService {
 
     // Best-effort notification insert for platform_admin accounts (primary trigger also handles this atomically)
     try {
-      await _client.rpc('careflow_notify_pending_clinic', params: {'p_clinic_id': userId});
+      await _client.rpc(
+        'careflow_notify_pending_clinic',
+        params: {'p_clinic_id': userId},
+      );
     } catch (_) {
       // Non-fatal: PostgreSQL AFTER INSERT trigger already inserts notifications under SECURITY DEFINER
     }
@@ -650,10 +661,16 @@ class AuthService {
   /// Fetches clinic approval status (`pending`, `approved`, `rejected`, `suspended`).
   Future<String> getClinicApprovalStatus(String userId) async {
     try {
-      final clinic = await _client
+      var clinic = await _client
           .from('clinics')
           .select('status, is_approved')
           .eq('id', userId)
+          .maybeSingle();
+      clinic ??= await _client
+          .from('clinics')
+          .select('status, is_approved')
+          .or('owner_id.eq.$userId,user_id.eq.$userId')
+          .limit(1)
           .maybeSingle();
       if (clinic != null) {
         final status = clinic['status']?.toString().trim().toLowerCase();
