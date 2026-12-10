@@ -1,5 +1,5 @@
-import 'dart:math' as math;
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'clinic_repository.dart';
 
 class DoctorRepository {
   SupabaseClient get client => Supabase.instance.client;
@@ -82,75 +82,125 @@ class DoctorRepository {
     }
   }
 
-  /// Discovers active doctors linked to approved clinics along with specialty,
-  /// approved fee, geo-distance (if patient coordinates provided), rating, and weekly availability.
-  /// Filters strictly by `clinic_doctors.active = true AND clinic_doctors.status = 'active'`
-  /// and `clinics.status = 'approved'`.
+  /// Discovers all active doctors & newly created doctors working at approved clinics
+  /// (`clinics.is_approved = true OR clinics.status = 'approved'`), along with specialty,
+  /// approved fee, geo-distance (sorted nearest first), rating, and weekly schedule slots.
   Future<List<Map<String, dynamic>>> discoverApprovedClinicDoctors({
     double? patientLatitude,
     double? patientLongitude,
     String? preferredCity,
   }) async {
-    final associationsRaw = await client
-        .from('clinic_doctors')
-        .select('clinic_id, doctor_id, active, status, is_available, consultation_fee')
-        .eq('active', true)
-        .inFilter('status', ['active', 'approved']);
+    const blockedStatuses = {'rejected', 'suspended', 'removed', 'inactive'};
 
-    final associations = List<Map<String, dynamic>>.from(associationsRaw);
-    if (associations.isEmpty) return [];
+    List<Map<String, dynamic>> clinicsRaw = [];
+    try {
+      final res = await client
+          .from('clinics')
+          .select(
+            'id, name, address, city, state, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count',
+          )
+          .or('status.eq.approved,is_approved.eq.true');
+      clinicsRaw = List<Map<String, dynamic>>.from(res);
+    } catch (_) {
+      final fallback = await client
+          .from('clinics')
+          .select(
+            'id, name, address, city, state, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count',
+          );
+      clinicsRaw = List<Map<String, dynamic>>.from(fallback);
+    }
 
-    final doctorIds = associations
-        .map((a) => a['doctor_id']?.toString() ?? '')
-        .where((id) => id.isNotEmpty)
-        .toSet()
-        .toList();
-    final clinicIds = associations
-        .map((a) => a['clinic_id']?.toString() ?? '')
-        .where((id) => id.isNotEmpty)
-        .toSet()
-        .toList();
+    final clinicById = <String, Map<String, dynamic>>{};
+    for (final c in clinicsRaw) {
+      if (ClinicRepository.isApprovedClinicMap(c)) {
+        clinicById[c['id'].toString()] = c;
+      }
+    }
+    if (clinicById.isEmpty) return [];
 
-    final [profilesRaw, doctorsRaw, clinicsRaw, feesRaw, availabilityRaw] =
-        await Future.wait([
+    final approvedClinicIds = clinicById.keys.toList();
+
+    final [associationsRaw, doctorProfilesRaw, doctorsAllRaw] = await Future.wait([
+      client
+          .from('clinic_doctors')
+          .select('clinic_id, doctor_id, active, status, is_available, consultation_fee')
+          .inFilter('clinic_id', approvedClinicIds),
       client
           .from('profiles')
-          .select('id, full_name, role, status, phone, gender, age, email, qualification, registration_number')
-          .inFilter('id', doctorIds),
+          .select(
+            'id, full_name, role, status, clinic_id, phone, gender, age, email, qualification, registration_number',
+          )
+          .eq('role', 'doctor'),
       client
           .from('doctors')
-          .select('id, doctor_id, specialization, qualification, experience, consultation_fee, is_available, approval_status, bio, registration_number, rating, review_count')
-          .inFilter('id', doctorIds),
-      client
-          .from('clinics')
-          .select('id, name, address, city, state, phone, clinic_type, status, latitude, longitude, rating, review_count')
-          .inFilter('id', clinicIds)
-          .eq('status', 'approved'),
+          .select(
+            'id, doctor_id, specialization, qualification, experience, consultation_fee, is_available, approval_status, bio, registration_number, rating, review_count',
+          ),
+    ]);
+
+    final profileById = {
+      for (final p in List<Map<String, dynamic>>.from(doctorProfilesRaw))
+        p['id'].toString(): p,
+    };
+    final doctorById = {
+      for (final d in List<Map<String, dynamic>>.from(doctorsAllRaw))
+        d['id'].toString(): d,
+    };
+
+    // Merge clinic_doctors associations + doctors whose profile.clinic_id belongs to an approved clinic
+    final mergedPairs = <String, Map<String, dynamic>>{};
+    for (final assoc in List<Map<String, dynamic>>.from(associationsRaw)) {
+      final docId = assoc['doctor_id']?.toString() ?? '';
+      final clinId = assoc['clinic_id']?.toString() ?? '';
+      final linkStatus = (assoc['status'] ?? 'active').toString().toLowerCase();
+      if (docId.isEmpty || clinId.isEmpty || blockedStatuses.contains(linkStatus)) {
+        continue;
+      }
+      if (!clinicById.containsKey(clinId)) continue;
+      mergedPairs['$clinId:$docId'] = assoc;
+    }
+
+    for (final p in profileById.values) {
+      final docId = p['id']?.toString() ?? '';
+      final clinId = p['clinic_id']?.toString() ?? '';
+      if (docId.isEmpty || clinId.isEmpty || !clinicById.containsKey(clinId)) {
+        continue;
+      }
+      final key = '$clinId:$docId';
+      mergedPairs.putIfAbsent(
+        key,
+        () => {
+          'clinic_id': clinId,
+          'doctor_id': docId,
+          'active': true,
+          'status': 'active',
+          'is_available': true,
+        },
+      );
+    }
+
+    if (mergedPairs.isEmpty) return [];
+
+    final doctorIds = mergedPairs.values
+        .map((m) => m['doctor_id'].toString())
+        .toSet()
+        .toList();
+
+    final [feesRaw, availabilityRaw] = await Future.wait([
       client
           .from('careflow_doctor_clinic_fees')
           .select('clinic_id, doctor_id, approved_fee, proposal_status')
           .inFilter('doctor_id', doctorIds)
-          .inFilter('clinic_id', clinicIds)
+          .inFilter('clinic_id', approvedClinicIds)
           .eq('proposal_status', 'approved'),
       client
           .from('careflow_doctor_availability')
-          .select('clinic_id, doctor_id, day_of_week, start_time, end_time')
+          .select('clinic_id, doctor_id, day_of_week, start_time, end_time, slot_duration_minutes')
           .inFilter('doctor_id', doctorIds)
-          .inFilter('clinic_id', clinicIds),
+          .inFilter('clinic_id', approvedClinicIds)
+          .order('day_of_week'),
     ]);
 
-    final profileById = {
-      for (final p in List<Map<String, dynamic>>.from(profilesRaw))
-        p['id'].toString(): p,
-    };
-    final doctorById = {
-      for (final d in List<Map<String, dynamic>>.from(doctorsRaw))
-        d['id'].toString(): d,
-    };
-    final clinicById = {
-      for (final c in List<Map<String, dynamic>>.from(clinicsRaw))
-        c['id'].toString(): c,
-    };
     final approvedFeeMap = <String, num>{};
     for (final f in List<Map<String, dynamic>>.from(feesRaw)) {
       if (f['approved_fee'] is num) {
@@ -158,38 +208,48 @@ class DoctorRepository {
             f['approved_fee'] as num;
       }
     }
+
     final availDaysMap = <String, List<int>>{};
+    final scheduleSlotsMap = <String, List<Map<String, dynamic>>>{};
     for (final a in List<Map<String, dynamic>>.from(availabilityRaw)) {
       final key = '${a['clinic_id']}:${a['doctor_id']}';
       final list = availDaysMap.putIfAbsent(key, () => []);
       final dow = int.tryParse(a['day_of_week']?.toString() ?? '');
-      if (dow != null && !list.contains(dow)) {
-        list.add(dow);
+      if (dow != null) {
+        if (!list.contains(dow)) list.add(dow);
+        scheduleSlotsMap.putIfAbsent(key, () => []).add({
+          'day_of_week': dow,
+          'day_name': ClinicRepository.formatDayName(dow),
+          'start_time': ClinicRepository.formatScheduleTime(
+            (a['start_time'] ?? '09:00').toString(),
+          ),
+          'end_time': ClinicRepository.formatScheduleTime(
+            (a['end_time'] ?? '17:00').toString(),
+          ),
+          'slot_duration_minutes': a['slot_duration_minutes'] ?? 30,
+        });
       }
     }
 
     final cityQuery = (preferredCity ?? '').trim().toLowerCase();
     final discovered = <Map<String, dynamic>>[];
-    for (final assoc in associations) {
-      final docId = assoc['doctor_id']?.toString() ?? '';
-      final clinId = assoc['clinic_id']?.toString() ?? '';
+
+    for (final entry in mergedPairs.entries) {
+      final assoc = entry.value;
+      final docId = assoc['doctor_id'].toString();
+      final clinId = assoc['clinic_id'].toString();
       final clinic = clinicById[clinId];
-      if (clinic == null) continue; // Only approved clinics
+      if (clinic == null) continue;
 
       final profile = profileById[docId] ?? <String, dynamic>{};
       final profileStatus = (profile['status'] ?? 'active').toString().toLowerCase();
-      if (profileStatus == 'pending' ||
-          profileStatus == 'pending_admin' ||
-          profileStatus == 'rejected' ||
-          profileStatus == 'suspended') {
-        continue;
-      }
+      if (blockedStatuses.contains(profileStatus)) continue;
 
       final docDetails = doctorById[docId] ?? <String, dynamic>{};
-      final approvalStatus = (docDetails['approval_status'] ?? 'approved').toString().toLowerCase();
-      if (approvalStatus != 'approved' && approvalStatus != 'active') {
-        continue;
-      }
+      final approvalStatus =
+          (docDetails['approval_status'] ?? 'approved').toString().toLowerCase();
+      if (blockedStatuses.contains(approvalStatus)) continue;
+
       final feeKey = '$clinId:$docId';
       final fee = approvedFeeMap[feeKey] ??
           assoc['consultation_fee'] ??
@@ -201,12 +261,19 @@ class DoctorRepository {
               patientLongitude != null &&
               cLat != null &&
               cLng != null)
-          ? _haversineKm(patientLatitude, patientLongitude, cLat, cLng)
+          ? ClinicRepository.haversineKm(
+              patientLatitude,
+              patientLongitude,
+              cLat,
+              cLng,
+            )
           : null;
 
       final clinicCity = (clinic['city'] ?? '').toString();
+      final clinicAddress = (clinic['address'] ?? '').toString();
       final cityMatch = cityQuery.isNotEmpty &&
-          clinicCity.toLowerCase().contains(cityQuery);
+          (clinicCity.toLowerCase().contains(cityQuery) ||
+              clinicAddress.toLowerCase().contains(cityQuery));
       final docRating = (docDetails['rating'] as num?)?.toDouble() ?? 0.0;
       final clinicRating = (clinic['rating'] as num?)?.toDouble() ?? 0.0;
       final rating = docRating > 0 ? docRating : clinicRating;
@@ -214,6 +281,7 @@ class DoctorRepository {
           (clinic['review_count'] as num?)?.toInt() ??
           0;
       final availDays = List<int>.from(availDaysMap[feeKey] ?? [])..sort();
+      final scheduleSlots = scheduleSlotsMap[feeKey] ?? const <Map<String, dynamic>>[];
 
       discovered.add({
         'id': docId,
@@ -221,7 +289,8 @@ class DoctorRepository {
         'clinic_id': clinId,
         'clinic_name': clinic['name'] ?? 'CareFlow Clinic',
         'clinic_city': clinicCity,
-        'clinic_address': clinic['address'] ?? '',
+        'clinic_address': clinicAddress,
+        'clinic_phone': clinic['phone'] ?? '',
         'clinic_type': clinic['clinic_type'] ?? '',
         'clinic_latitude': cLat,
         'clinic_longitude': cLng,
@@ -230,6 +299,7 @@ class DoctorRepository {
         'rating': rating,
         'review_count': reviewCount,
         'available_days': availDays,
+        'schedule_slots': scheduleSlots,
         'full_name': profile['full_name'] ?? 'Doctor',
         'role': profile['role'] ?? 'doctor',
         'phone': profile['phone'] ?? '',
@@ -243,47 +313,17 @@ class DoctorRepository {
         'registration_number':
             docDetails['registration_number'] ?? profile['registration_number'] ?? '',
         'bio': docDetails['bio'] ?? '',
-        'is_available': assoc['is_available'] == true &&
-            (docDetails['is_available'] ?? true) == true,
+        'is_available': assoc['is_available'] != false &&
+            (docDetails['is_available'] ?? true) != false,
         'approved_fee': fee,
         'consultation_fee': fee,
       });
     }
 
-    discovered.sort((a, b) {
-      final dA = (a['distance_km'] as double?) ?? 999999.0;
-      final dB = (b['distance_km'] as double?) ?? 999999.0;
-      if (dA != dB) return dA.compareTo(dB);
-      final cmA = a['city_match'] == true;
-      final cmB = b['city_match'] == true;
-      if (cmA != cmB) return cmA ? -1 : 1;
-      final rA = (a['rating'] as num?)?.toDouble() ?? 0.0;
-      final rB = (b['rating'] as num?)?.toDouble() ?? 0.0;
-      if (rA != rB) return rB.compareTo(rA);
-      return (a['full_name'] ?? '')
-          .toString()
-          .toLowerCase()
-          .compareTo((b['full_name'] ?? '').toString().toLowerCase());
-    });
-    return discovered;
-  }
-
-  static double _haversineKm(
-    double lat1,
-    double lon1,
-    double lat2,
-    double lon2,
-  ) {
-    const earthRadiusKm = 6371.0;
-    final dLat = (lat2 - lat1) * math.pi / 180.0;
-    final dLon = (lon2 - lon1) * math.pi / 180.0;
-    final a = math.sin(dLat / 2) * math.sin(dLat / 2) +
-        math.cos(lat1 * math.pi / 180.0) *
-            math.cos(lat2 * math.pi / 180.0) *
-            math.sin(dLon / 2) *
-            math.sin(dLon / 2);
-    final km = earthRadiusKm * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a));
-    return (km * 10).round() / 10.0;
+    return ClinicRepository.sortClinicsNearestFirst(
+      discovered,
+      preferredCity: preferredCity,
+    );
   }
 
   /// Returns a single doctor by profile ID, enriched with doctor profile metadata.

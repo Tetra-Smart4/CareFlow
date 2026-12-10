@@ -1,10 +1,27 @@
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 
+import '../../../repositories/clinic_repository.dart';
 import '../../../services/doctor_service.dart';
+import 'clinic_search_screen.dart';
 
 class DoctorSearchScreen extends StatefulWidget {
-  const DoctorSearchScreen({super.key});
+  final List<Map<String, dynamic>>? initialDoctorsForTesting;
+  final List<Map<String, dynamic>>? initialClinicsForTesting;
+  final bool skipInitialLoadForTesting;
+  final Future<void> Function(Uri uri)? onLaunchMapsForTesting;
+  final double? initialLatitudeForTesting;
+  final double? initialLongitudeForTesting;
+
+  const DoctorSearchScreen({
+    super.key,
+    this.initialDoctorsForTesting,
+    this.initialClinicsForTesting,
+    this.skipInitialLoadForTesting = false,
+    this.onLaunchMapsForTesting,
+    this.initialLatitudeForTesting,
+    this.initialLongitudeForTesting,
+  });
 
   @override
   State<DoctorSearchScreen> createState() => _DoctorSearchScreenState();
@@ -12,12 +29,14 @@ class DoctorSearchScreen extends StatefulWidget {
 
 class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
   final TextEditingController controller = TextEditingController();
+  final TextEditingController cityController = TextEditingController();
   final DoctorService doctorService = DoctorService();
 
   List<Map<String, dynamic>> doctors = [];
   String query = '';
   String specialtyFilter = 'All';
   bool nearMeEnabled = false;
+  bool showCityFilter = false;
   double? _lat;
   double? _lng;
 
@@ -27,13 +46,69 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
   @override
   void initState() {
     super.initState();
-    _loadDoctors();
+    _lat = widget.initialLatitudeForTesting;
+    _lng = widget.initialLongitudeForTesting;
+    if (_lat != null && _lng != null) {
+      nearMeEnabled = true;
+    }
+
+    if (widget.initialDoctorsForTesting != null) {
+      doctors = _applyLocalDistanceAndSort(widget.initialDoctorsForTesting!);
+      isLoading = false;
+    } else if (widget.skipInitialLoadForTesting) {
+      isLoading = false;
+    } else {
+      _initLocationAndLoad();
+    }
   }
 
   @override
   void dispose() {
     controller.dispose();
+    cityController.dispose();
     super.dispose();
+  }
+
+  Future<void> _initLocationAndLoad() async {
+    try {
+      final enabled = await Geolocator.isLocationServiceEnabled();
+      if (enabled) {
+        final perm = await Geolocator.checkPermission();
+        if (perm == LocationPermission.whileInUse ||
+            perm == LocationPermission.always) {
+          final pos = await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.medium,
+              timeLimit: Duration(seconds: 4),
+            ),
+          );
+          if (mounted) {
+            _lat = pos.latitude;
+            _lng = pos.longitude;
+            nearMeEnabled = true;
+          }
+        }
+      }
+    } catch (_) {}
+    await _loadDoctors();
+  }
+
+  List<Map<String, dynamic>> _applyLocalDistanceAndSort(
+    List<Map<String, dynamic>> raw,
+  ) {
+    final enriched = raw.map((d) {
+      final copy = Map<String, dynamic>.from(d);
+      final cLat = (copy['clinic_latitude'] as num?)?.toDouble();
+      final cLng = (copy['clinic_longitude'] as num?)?.toDouble();
+      if (_lat != null && _lng != null && cLat != null && cLng != null) {
+        copy['distance_km'] = ClinicRepository.haversineKm(_lat!, _lng!, cLat, cLng);
+      }
+      return copy;
+    }).toList();
+    return ClinicRepository.sortClinicsNearestFirst(
+      enriched,
+      preferredCity: cityController.text.trim(),
+    );
   }
 
   Future<void> _toggleNearMe() async {
@@ -51,10 +126,11 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
       final enabled = await Geolocator.isLocationServiceEnabled();
       if (!enabled) {
         if (mounted) {
+          setState(() => showCityFilter = true);
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Location services are disabled. Showing city/clinic matches instead.',
+                'Location services are disabled. Filter by city name below.',
               ),
             ),
           );
@@ -69,10 +145,11 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
       if (perm == LocationPermission.denied ||
           perm == LocationPermission.deniedForever) {
         if (mounted) {
+          setState(() => showCityFilter = true);
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Location permission denied. Search by city name to find clinics.',
+                'Location permission denied. Enter your city name to find nearby doctors.',
               ),
             ),
           );
@@ -105,6 +182,14 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
   }
 
   Future<void> _loadDoctors() async {
+    if (widget.initialDoctorsForTesting != null) {
+      setState(() {
+        doctors = _applyLocalDistanceAndSort(widget.initialDoctorsForTesting!);
+        isLoading = false;
+      });
+      return;
+    }
+
     setState(() {
       isLoading = true;
       errorMessage = null;
@@ -114,6 +199,9 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
       final result = await doctorService.discoverApprovedDoctors(
         patientLatitude: _lat,
         patientLongitude: _lng,
+        preferredCity: cityController.text.trim().isEmpty
+            ? null
+            : cityController.text.trim(),
       );
 
       if (!mounted) return;
@@ -148,6 +236,15 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
       if (specialtyFilter != 'All') {
         final spec = (doctor['specialization'] ?? '').toString().toLowerCase();
         if (spec != specialtyFilter.toLowerCase()) return false;
+      }
+
+      final cityFilter = cityController.text.trim().toLowerCase();
+      if (cityFilter.isNotEmpty) {
+        final cCity = (doctor['clinic_city'] ?? '').toString().toLowerCase();
+        final cAddr = (doctor['clinic_address'] ?? '').toString().toLowerCase();
+        if (!cCity.contains(cityFilter) && !cAddr.contains(cityFilter)) {
+          return false;
+        }
       }
 
       if (searchText.isEmpty) return true;
@@ -188,6 +285,15 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
       appBar: AppBar(
         title: const Text('Find Doctors & Clinics'),
         actions: [
+          TextButton.icon(
+            key: const Key('browse_clinics_action_btn'),
+            onPressed: () => Navigator.pushNamed(
+              context,
+              '/patient/clinics/search',
+            ),
+            icon: const Icon(Icons.local_hospital_outlined, size: 18),
+            label: const Text('Clinics'),
+          ),
           IconButton(
             onPressed: isLoading ? null : _loadDoctors,
             icon: const Icon(Icons.refresh),
@@ -246,6 +352,45 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
                       onSelected: (_) => _toggleNearMe(),
                     ),
                   ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ActionChip(
+                      key: const Key('doctor_city_filter_chip'),
+                      avatar: const Icon(Icons.location_city_outlined, size: 16),
+                      label: Text(
+                        cityController.text.trim().isEmpty
+                            ? 'City'
+                            : cityController.text.trim(),
+                      ),
+                      onPressed: () =>
+                          setState(() => showCityFilter = !showCityFilter),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ActionChip(
+                      key: const Key('doctor_search_clinics_chip'),
+                      avatar: const Icon(Icons.local_hospital_outlined, size: 16),
+                      label: const Text('Browse Approved Clinics'),
+                      onPressed: () {
+                        if (widget.initialClinicsForTesting != null) {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => ClinicSearchScreen(
+                                initialClinicsForTesting:
+                                    widget.initialClinicsForTesting,
+                                onLaunchMapsForTesting:
+                                    widget.onLaunchMapsForTesting,
+                              ),
+                            ),
+                          );
+                        } else {
+                          Navigator.pushNamed(context, '/patient/clinics/search');
+                        }
+                      },
+                    ),
+                  ),
                   ...specialties.map((filter) {
                     return Padding(
                       padding: const EdgeInsets.only(right: 8),
@@ -261,6 +406,28 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
                 ],
               ),
             ),
+
+            if (showCityFilter) ...[
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('doctor_city_fallback_input'),
+                controller: cityController,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  prefixIcon: const Icon(Icons.location_on_outlined),
+                  hintText: 'Filter by city or area name (fallback when GPS is off)',
+                  suffixIcon: cityController.text.isNotEmpty
+                      ? IconButton(
+                          icon: const Icon(Icons.clear),
+                          onPressed: () {
+                            cityController.clear();
+                            setState(() {});
+                          },
+                        )
+                      : null,
+                ),
+              ),
+            ],
 
             const SizedBox(height: 16),
 
@@ -290,10 +457,15 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
   }
 
   Widget _buildDoctorCard(Map<String, dynamic> doctor) {
+    final docId = (doctor['id'] ?? '').toString();
     final name = (doctor['full_name'] ?? 'Doctor').toString();
     final spec = (doctor['specialization'] ?? 'General Physician').toString();
+    final clinicId = (doctor['clinic_id'] ?? '').toString();
     final clinicName = (doctor['clinic_name'] ?? '').toString();
     final clinicCity = (doctor['clinic_city'] ?? '').toString();
+    final clinicAddress = (doctor['clinic_address'] ?? '').toString();
+    final cLat = (doctor['clinic_latitude'] as num?)?.toDouble();
+    final cLng = (doctor['clinic_longitude'] as num?)?.toDouble();
     final fee = doctor['approved_fee'] ?? doctor['consultation_fee'];
     final qual = (doctor['qualification'] ?? '').toString();
     final dist = doctor['distance_km'];
@@ -322,74 +494,146 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
     return Card(
       margin: const EdgeInsets.only(bottom: 12),
-      child: ListTile(
-        contentPadding: const EdgeInsets.all(12),
-        leading: CircleAvatar(
-          radius: 26,
-          child: Text(
-            _initials(name),
-            style: const TextStyle(fontWeight: FontWeight.w700),
-          ),
-        ),
-        title: Row(
-          children: [
-            Expanded(
-              child: Text(name, style: const TextStyle(fontWeight: FontWeight.w700)),
-            ),
-            if (rating > 0)
-              Text(
-                '★ ${rating.toStringAsFixed(1)}${reviewCount > 0 ? ' ($reviewCount)' : ''}',
-                style: const TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: Color(0xFFD97706),
-                ),
-              ),
-          ],
-        ),
-        subtitle: Padding(
-          padding: const EdgeInsets.only(top: 5),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(subtitleParts.join(' • ')),
-              if (clinicName.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  '${clinicCity.isNotEmpty ? '$clinicName, $clinicCity' : clinicName}'
-                  '${dist != null ? ' • $dist km' : ''}',
-                  style: const TextStyle(fontSize: 12.5),
-                ),
-              ],
-              if (availSummary.isNotEmpty) ...[
-                const SizedBox(height: 3),
-                Text(
-                  'Slots open: $availSummary',
-                  style: const TextStyle(fontSize: 11.5, color: Color(0xFF15803D)),
-                ),
-              ],
-              if (fee != null) ...[
-                const SizedBox(height: 3),
-                Text(
-                  'Consultation Fee: ₹$fee',
-                  style: TextStyle(
-                    color: Theme.of(context).colorScheme.primary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-        isThreeLine: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
         onTap: () => Navigator.pushNamed(
           context,
           '/patient/doctors/detail',
           arguments: doctor,
         ),
-        trailing: FilledButton(
-          onPressed: () => _openBooking(doctor),
-          child: const Text('Book'),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  CircleAvatar(
+                    radius: 26,
+                    child: Text(
+                      _initials(name),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                name,
+                                style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                            if (rating > 0)
+                              Text(
+                                '★ ${rating.toStringAsFixed(1)}${reviewCount > 0 ? ' ($reviewCount)' : ''}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFFD97706),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(subtitleParts.join(' • ')),
+                        if (clinicName.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          InkWell(
+                            onTap: clinicId.isEmpty
+                                ? null
+                                : () => Navigator.pushNamed(
+                                      context,
+                                      '/patient/clinics/detail',
+                                      arguments: {
+                                        'id': clinicId,
+                                        'clinic_id': clinicId,
+                                        'name': clinicName,
+                                        'city': clinicCity,
+                                        'address': clinicAddress,
+                                        'latitude': cLat,
+                                        'longitude': cLng,
+                                        'distance_km': dist,
+                                      },
+                                    ),
+                            child: Text(
+                              '${clinicCity.isNotEmpty ? '$clinicName, $clinicCity' : clinicName}'
+                              '${dist != null ? ' • $dist km' : ''}',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: Theme.of(context).colorScheme.primary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (availSummary.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            'Slots open: $availSummary',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: Color(0xFF15803D),
+                            ),
+                          ),
+                        ],
+                        if (fee != null) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            'Consultation Fee: ₹$fee',
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.primary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: Key('open_maps_doctor_$docId'),
+                      onPressed: () => launchClinicGoogleMaps(
+                        latitude: cLat,
+                        longitude: cLng,
+                        name: clinicName.isNotEmpty ? clinicName : name,
+                        address: clinicAddress,
+                        city: clinicCity,
+                        context: context,
+                        customLauncherForTesting: widget.onLaunchMapsForTesting,
+                      ),
+                      icon: const Icon(Icons.map_outlined, size: 17),
+                      label: const Text(
+                        'Google Maps',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton(
+                      key: Key('book_doctor_$docId'),
+                      onPressed: () => _openBooking(doctor),
+                      child: const Text('Book'),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

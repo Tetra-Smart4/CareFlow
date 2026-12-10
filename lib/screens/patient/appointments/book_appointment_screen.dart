@@ -177,14 +177,22 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     });
 
     try {
-      var result = await Supabase.instance.client
+      final rowsRaw = await Supabase.instance.client
           .from('clinic_doctors')
-          .select('clinic_id, consultation_fee')
-          .eq('doctor_id', selectedDoctorId)
-          .eq('active', true)
-          .eq('status', 'active')
-          .limit(1)
-          .maybeSingle();
+          .select('clinic_id, consultation_fee, status, active')
+          .eq('doctor_id', selectedDoctorId);
+      final rows = List<Map<String, dynamic>>.from(rowsRaw);
+      final blocked = {'rejected', 'suspended', 'removed', 'inactive'};
+      final validRows = rows.where((r) {
+        final st = (r['status'] ?? 'active').toString().toLowerCase();
+        return !blocked.contains(st);
+      }).toList();
+      validRows.sort((a, b) {
+        final aActive = a['active'] == true ? 0 : 1;
+        final bActive = b['active'] == true ? 0 : 1;
+        return aActive.compareTo(bActive);
+      });
+      var result = validRows.isNotEmpty ? validRows.first : null;
 
       if (!mounted) return;
 
@@ -205,11 +213,13 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
       try {
         final clin = await Supabase.instance.client
             .from('clinics')
-            .select('name, status')
+            .select('name, status, is_approved')
             .eq('id', resolvedCid)
             .maybeSingle();
         if (clin != null) {
-          if ((clin['status'] ?? 'approved').toString().toLowerCase() != 'approved') {
+          final clinStatus = (clin['status'] ?? '').toString().toLowerCase();
+          final clinApproved = clin['is_approved'] == true || clinStatus == 'approved';
+          if (!clinApproved || clinStatus == 'rejected' || clinStatus == 'suspended') {
             setState(() {
               clinicId = null;
               isLoadingClinic = false;

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/encounter_repository.dart';
+import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
 import 'doctor_patient_action_helper.dart';
@@ -9,11 +10,13 @@ import 'doctor_patient_action_helper.dart';
 class PatientDetailsScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
   final Map<String, dynamic>? initialPatientForTesting;
+  final bool? hasActiveAccessForTesting;
 
   const PatientDetailsScreen({
     super.key,
     this.initialLoadingForTesting,
     this.initialPatientForTesting,
+    this.hasActiveAccessForTesting,
   });
 
   @override
@@ -23,6 +26,7 @@ class PatientDetailsScreen extends StatefulWidget {
 class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   final EncounterRepository _encounterRepo = EncounterRepository();
   final PrescriptionRepository _rxRepo = PrescriptionRepository();
+  final PatientRepository _patientRepo = PatientRepository();
 
   String _patientId = '';
   String _patientName = 'Patient';
@@ -35,6 +39,14 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   List<Map<String, dynamic>> _recentConsultations = [];
   List<Map<String, dynamic>> _recentVitals = [];
   List<Map<String, dynamic>> _recentPrescriptions = [];
+  List<Map<String, dynamic>> _healthMemory = [];
+  List<Map<String, dynamic>> _aiMemory = [];
+  List<Map<String, dynamic>> _conditions = [];
+  List<Map<String, dynamic>> _allergies = [];
+  List<Map<String, dynamic>> _reports = [];
+  List<Map<String, dynamic>> _reportExtractions = [];
+  Map<String, dynamic>? _patientHealthProfile;
+  bool _hasActiveAccess = true;
   bool _loading = true;
   bool _loadedOnce = false;
 
@@ -46,6 +58,7 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
       _loading = widget.initialLoadingForTesting ?? false;
       _loadedOnce = true;
     } else if (widget.initialLoadingForTesting == false) {
+      _hasActiveAccess = widget.hasActiveAccessForTesting ?? true;
       _loading = false;
       _loadedOnce = true;
     }
@@ -80,6 +93,34 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
                 '')
             .toString()
             .trim();
+    final rawStatus =
+        (args['latest_status'] ?? args['status'] ?? '').toString().trim().toLowerCase();
+    if (widget.hasActiveAccessForTesting != null) {
+      _hasActiveAccess = widget.hasActiveAccessForTesting!;
+    } else if (args['has_active_access'] is bool) {
+      _hasActiveAccess = args['has_active_access'] as bool;
+    } else if (rawStatus == 'completed' ||
+        rawStatus == 'cancelled' ||
+        rawStatus == 'rejected') {
+      _hasActiveAccess = false;
+    }
+    if (args['health_memory'] is List) {
+      _healthMemory = List<Map<String, dynamic>>.from(args['health_memory'] as List);
+    }
+    if (args['reports'] is List) {
+      _reports = List<Map<String, dynamic>>.from(args['reports'] as List);
+    }
+    if (args['report_extractions'] is List) {
+      _reportExtractions = List<Map<String, dynamic>>.from(
+        args['report_extractions'] as List,
+      );
+    }
+    if (args['conditions'] is List) {
+      _conditions = List<Map<String, dynamic>>.from(args['conditions'] as List);
+    }
+    if (args['allergies'] is List) {
+      _allergies = List<Map<String, dynamic>>.from(args['allergies'] as List);
+    }
   }
 
   Future<void> _initData() async {
@@ -92,6 +133,15 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
 
     if (_patientId.isNotEmpty) {
       try {
+        final hasAccess = widget.hasActiveAccessForTesting ??
+            await _patientRepo.hasActiveDoctorAccess(patientId: _patientId);
+        if (!hasAccess) {
+          _hasActiveAccess = false;
+          if (mounted) setState(() => _loading = false);
+          return;
+        }
+        _hasActiveAccess = true;
+
         final client = Supabase.instance.client;
         final results = await Future.wait([
           client
@@ -110,9 +160,12 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
           _rxRepo
               .list(patientId: _patientId)
               .catchError((_) => <Map<String, dynamic>>[]),
+          _patientRepo
+              .loadActivePatientClinicalContext(_patientId)
+              .catchError((_) => <String, dynamic>{}),
         ]);
 
-        final contacts = results[0];
+        final contacts = results[0] as List<Map<String, dynamic>>;
         if (contacts.isNotEmpty) {
           final c = contacts.first;
           final name = c['name'] ?? '';
@@ -122,13 +175,77 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
               '$name ${rel.isNotEmpty ? "($rel)" : ""} ${ph.isNotEmpty ? "• $ph" : ""}'
                   .trim();
         }
-        _recentConsultations = results[1];
-        _recentVitals = results[2];
-        _recentPrescriptions = results[3];
+        _recentConsultations = results[1] as List<Map<String, dynamic>>;
+        _recentVitals = results[2] as List<Map<String, dynamic>>;
+        _recentPrescriptions = results[3] as List<Map<String, dynamic>>;
+
+        final ctx = results[4] as Map<String, dynamic>;
+        if (ctx.isNotEmpty && ctx['has_access'] != false) {
+          _patientHealthProfile = ctx['patient_profile'] is Map
+              ? Map<String, dynamic>.from(ctx['patient_profile'] as Map)
+              : null;
+          _healthMemory = List<Map<String, dynamic>>.from(
+            ctx['health_memory'] as List? ?? const [],
+          );
+          _aiMemory = List<Map<String, dynamic>>.from(
+            ctx['ai_memory'] as List? ?? const [],
+          );
+          _conditions = List<Map<String, dynamic>>.from(
+            ctx['conditions'] as List? ?? const [],
+          );
+          _allergies = List<Map<String, dynamic>>.from(
+            ctx['allergies'] as List? ?? const [],
+          );
+          _reports = List<Map<String, dynamic>>.from(
+            ctx['reports'] as List? ?? const [],
+          );
+          _reportExtractions = List<Map<String, dynamic>>.from(
+            ctx['report_extractions'] as List? ?? const [],
+          );
+        }
       } catch (_) {}
     }
 
     if (mounted) setState(() => _loading = false);
+  }
+
+  List<String> _collectConditionLabels() {
+    final labels = <String>{};
+    for (final m in _healthMemory) {
+      final lbl = (m['condition_label'] ?? m['condition_key'] ?? '').toString().trim();
+      if (lbl.isNotEmpty) labels.add(lbl);
+    }
+    for (final c in _conditions) {
+      final lbl = (c['condition_name'] ?? c['name'] ?? '').toString().trim();
+      if (lbl.isNotEmpty) labels.add(lbl);
+    }
+    for (final m in _aiMemory) {
+      final cat = (m['category'] ?? '').toString().toLowerCase();
+      if (cat == 'condition' || cat == 'symptom') {
+        final v = (m['fact_value'] ?? m['fact_key'] ?? '').toString().trim();
+        if (v.isNotEmpty) labels.add(v);
+      }
+    }
+    final rawChronic = (_patientHealthProfile?['chronic_conditions'] ?? '').toString().trim();
+    if (rawChronic.isNotEmpty) {
+      for (final p in rawChronic.split(RegExp(r'[,;\n]+'))) {
+        if (p.trim().isNotEmpty) labels.add(p.trim());
+      }
+    }
+    return labels.toList();
+  }
+
+  List<String> _collectAllergyLabels() {
+    final labels = <String>{};
+    for (final a in _allergies) {
+      final lbl = (a['allergen'] ?? a['allergy_name'] ?? a['name'] ?? '').toString().trim();
+      if (lbl.isNotEmpty) labels.add(lbl);
+    }
+    final raw = (_patientHealthProfile?['allergies'] ?? '').toString().trim();
+    if (raw.isNotEmpty && raw.toLowerCase() != 'none') {
+      labels.add(raw);
+    }
+    return labels.toList();
   }
 
   @override
@@ -143,13 +260,72 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
     final latestDiagnosis = _recentConsultations.isNotEmpty
         ? (_recentConsultations.first['diagnosis'] ?? '').toString().trim()
         : '';
+    final conditionLabels = _collectConditionLabels();
+    final allergyLabels = _collectAllergyLabels();
+
+    if (!_hasActiveAccess) {
+      return Scaffold(
+        backgroundColor: ColorTokens.background,
+        appBar: AppBar(title: Text(_patientName)),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Card(
+              key: const Key('doctor_access_revoked_card'),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: const BorderSide(color: ColorTokens.border),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.lock_outline_rounded,
+                      size: 48,
+                      color: ColorTokens.primaryBlue,
+                    ),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Consultation Completed • Access Revoked',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        color: ColorTokens.darkNavy,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Detailed medical history, chronic conditions, prescriptions, and lab reports are only accessible while this patient has an active appointment with you.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: ColorTokens.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    OutlinedButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('Back to Active Patients'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: ColorTokens.background,
       appBar: AppBar(
         title: Text(_patientName),
         actions: [
-          if (_patientId.isNotEmpty)
+          if (_patientId.isNotEmpty && _hasActiveAccess)
             IconButton(
               key: const Key('record_plus_btn'),
               tooltip: 'Add Prescription, Vitals or Follow-up',
@@ -269,6 +445,175 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
               patientName: _patientName,
             ),
           const SizedBox(height: 12),
+
+          if (conditionLabels.isNotEmpty || allergyLabels.isNotEmpty) ...[
+            Card(
+              key: const Key('active_health_conditions_card'),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: const BorderSide(color: ColorTokens.border),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(
+                          Icons.health_and_safety_outlined,
+                          color: ColorTokens.primaryBlue,
+                          size: 18,
+                        ),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Active Consultation • Patient Health Conditions',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (conditionLabels.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: conditionLabels
+                            .map(
+                              (c) => Chip(
+                                visualDensity: VisualDensity.compact,
+                                backgroundColor: ColorTokens.lightBlue,
+                                label: Text(
+                                  c,
+                                  style: const TextStyle(
+                                    color: ColorTokens.primaryBlue,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                      ),
+                    ],
+                    if (allergyLabels.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Allergies: ${allergyLabels.join(', ')}',
+                        style: const TextStyle(
+                          color: ColorTokens.error,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+
+          if (_reports.isNotEmpty || _reportExtractions.isNotEmpty) ...[
+            Card(
+              key: const Key('active_patient_lab_reports_card'),
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: const BorderSide(color: ColorTokens.border),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.description_outlined,
+                          color: ColorTokens.careGreen,
+                          size: 18,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Uploaded Lab Reports (${_reportExtractions.isNotEmpty ? _reportExtractions.length : _reports.length})',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ...(_reportExtractions.isNotEmpty
+                            ? _reportExtractions
+                            : _reports)
+                        .take(5)
+                        .map((rep) {
+                      final title = (rep['file_name'] ??
+                              rep['title'] ??
+                              rep['report_type'] ??
+                              'Lab Report')
+                          .toString();
+                      final summary = (rep['plain_summary'] ??
+                              rep['summary'] ??
+                              rep['diagnosis'] ??
+                              '')
+                          .toString()
+                          .trim();
+                      final dateStr =
+                          (rep['report_date'] ?? rep['created_at'] ?? '')
+                              .toString()
+                              .split('T')
+                              .first;
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: ColorTokens.background,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                dateStr.isNotEmpty ? '$title • $dateStr' : title,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              if (summary.isNotEmpty) ...[
+                                const SizedBox(height: 3),
+                                Text(
+                                  summary,
+                                  maxLines: 3,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: ColorTokens.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
 
           Card(
             elevation: 0,

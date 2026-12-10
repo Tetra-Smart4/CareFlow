@@ -4,6 +4,7 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/follow_up_repository.dart';
 import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/notification_repository.dart';
+import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/consultation_service.dart';
 import '../../../services/queue_service.dart';
@@ -112,6 +113,8 @@ Future<void> showDoctorPatientClinicalSheet({
           .toString()
           .trim();
 
+  final isActiveVisit = PatientRepository.isActiveAppointmentStatus(statusRaw) ||
+      PatientRepository.isActiveQueueStatus(statusRaw);
   final badge = _statusStyle(statusRaw);
 
   await showModalBottomSheet<void>(
@@ -120,7 +123,49 @@ Future<void> showDoctorPatientClinicalSheet({
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
     ),
-    builder: (sheetCtx) => SafeArea(
+    builder: (sheetCtx) {
+      if (!isActiveVisit) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.lock_outline_rounded,
+                  size: 42,
+                  color: ColorTokens.primaryBlue,
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '$patientName • Access Closed',
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                    color: ColorTokens.darkNavy,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'This consultation has ended. Patient health history and reports are locked unless a new appointment is booked.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: ColorTokens.textSecondary,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                OutlinedButton(
+                  onPressed: () => Navigator.pop(sheetCtx),
+                  child: const Text('Close'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      return SafeArea(
       child: SingleChildScrollView(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 22),
@@ -405,7 +450,8 @@ Future<void> showDoctorPatientClinicalSheet({
           ),
         ),
       ),
-    ),
+    );
+    },
   );
 }
 

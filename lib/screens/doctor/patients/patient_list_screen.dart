@@ -43,7 +43,7 @@ class _PatientListScreenState extends State<PatientListScreen> {
   List<Map<String, dynamic>> _patients = [];
   List<Map<String, dynamic>> _waitingQueue = [];
   Map<String, dynamic>? _nextQueuePatient;
-  String _statusFilter = 'all'; // 'all', 'active', 'completed'
+  String _statusFilter = 'active'; // 'active' or 'in_consultation'
 
   StreamSubscription? _apptSub;
   StreamSubscription? _queueSub;
@@ -215,10 +215,18 @@ class _PatientListScreenState extends State<PatientListScreen> {
     final q = _searchController.text.trim().toLowerCase();
     return _patients.where((p) {
       final status = (p['latest_status'] ?? 'confirmed').toString().toLowerCase();
-      final isDone = status == 'completed' || status == 'visited';
-      final isCancelled = status == 'cancelled';
-      if (_statusFilter == 'completed' && !isDone) return false;
-      if (_statusFilter == 'active' && (isDone || isCancelled)) return false;
+      // Strictly hide completed, cancelled, and rejected patients so doctors
+      // only access patients with an active appointment or queue session.
+      if (!PatientRepository.isActiveAppointmentStatus(status) &&
+          !PatientRepository.isActiveQueueStatus(status)) {
+        return false;
+      }
+      if (_statusFilter == 'in_consultation' &&
+          status != 'in_consultation' &&
+          status != 'in_progress' &&
+          status != 'called') {
+        return false;
+      }
 
       if (q.isEmpty) return true;
       final name = (p['full_name'] ?? '').toString().toLowerCase();
@@ -454,17 +462,11 @@ class _PatientListScreenState extends State<PatientListScreen> {
                   ),
                   const SizedBox(height: 10),
 
-                  // Status Filter Chips
+                  // Active Consultation Filter Chips (completed records excluded)
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(
                       children: [
-                        _FilterPill(
-                          label: 'All (${_patients.length})',
-                          selected: _statusFilter == 'all',
-                          onTap: () => setState(() => _statusFilter = 'all'),
-                        ),
-                        const SizedBox(width: 8),
                         _FilterPill(
                           label: 'Booked / Active',
                           selected: _statusFilter == 'active',
@@ -472,10 +474,11 @@ class _PatientListScreenState extends State<PatientListScreen> {
                         ),
                         const SizedBox(width: 8),
                         _FilterPill(
-                          label: 'Completed',
-                          selected: _statusFilter == 'completed',
-                          onTap: () =>
-                              setState(() => _statusFilter = 'completed'),
+                          label: 'In Consultation',
+                          selected: _statusFilter == 'in_consultation',
+                          onTap: () => setState(
+                            () => _statusFilter = 'in_consultation',
+                          ),
                         ),
                       ],
                     ),

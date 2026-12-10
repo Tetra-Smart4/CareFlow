@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/core/theme/color_tokens.dart';
 import 'package:careflow/repositories/appointment_repository.dart';
+import 'package:careflow/repositories/patient_repository.dart';
 import 'package:careflow/services/realtime_service.dart';
 import 'package:careflow/widgets/common/careflow_brand_title.dart';
 import '../patients/doctor_patient_action_helper.dart';
@@ -301,10 +302,7 @@ class _DoctorHomeTabState extends State<DoctorHomeTab> {
   @override
   Widget build(BuildContext context) {
     final activeAppointments = _appointments
-        .where((a) {
-          final st = (a['status'] ?? '').toString().toLowerCase();
-          return st != 'cancelled' && st != 'rejected';
-        })
+        .where((a) => PatientRepository.isActiveAppointmentStatus(a['status']))
         .toList();
 
     return Scaffold(

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'clinic_search_screen.dart';
 
 class DoctorDetailsScreen extends StatelessWidget {
   const DoctorDetailsScreen({super.key});
@@ -45,9 +46,13 @@ class DoctorDetailsScreen extends StatelessWidget {
     final specialization = args['specialization']?.toString().trim() ?? 'General Physician';
     final qualification = args['qualification']?.toString().trim() ?? '';
     final experience = args['experience'];
+    final clinicId = args['clinic_id']?.toString().trim() ?? '';
     final clinicName = args['clinic_name']?.toString().trim() ?? '';
     final clinicCity = args['clinic_city']?.toString().trim() ?? '';
     final clinicAddress = args['clinic_address']?.toString().trim() ?? '';
+    final cLat = (args['clinic_latitude'] as num?)?.toDouble();
+    final cLng = (args['clinic_longitude'] as num?)?.toDouble();
+    final distKm = args['distance_km'];
     final fee = args['approved_fee'] ?? args['consultation_fee'];
     final phone = args['phone']?.toString() ?? '';
     final gender = args['gender']?.toString() ?? '';
@@ -106,8 +111,39 @@ class DoctorDetailsScreen extends StatelessWidget {
                 leading: const Icon(Icons.local_hospital_outlined),
                 title: Text(clinicName),
                 subtitle: Text(
-                  [clinicAddress, clinicCity].where((s) => s.isNotEmpty).join(', '),
+                  [
+                    [clinicAddress, clinicCity].where((s) => s.isNotEmpty).join(', '),
+                    if (distKm != null) '$distKm km away',
+                  ].where((s) => s.isNotEmpty).join(' • '),
                 ),
+                trailing: IconButton(
+                  tooltip: 'Open in Google Maps',
+                  icon: const Icon(Icons.map_outlined),
+                  onPressed: () => launchClinicGoogleMaps(
+                    latitude: cLat,
+                    longitude: cLng,
+                    name: clinicName,
+                    address: clinicAddress,
+                    city: clinicCity,
+                    context: context,
+                  ),
+                ),
+                onTap: clinicId.isEmpty
+                    ? null
+                    : () => Navigator.pushNamed(
+                          context,
+                          '/patient/clinics/detail',
+                          arguments: {
+                            'id': clinicId,
+                            'clinic_id': clinicId,
+                            'name': clinicName,
+                            'address': clinicAddress,
+                            'city': clinicCity,
+                            'latitude': cLat,
+                            'longitude': cLng,
+                            'distance_km': distKm,
+                          },
+                        ),
               ),
             ),
           if (fee != null)
@@ -149,6 +185,21 @@ class DoctorDetailsScreen extends StatelessWidget {
               ),
             ),
           const SizedBox(height: 20),
+          if (clinicName.isNotEmpty || clinicAddress.isNotEmpty || clinicCity.isNotEmpty) ...[
+            OutlinedButton.icon(
+              onPressed: () => launchClinicGoogleMaps(
+                latitude: cLat,
+                longitude: cLng,
+                name: clinicName.isNotEmpty ? clinicName : name,
+                address: clinicAddress,
+                city: clinicCity,
+                context: context,
+              ),
+              icon: const Icon(Icons.map_outlined),
+              label: const Text('Open Clinic in Google Maps'),
+            ),
+            const SizedBox(height: 10),
+          ],
           ElevatedButton.icon(
             onPressed: () {
               Navigator.pushNamed(

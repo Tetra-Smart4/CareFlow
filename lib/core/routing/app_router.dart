@@ -38,6 +38,7 @@ import 'package:careflow/screens/auth/role_selection_screen.dart';
 
 import 'package:careflow/screens/patient/dashboard/patient_dashboard.dart';
 
+import 'package:careflow/screens/patient/doctors/clinic_search_screen.dart';
 import 'package:careflow/screens/patient/doctors/doctor_search_screen.dart';
 import 'package:careflow/screens/patient/doctors/doctor_details_screen.dart';
 import 'package:careflow/screens/patient/doctors/doctor_availability_screen.dart';
@@ -329,7 +330,17 @@ class AppRouter {
       (_) => const PatientDashboard(),
     ),
 
-    // Doctors
+    // Doctors & Clinics
+    '/patient/clinics/search': _guarded(
+      _patientRoles,
+      (_) => const ClinicSearchScreen(),
+    ),
+
+    '/patient/clinics/detail': _guarded(
+      _patientRoles,
+      (_) => const ClinicDetailsScreen(),
+    ),
+
     '/patient/doctors/search': _guarded(
       _patientRoles,
       (_) => const DoctorSearchScreen(),

@@ -166,32 +166,40 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "patient_id is required." }, 400);
     }
 
-    // 3. Confirm active, non-revoked, unexpired grant in careflow_doctor_access_grants
+    // 3. Confirm active consultation/appointment access via careflow_has_active_access
     let hasGrant = false;
     try {
-      const { data: grants, error: grantError } = await supabaseClient
-        .from("careflow_doctor_access_grants")
-        .select("id, is_revoked, expires_at, granted_at")
-        .eq("patient_id", patientId)
-        .eq("doctor_id", doctorId)
-        .eq("is_revoked", false)
-        .order("granted_at", { ascending: false })
-        .limit(10);
+      const { data: activeAccess, error: rpcErr } = await supabaseClient.rpc(
+        "careflow_has_active_access",
+        { p_patient_id: patientId, p_doctor_id: doctorId },
+      );
+      if (!rpcErr && activeAccess === true) {
+        hasGrant = true;
+      } else {
+        const { data: grants, error: grantError } = await supabaseClient
+          .from("careflow_doctor_access_grants")
+          .select("id, is_revoked, expires_at, granted_at")
+          .eq("patient_id", patientId)
+          .eq("doctor_id", doctorId)
+          .eq("is_revoked", false)
+          .order("granted_at", { ascending: false })
+          .limit(10);
 
-      if (grantError) {
-        console.error(
-          "[careflow-doctor-brief] Grant lookup error:",
-          grantError,
-        );
-      } else if (Array.isArray(grants)) {
-        const nowMs = Date.now();
-        hasGrant = grants.some((grant) => {
-          const notRevoked = grant.is_revoked === false;
-          const notExpired =
-            !grant.expires_at ||
-            new Date(String(grant.expires_at)).getTime() > nowMs;
-          return notRevoked && notExpired;
-        });
+        if (grantError) {
+          console.error(
+            "[careflow-doctor-brief] Grant lookup error:",
+            grantError,
+          );
+        } else if (Array.isArray(grants)) {
+          const nowMs = Date.now();
+          hasGrant = grants.some((grant) => {
+            const notRevoked = grant.is_revoked === false;
+            const notExpired =
+              !grant.expires_at ||
+              new Date(String(grant.expires_at)).getTime() > nowMs;
+            return notRevoked && notExpired;
+          });
+        }
       }
     } catch (grantErr) {
       console.error("[careflow-doctor-brief] Grant lookup exception:", grantErr);
@@ -211,6 +219,7 @@ Deno.serve(async (req: Request) => {
     const [
       rawProfileRes,
       aiMemoryRes,
+      healthMemoryRes,
       conditionsRes,
       allergiesRes,
       medicalHistoryRes,
@@ -236,6 +245,16 @@ Deno.serve(async (req: Request) => {
         .select("category, fact_key, fact_value, updated_at")
         .eq("patient_id", patientId)
         .order("updated_at", { ascending: false })
+        .then((r) => r.data || [])
+        .catch(() => []),
+
+      // LAYER 1 supplemental: CareFlow AI Health Memory conditions/symptoms
+      supabaseClient
+        .from("careflow_patient_health_memory")
+        .select("category, condition_key, condition_label, severity, notes, last_updated_at")
+        .eq("patient_id", patientId)
+        .eq("is_active", true)
+        .order("last_updated_at", { ascending: false })
         .then((r) => r.data || [])
         .catch(() => []),
 
@@ -329,6 +348,7 @@ Deno.serve(async (req: Request) => {
 
     const patientProfile = buildIdentitySummary(rawProfileRes);
     const aiMemory = Array.isArray(aiMemoryRes) ? aiMemoryRes : [];
+    const healthMemory = Array.isArray(healthMemoryRes) ? healthMemoryRes : [];
     const conditions = Array.isArray(conditionsRes) ? conditionsRes : [];
     const allergies = Array.isArray(allergiesRes) ? allergiesRes : [];
     const dailyLogs = Array.isArray(dailyLogsRes) ? dailyLogsRes : [];
@@ -378,6 +398,7 @@ RULES:
       patient_id: patientId,
       patient_profile: patientProfile,
       permanent_memory: aiMemory,
+      health_profile_memory: healthMemory,
       conditions,
       allergies,
       medical_questionnaire: medicalHistoryRes,

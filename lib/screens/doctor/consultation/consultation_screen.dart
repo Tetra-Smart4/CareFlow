@@ -7,6 +7,7 @@ import '../../../repositories/inventory_repository.dart';
 import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/medicine_repository.dart';
 import '../../../repositories/notification_repository.dart';
+import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/consultation_service.dart';
 import '../../../services/queue_service.dart';
@@ -43,11 +44,15 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final InventoryRepository _inventoryRepo = InventoryRepository();
   final QueueService _queueService = QueueService();
   final ReportAnalysisService _reportService = ReportAnalysisService();
+  final PatientRepository _patientRepo = PatientRepository();
 
   int _step = 0;
   bool _saving = false;
   bool _argsParsed = false;
   bool _supabaseReady = false;
+
+  List<String> _activeConditions = [];
+  List<Map<String, dynamic>> _activeReports = [];
 
   String _patientId = '';
   String _patientName = 'Patient';
@@ -209,13 +214,69 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
           _mergeCatalogSuggestions(injected);
         }
       }
+      if (rawArgs['active_conditions'] is List) {
+        _activeConditions = List<String>.from(
+          rawArgs['active_conditions'] as List,
+        );
+      }
+      if (rawArgs['active_reports'] is List) {
+        _activeReports = List<Map<String, dynamic>>.from(
+          rawArgs['active_reports'] as List,
+        );
+      }
     } else if (rawArgs is String && rawArgs.isNotEmpty) {
       _patientId = rawArgs;
     }
 
     if (_supabaseReady) {
       _loadClinicAndCatalogMedicines();
+      if (_patientId.isNotEmpty) {
+        _loadActivePatientContext();
+      }
     }
+  }
+
+  Future<void> _loadActivePatientContext() async {
+    try {
+      final ctx = await _patientRepo.loadActivePatientClinicalContext(_patientId);
+      if (!mounted || ctx['has_access'] != true) return;
+      final labels = <String>{};
+      final hm = List<Map<String, dynamic>>.from(
+        ctx['health_memory'] as List? ?? const [],
+      );
+      for (final m in hm) {
+        final lbl = (m['condition_label'] ?? m['condition_key'] ?? '').toString().trim();
+        if (lbl.isNotEmpty) labels.add(lbl);
+      }
+      final conds = List<Map<String, dynamic>>.from(
+        ctx['conditions'] as List? ?? const [],
+      );
+      for (final c in conds) {
+        final lbl = (c['condition_name'] ?? c['name'] ?? '').toString().trim();
+        if (lbl.isNotEmpty) labels.add(lbl);
+      }
+      final aiMem = List<Map<String, dynamic>>.from(
+        ctx['ai_memory'] as List? ?? const [],
+      );
+      for (final m in aiMem) {
+        if ((m['category'] ?? '').toString().toLowerCase() == 'condition') {
+          final v = (m['fact_value'] ?? m['fact_key'] ?? '').toString().trim();
+          if (v.isNotEmpty) labels.add(v);
+        }
+      }
+      final exts = List<Map<String, dynamic>>.from(
+        ctx['report_extractions'] as List? ?? const [],
+      );
+      final reps = exts.isNotEmpty
+          ? exts
+          : List<Map<String, dynamic>>.from(
+              ctx['reports'] as List? ?? const [],
+            );
+      setState(() {
+        _activeConditions = labels.toList();
+        _activeReports = reps.take(3).toList();
+      });
+    } catch (_) {}
   }
 
   Future<void> _loadClinicAndCatalogMedicines() async {
@@ -673,23 +734,8 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
         } catch (_) {}
       }
 
-      // 5. Mark appointment and queue entry completed
-      if (_appointmentId.isNotEmpty) {
-        try {
-          await client.from('careflow_appointments').update({
-            'status': 'completed',
-            'consultation_completed_at':
-                DateTime.now().toUtc().toIso8601String(),
-          }).eq('id', _appointmentId);
-        } catch (_) {}
-      }
-      if (_queueId.isNotEmpty) {
-        try {
-          await _queueService.updateStatus(_queueId, 'COMPLETED');
-        } catch (_) {}
-      }
-
-      // 6. Archive structured summary into careflow_reports + careflow_report_extractions
+      // 5. Archive structured summary into careflow_reports + careflow_report_extractions
+      //    and notify patient BEFORE revoking active consultation access.
       try {
         final vitalMetrics = <Map<String, dynamic>>[
           if (_bpCtrl.text.trim().isNotEmpty)
@@ -749,7 +795,7 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
         );
       } catch (_) {}
 
-      // 7. Notify Patient immediately in careflow_notifications
+      // 6. Notify Patient immediately in careflow_notifications
       try {
         await _notificationRepo.notifyPatient(
           patientId: _patientId,
@@ -761,6 +807,28 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
               consultationId ?? (_appointmentId.isNotEmpty ? _appointmentId : null),
         );
       } catch (_) {}
+
+      // 7. Mark appointment and queue entry completed & revoke detailed medical access
+      if (_appointmentId.isNotEmpty) {
+        try {
+          await client.from('careflow_appointments').update({
+            'status': 'completed',
+            'consultation_completed_at':
+                DateTime.now().toUtc().toIso8601String(),
+          }).eq('id', _appointmentId);
+        } catch (_) {}
+        try {
+          await client.rpc(
+            'careflow_revoke_doctor_access',
+            params: {'p_appointment_id': _appointmentId},
+          );
+        } catch (_) {}
+      }
+      if (_queueId.isNotEmpty) {
+        try {
+          await _queueService.updateStatus(_queueId, 'COMPLETED');
+        } catch (_) {}
+      }
 
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -980,6 +1048,70 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
                     ],
                   ),
                 ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
+
+        if (_activeConditions.isNotEmpty || _activeReports.isNotEmpty) ...[
+          Container(
+            key: const Key('consultation_active_health_context'),
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: ColorTokens.lightBlue,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: ColorTokens.primaryBlue.withValues(alpha: 0.25),
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Patient Health Memory & Past Lab Reports',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: ColorTokens.primaryBlue,
+                  ),
+                ),
+                if (_activeConditions.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: _activeConditions
+                        .map(
+                          (c) => Chip(
+                            visualDensity: VisualDensity.compact,
+                            label: Text(c, style: const TextStyle(fontSize: 12)),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+                if (_activeReports.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  ..._activeReports.map((r) {
+                    final rTitle =
+                        (r['file_name'] ?? r['title'] ?? 'Lab Report').toString();
+                    final rSummary =
+                        (r['plain_summary'] ?? r['diagnosis'] ?? '').toString().trim();
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        rSummary.isNotEmpty ? '• $rTitle: $rSummary' : '• $rTitle',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: ColorTokens.darkNavy,
+                        ),
+                      ),
+                    );
+                  }),
+                ],
               ],
             ),
           ),
