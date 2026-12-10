@@ -8,6 +8,7 @@ import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../services/ai_health_service.dart';
 import '../../../services/report_analysis_service.dart';
+import 'careflow_ai_widgets.dart';
 
 class AiChatScreen extends StatefulWidget {
   const AiChatScreen({
@@ -15,18 +16,32 @@ class AiChatScreen extends StatefulWidget {
     this.initialPrompt,
     this.openUploadOnStart = false,
     this.startVoiceOnStart = false,
+    this.aiServiceForTesting,
+    this.initialLoadingForTesting,
+    this.initialLogsForTesting,
+    this.nearbyClinicsLoaderForTesting,
+    this.launchUrlForTesting,
+    this.uploadReportForTesting,
   });
 
   final String? initialPrompt;
   final bool openUploadOnStart;
   final bool startVoiceOnStart;
+  final AiHealthService? aiServiceForTesting;
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialLogsForTesting;
+  final Future<List<Map<String, dynamic>>> Function(String? query)?
+      nearbyClinicsLoaderForTesting;
+  final Future<bool> Function(Uri uri)? launchUrlForTesting;
+  final Future<Map<String, dynamic>> Function()? uploadReportForTesting;
 
   @override
   State<AiChatScreen> createState() => _AiChatScreenState();
 }
 
 class _AiChatScreenState extends State<AiChatScreen> {
-  final AiHealthService _service = AiHealthService();
+  late final AiHealthService _service =
+      widget.aiServiceForTesting ?? AiHealthService();
   final ReportAnalysisService _reportService = ReportAnalysisService();
   final TextEditingController _controller = TextEditingController();
   final ScrollController _scrollController = ScrollController();
@@ -43,7 +58,16 @@ class _AiChatScreenState extends State<AiChatScreen> {
   @override
   void initState() {
     super.initState();
-    _fetchLogs();
+    if (widget.initialLogsForTesting != null) {
+      _logs = widget.initialLogsForTesting!
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _fetchLogs();
+    }
   }
 
   @override
@@ -58,7 +82,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
     final args = ModalRoute.of(context)?.settings.arguments;
     if (args is Map) {
-      prompt ??= args['initial_prompt']?.toString() ?? args['prompt']?.toString();
+      prompt ??=
+          args['initial_prompt']?.toString() ?? args['prompt']?.toString();
       if (args['open_upload'] == true) shouldOpenUpload = true;
       if (args['start_voice'] == true) shouldStartVoice = true;
     }
@@ -88,7 +113,16 @@ class _AiChatScreenState extends State<AiChatScreen> {
     super.dispose();
   }
 
+  User? _currentUser() {
+    try {
+      return Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<Map<String, dynamic>?> _tryGetLocationContext() async {
+    if (widget.aiServiceForTesting != null) return null;
     try {
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
       if (!serviceEnabled) return null;
@@ -172,7 +206,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Future<void> _fetchLogs() async {
     setState(() => _loading = true);
-    final user = Supabase.instance.client.auth.currentUser;
+    final user = _currentUser();
     if (user != null) {
       final data = await _service.loadLogs(
         patientId: user.id,
@@ -240,13 +274,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _inputFocusNode.requestFocus();
   }
 
-  Future<void> _sendMessage([String? presetMessage]) async {
-    final text = (presetMessage ?? _controller.text).trim();
-    if (text.isEmpty || _sending) return;
-
+  List<Map<String, String>> _buildHistory({int? excludeIndex}) {
     final history = <Map<String, String>>[];
-    final recentTurns = _logs.length > 6 ? _logs.sublist(_logs.length - 6) : _logs;
-    for (final entry in recentTurns) {
+    final start = _logs.length > 8 ? _logs.length - 8 : 0;
+    for (int i = start; i < _logs.length; i++) {
+      if (excludeIndex != null && i >= excludeIndex) break;
+      final entry = _logs[i];
       if (entry['is_error'] == true || entry['is_optimistic'] == true) continue;
       final userMsg = entry['raw_message']?.toString().trim() ?? '';
       final aiMsg = entry['ai_reply']?.toString().trim() ?? '';
@@ -257,30 +290,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
         history.add({'role': 'model', 'text': aiMsg});
       }
     }
+    return history;
+  }
 
-    _controller.clear();
-    final nowIso = DateTime.now().toIso8601String();
-    setState(() {
-      _sending = true;
-      _logs.add({
-        'raw_message': text,
-        'ai_reply': null,
-        'structured_tags': null,
-        'saved_memories': const <Map<String, dynamic>>[],
-        'created_at': nowIso,
-        'is_optimistic': true,
-      });
-    });
-    _scrollToBottom();
-
-    final locationCtx = await _tryGetLocationContext();
-    final result = await _service.sendMessage(
-      message: text,
-      targetDate: _selectedDateStr,
-      history: history,
-      location: locationCtx,
-    );
-
+  Map<String, dynamic> _mapResultToLog({
+    required String rawMessage,
+    required Map<String, dynamic> result,
+    String? fallbackId,
+    bool isEdited = false,
+  }) {
     final rawReply =
         (result['response'] ?? result['reply'])?.toString().trim() ?? '';
     final replyText = rawReply.isNotEmpty
@@ -307,90 +325,369 @@ class _AiChatScreenState extends State<AiChatScreen> {
             .map((e) => Map<String, dynamic>.from(e))
             .toList()
         : <Map<String, dynamic>>[];
+    final careDiagram = result['care_diagram'] is Map
+        ? Map<String, dynamic>.from(result['care_diagram'] as Map)
+        : null;
+    final generatedImageUrl = result['generated_image_url']?.toString();
+    final savedLog = result['saved_log'] is Map
+        ? Map<String, dynamic>.from(result['saved_log'] as Map)
+        : null;
+
+    final resolvedId = savedLog?['id'] ?? fallbackId;
+
+    return {
+      'id': ?resolvedId,
+      'raw_message': rawMessage,
+      'ai_reply': replyText,
+      'is_edited': isEdited,
+      'intent': result['mode'] ?? result['intent'],
+      'should_log_to_timeline':
+          result['log_to_timeline'] ?? result['should_log_to_timeline'],
+      'structured_tags': result['structured_tags'],
+      'saved_memories': savedMemories,
+      'persistence': persistence,
+      'recommended_doctors': recDoctors,
+      'medicine_info': medInfo,
+      'care_diagram': ?careDiagram,
+      if (generatedImageUrl != null && generatedImageUrl.isNotEmpty)
+        'generated_image_url': generatedImageUrl,
+      'log_date': result['log_date'],
+      'created_at':
+          savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
+      'is_error':
+          result['is_error'] == true || persistence['db_saved'] == false,
+    };
+  }
+
+  Future<void> _sendMessage([String? presetMessage]) async {
+    final text = (presetMessage ?? _controller.text).trim();
+    if (text.isEmpty || _sending) return;
+
+    final history = _buildHistory();
+    _controller.clear();
+    final nowIso = DateTime.now().toIso8601String();
+    setState(() {
+      _sending = true;
+      _logs.add({
+        'raw_message': text,
+        'ai_reply': null,
+        'structured_tags': null,
+        'saved_memories': const <Map<String, dynamic>>[],
+        'created_at': nowIso,
+        'is_optimistic': true,
+      });
+    });
+    _scrollToBottom();
+
+    final locationCtx = await _tryGetLocationContext();
+    final result = await _service.sendMessage(
+      message: text,
+      targetDate: _selectedDateStr,
+      history: history,
+      location: locationCtx,
+    );
 
     if (mounted) {
       setState(() {
         _sending = false;
         final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
         if (lastIdx != -1) {
-          _logs[lastIdx] = {
-            'raw_message': text,
-            'ai_reply': replyText,
-            'intent': result['mode'] ?? result['intent'],
-            'should_log_to_timeline':
-                result['log_to_timeline'] ?? result['should_log_to_timeline'],
-            'structured_tags': result['structured_tags'],
-            'saved_memories': savedMemories,
-            'persistence': persistence,
-            'recommended_doctors': recDoctors,
-            'medicine_info': medInfo,
-            'log_date': result['log_date'],
-            'created_at':
-                result['saved_log']?['created_at'] ?? DateTime.now().toIso8601String(),
-            'is_error': result['is_error'] == true ||
-                persistence['db_saved'] == false,
-          };
+          _logs[lastIdx] = _mapResultToLog(rawMessage: text, result: result);
         }
       });
       _scrollToBottom();
     }
   }
 
+  Future<void> _editUserMessage(int index, Map<String, dynamic> log) async {
+    if (_sending) return;
+    final originalText = log['raw_message']?.toString() ?? '';
+    final logId = log['id']?.toString();
+
+    final updatedText = await showDialog<String>(
+      context: context,
+      builder: (dialogCtx) => _EditMessageDialog(initialText: originalText),
+    );
+
+    if (updatedText == null ||
+        updatedText.trim().isEmpty ||
+        updatedText.trim() == originalText.trim() ||
+        !mounted) {
+      return;
+    }
+
+    final edited = updatedText.trim();
+    final history = _buildHistory(excludeIndex: index);
+
+    setState(() {
+      _sending = true;
+      _logs[index] = {
+        ...log,
+        'raw_message': edited,
+        'ai_reply': null,
+        'is_edited': true,
+        'is_optimistic': true,
+      };
+    });
+
+    final locationCtx = await _tryGetLocationContext();
+    final result = (logId != null && logId.isNotEmpty)
+        ? await _service.editAndRegenerateMessage(
+            logId: logId,
+            updatedMessage: edited,
+            targetDate: _selectedDateStr,
+            history: history,
+            location: locationCtx,
+          )
+        : await _service.sendMessage(
+            message: edited,
+            targetDate: _selectedDateStr,
+            history: history,
+            location: locationCtx,
+          );
+
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _logs[index] = _mapResultToLog(
+        rawMessage: edited,
+        result: result,
+        fallbackId: logId,
+        isEdited: true,
+      );
+    });
+  }
+
+  Future<void> _deleteSingleMessage(
+    int index,
+    Map<String, dynamic> log, {
+    required String target,
+  }) async {
+    final logId = log['id']?.toString();
+    if (logId != null && logId.isNotEmpty) {
+      await _service.deleteMessage(logId: logId, target: target);
+    }
+
+    if (!mounted) return;
+    setState(() {
+      final rawMsg = (log['raw_message'] ?? '').toString().trim();
+      final aiReply = (log['ai_reply'] ?? '').toString().trim();
+
+      if (target == 'user') {
+        if (aiReply.isEmpty) {
+          _logs.removeAt(index);
+        } else {
+          _logs[index] = {...log, 'raw_message': ''};
+        }
+      } else if (target == 'ai') {
+        if (rawMsg.isEmpty) {
+          _logs.removeAt(index);
+        } else {
+          _logs[index] = {
+            ...log,
+            'ai_reply': null,
+            'care_diagram': null,
+            'generated_image_url': null,
+          };
+        }
+      } else {
+        _logs.removeAt(index);
+      }
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Message removed from chat.'),
+        duration: Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _confirmAndDeleteChat() async {
+    if (_logs.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Delete Chat History?'),
+        content: Text(
+          _selectedDateStr != null
+              ? 'Delete all messages from $_selectedDateStr?'
+              : 'Remove this entire CareFlow AI conversation thread from chat history?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('confirm_delete_chat_btn'),
+            style: FilledButton.styleFrom(backgroundColor: AppColors.error),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Delete Chat'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    final user = _currentUser();
+    if (user != null) {
+      await _service.deleteChatThread(
+        patientId: user.id,
+        logDate: _selectedDateStr,
+      );
+    }
+    if (!mounted) return;
+    setState(() => _logs.clear());
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Chat conversation deleted.')),
+    );
+  }
+
+  Future<void> _openNearestClinicsSheet({
+    String? medicineName,
+    String? clinicQuery,
+  }) async {
+    final isMed = medicineName != null && medicineName.trim().isNotEmpty;
+    final title = isMed
+        ? 'Nearest Clinics & Pharmacies'
+        : 'Certified Clinics & Hospitals';
+    final subtitle = isMed
+        ? 'Confirm $medicineName or visit an approved clinic near you'
+        : 'Approved CareFlow clinics & hospitals near you';
+    final mapsQuery = isMed
+        ? '$medicineName pharmacy clinic hospital near me'
+        : (clinicQuery != null && clinicQuery.trim().isNotEmpty && clinicQuery != 'search'
+            ? '$clinicQuery clinic hospital near me'
+            : 'clinic hospital near me');
+
+    var clinics = <Map<String, dynamic>>[];
+    var sheetLoading = true;
+    var loadStarted = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setSheetState) {
+          if (sheetLoading && !loadStarted) {
+            loadStarted = true;
+            Future<void>.microtask(() async {
+              final loaded = widget.nearbyClinicsLoaderForTesting != null
+                  ? await widget.nearbyClinicsLoaderForTesting!(clinicQuery)
+                  : await _service.fetchNearbyClinics(
+                      specialtyHint: clinicQuery,
+                    );
+              if (sheetCtx.mounted) {
+                setSheetState(() {
+                  clinics = loaded;
+                  sheetLoading = false;
+                });
+              }
+            });
+          }
+
+          return CareFlowNearestClinicsSheet(
+            title: title,
+            subtitle: subtitle,
+            searchQuery: mapsQuery,
+            clinics: clinics,
+            loading: sheetLoading,
+            launchUrlCallback: widget.launchUrlForTesting,
+            onBookClinicTap: () {
+              Navigator.pop(sheetCtx);
+              if (mounted) {
+                Navigator.pushNamed(context, '/patient/doctors');
+              }
+            },
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> _pickAndUploadReport() async {
     try {
-      final PlatformFile? file = await FilePicker.pickFile(
-        type: FileType.custom,
-        allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
-      );
+      Map<String, dynamic> extraction;
+      var displayFileName = 'Uploaded image/report';
 
-      if (file == null) return;
-
-      final Uint8List bytes = await file.readAsBytes();
-      if (bytes.isEmpty) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('Could not read selected file.')),
-          );
-        }
-        return;
-      }
-
-      final user = Supabase.instance.client.auth.currentUser;
-      if (user == null) return;
-
-      final rawExt = file.extension?.toLowerCase() ??
-          (file.name.contains('.') ? file.name.split('.').last.toLowerCase() : 'pdf');
-      final mimeType = rawExt == 'pdf'
-          ? 'application/pdf'
-          : rawExt == 'png'
-              ? 'image/png'
-              : 'image/jpeg';
-
-      setState(() {
-        _sending = true;
-        _logs.add({
-          'raw_message': 'Uploaded medical report: ${file.name}',
-          'ai_reply': null,
-          'structured_tags': null,
-          'saved_memories': const <Map<String, dynamic>>[],
-          'created_at': DateTime.now().toIso8601String(),
-          'is_optimistic': true,
+      if (widget.uploadReportForTesting != null) {
+        setState(() {
+          _sending = true;
+          _logs.add({
+            'raw_message': 'Uploaded medical report: lab_report.jpg',
+            'ai_reply': null,
+            'structured_tags': null,
+            'saved_memories': const <Map<String, dynamic>>[],
+            'created_at': DateTime.now().toIso8601String(),
+            'is_optimistic': true,
+          });
         });
-      });
-      _scrollToBottom();
+        extraction = await widget.uploadReportForTesting!();
+        displayFileName =
+            (extraction['file_name'] ?? 'lab_report.jpg').toString();
+      } else {
+        final PlatformFile? file = await FilePicker.pickFile(
+          type: FileType.custom,
+          allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp'],
+        );
+        if (file == null) return;
+        displayFileName = file.name;
 
-      final extraction = await _reportService.uploadAndAnalyze(
-        patientId: user.id,
-        fileName: file.name,
-        bytes: bytes,
-        mimeType: mimeType,
-      );
+        final Uint8List bytes = await file.readAsBytes();
+        if (bytes.isEmpty) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('Could not read selected file.')),
+            );
+          }
+          return;
+        }
+
+        final user = _currentUser();
+        if (user == null) return;
+
+        final rawExt = file.extension?.toLowerCase() ??
+            (file.name.contains('.')
+                ? file.name.split('.').last.toLowerCase()
+                : 'pdf');
+        final mimeType = rawExt == 'pdf'
+            ? 'application/pdf'
+            : rawExt == 'png'
+                ? 'image/png'
+                : rawExt == 'webp'
+                    ? 'image/webp'
+                    : 'image/jpeg';
+
+        setState(() {
+          _sending = true;
+          _logs.add({
+            'raw_message': 'Uploaded medical report: $displayFileName',
+            'ai_reply': null,
+            'structured_tags': null,
+            'saved_memories': const <Map<String, dynamic>>[],
+            'created_at': DateTime.now().toIso8601String(),
+            'is_optimistic': true,
+          });
+        });
+        _scrollToBottom();
+
+        extraction = await _reportService.uploadAndAnalyze(
+          patientId: user.id,
+          fileName: displayFileName,
+          bytes: bytes,
+          mimeType: mimeType,
+        );
+      }
 
       final persistence = extraction['persistence'] is Map
           ? Map<String, dynamic>.from(extraction['persistence'] as Map)
           : <String, dynamic>{};
-      final isVerifiedSaved = persistence['storage_saved'] == true &&
-          persistence['db_saved'] == true;
+      final isVerifiedSaved =
+          persistence['storage_saved'] == true && persistence['db_saved'] == true;
 
       if (!isVerifiedSaved) {
         throw Exception(
@@ -400,18 +697,38 @@ class _AiChatScreenState extends State<AiChatScreen> {
       }
 
       final summary = (extraction['plain_summary'] ??
-              'Your report "${file.name}" was analyzed.')
+              'Your file "$displayFileName" was analyzed and saved.')
           .toString()
           .trim();
       final type = (extraction['report_type'] ?? 'Medical Report').toString();
       final date = (extraction['report_date'] ?? '').toString().trim();
-      final dateLabel = date.isNotEmpty ? ' ($date)' : '';
+      final diagnosis = (extraction['diagnosis'] ?? '').toString().trim();
+      final metrics = extraction['extracted_metrics'] is List
+          ? (extraction['extracted_metrics'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      final medicines = extraction['medicines'] is List
+          ? (extraction['medicines'] as List)
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
       final flagged = _cleanList(extraction['flagged_findings']);
-      final flaggedSection = flagged.isNotEmpty
-          ? '\n\nKey highlights:\n• ${flagged.join('\n• ')}'
-          : '';
 
-      final aiText = '$type$dateLabel\n\n$summary$flaggedSection';
+      final lines = <String>[
+        '**$type${date.isNotEmpty ? ' ($date)' : ''}**',
+        summary,
+      ];
+      if (diagnosis.isNotEmpty) {
+        lines.add('**Diagnosis Noted:** $diagnosis');
+      }
+      if (flagged.isNotEmpty) {
+        lines.add('**Key Highlights:** ${flagged.join(' • ')}');
+      }
+
+      final logId = persistence['log_id']?.toString();
 
       if (mounted) {
         setState(() {
@@ -419,9 +736,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
           final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
           if (lastIdx != -1) {
             _logs[lastIdx] = {
-              'raw_message': 'Uploaded medical report: ${file.name}',
-              'ai_reply': aiText,
-              'structured_tags': null,
+              'id': ?logId,
+              'raw_message': 'Uploaded medical report: $displayFileName',
+              'ai_reply': lines.join('\n\n'),
+              'structured_tags': {
+                'diagnosis': diagnosis,
+                'medicines': medicines,
+                'extracted_metrics': metrics,
+              },
               'saved_memories': const <Map<String, dynamic>>[],
               'persistence': persistence,
               'created_at': DateTime.now().toIso8601String(),
@@ -487,7 +809,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         elevation: 0.5,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-          onPressed: () => Navigator.pop(context),
+          onPressed: () => Navigator.maybePop(context),
         ),
         title: Row(
           children: [
@@ -520,12 +842,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 16,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w800,
                       color: AppColors.textPrimary,
                     ),
                   ),
                   const Text(
-                    'Health Companion & Multi-Year History',
+                    'Health Profile Memory & Care Assistant',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -548,9 +870,19 @@ class _AiChatScreenState extends State<AiChatScreen> {
               color: _selectedDate != null
                   ? AppColors.primaryBlue
                   : AppColors.textSecondary,
-              size: 22,
+              size: 21,
             ),
             onPressed: _selectDate,
+          ),
+          IconButton(
+            key: const Key('delete_chat_btn'),
+            tooltip: 'Delete Chat',
+            icon: Icon(
+              Icons.delete_sweep_rounded,
+              color: _logs.isEmpty ? AppColors.muted : AppColors.error,
+              size: 23,
+            ),
+            onPressed: _logs.isEmpty ? null : _confirmAndDeleteChat,
           ),
           const SizedBox(width: 4),
         ],
@@ -565,8 +897,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     ? _buildEmptyState()
                     : _buildChatList(),
           ),
-          _buildDisclaimer(),
           _buildInputBar(),
+          _buildDisclaimer(),
         ],
       ),
     );
@@ -586,7 +918,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Showing logs for $_selectedDateStr',
+              'Showing chat for $_selectedDateStr',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
@@ -653,7 +985,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
             Text(
               _selectedDate != null
                   ? 'No messages or health logs found for $_selectedDateStr.'
-                  : 'Ask health questions, log medicines or symptoms, or review years of uploaded medical reports in plain language.',
+                  : 'Ask health questions, log conditions like diabetes or cold, upload lab photos or prescriptions, or request a visual care diagram.',
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 13,
@@ -673,28 +1005,28 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   () => _sendMessage('How to recover from cold?'),
                 ),
                 _buildQuickChip(
+                  Icons.schema_rounded,
+                  'Show fever care diagram',
+                  () => _sendMessage('Show me a diagram for fever home care'),
+                ),
+                _buildQuickChip(
+                  Icons.upload_file_rounded,
+                  'Upload Report / Photo',
+                  _pickAndUploadReport,
+                ),
+                _buildQuickChip(
+                  Icons.local_hospital_outlined,
+                  'Nearest clinics',
+                  () => _openNearestClinicsSheet(clinicQuery: 'search'),
+                ),
+                _buildQuickChip(
                   Icons.description_outlined,
                   'Explain my last report',
                   () => _sendMessage('Explain my last report in simple terms.'),
                 ),
                 _buildQuickChip(
-                  Icons.local_hospital_outlined,
-                  'Find a nearby doctor',
-                  () => _sendMessage('Find an approved doctor at a nearby clinic.'),
-                ),
-                _buildQuickChip(
-                  Icons.edit_note_rounded,
-                  'Log how I feel today',
-                  () => _prefillPrompt('Today I feel '),
-                ),
-                _buildQuickChip(
-                  Icons.upload_file_rounded,
-                  'Upload report (PDF/Photo)',
-                  _pickAndUploadReport,
-                ),
-                _buildQuickChip(
                   Icons.calendar_today_rounded,
-                  'Check a past date',
+                  'Check past date',
                   _selectDate,
                 ),
               ],
@@ -734,9 +1066,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
       itemCount: _logs.length,
       itemBuilder: (context, index) {
         final log = _logs[index];
-        final rawMessage = log['raw_message']?.toString() ?? '';
+        final rawMessage = log['raw_message']?.toString().trim() ?? '';
         final aiReply = log['ai_reply']?.toString();
-        final structuredTags = log['structured_tags'];
+        final isEdited = log['is_edited'] == true;
+        final structuredTags = log['structured_tags'] is Map
+            ? Map<String, dynamic>.from(log['structured_tags'] as Map)
+            : null;
         final rawMemories = log['saved_memories'];
         final savedMemories = rawMemories is List
             ? rawMemories
@@ -759,6 +1094,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 .map((e) => Map<String, dynamic>.from(e))
                 .toList()
             : <Map<String, dynamic>>[];
+        final careDiagram = log['care_diagram'] is Map
+            ? Map<String, dynamic>.from(log['care_diagram'] as Map)
+            : (structuredTags?['care_diagram'] is Map
+                ? Map<String, dynamic>.from(structuredTags!['care_diagram'] as Map)
+                : null);
+        final generatedImageUrl = (log['generated_image_url'] ??
+                structuredTags?['generated_image_url'])
+            ?.toString();
         final timeLabel = _formatTimestamp(log['created_at']);
 
         return Column(
@@ -771,7 +1114,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Container(
-                      margin: const EdgeInsets.only(top: 8, left: 52),
+                      margin: const EdgeInsets.only(top: 8, left: 48),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 14,
                         vertical: 11,
@@ -792,26 +1135,113 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           ),
                         ],
                       ),
-                      child: Text(
-                        rawMessage,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          height: 1.4,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            rawMessage,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 14,
+                              height: 1.4,
+                            ),
+                          ),
+                          if (isEdited)
+                            const Padding(
+                              padding: EdgeInsets.only(top: 3),
+                              child: Text(
+                                '(edited)',
+                                style: TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 10,
+                                  fontStyle: FontStyle.italic,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
-                    if (timeLabel.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 4, right: 4, bottom: 4),
-                        child: Text(
-                          timeLabel,
-                          style: const TextStyle(
-                            fontSize: 10,
-                            color: AppColors.textSecondary,
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3, right: 4, bottom: 4),
+                      child: Wrap(
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 8,
+                        children: [
+                          if (timeLabel.isNotEmpty)
+                            Text(
+                              timeLabel,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          InkWell(
+                            key: Key('edit_msg_$index'),
+                            onTap: _sending
+                                ? null
+                                : () => _editUserMessage(index, log),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.edit_outlined,
+                                    size: 13,
+                                    color: AppColors.primaryBlue,
+                                  ),
+                                  SizedBox(width: 2),
+                                  Text(
+                                    'Edit',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.primaryBlue,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
+                          InkWell(
+                            key: Key('delete_user_msg_$index'),
+                            onTap: () => _deleteSingleMessage(
+                              index,
+                              log,
+                              target: 'user',
+                            ),
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 13,
+                                    color: AppColors.error,
+                                  ),
+                                  SizedBox(width: 2),
+                                  Text(
+                                    'Delete',
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: AppColors.error,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
+                    ),
                   ],
                 ),
               ),
@@ -822,7 +1252,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Container(
-                      margin: const EdgeInsets.only(top: 4, right: 40),
+                      margin: const EdgeInsets.only(top: 4, right: 24),
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         color: Colors.white,
@@ -847,7 +1277,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
-                            mainAxisSize: MainAxisSize.min,
                             children: [
                               const Icon(
                                 Icons.auto_awesome_rounded,
@@ -858,26 +1287,57 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               Text(
                                 kAiAssistantName,
                                 style: const TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w800,
                                   color: Color(0xFF7C3AED),
+                                ),
+                              ),
+                              const Spacer(),
+                              Tooltip(
+                                message: 'Delete message',
+                                child: InkWell(
+                                  key: Key('delete_ai_msg_$index'),
+                                  onTap: () => _deleteSingleMessage(
+                                    index,
+                                    log,
+                                    target: 'ai',
+                                  ),
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.delete_outline_rounded,
+                                      size: 16,
+                                      color: AppColors.textSecondary,
+                                    ),
+                                  ),
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
-                          SelectableText(
-                            aiReply,
-                            style: const TextStyle(
-                              color: AppColors.textPrimary,
-                              fontSize: 14,
-                              height: 1.45,
-                            ),
+                          const SizedBox(height: 10),
+                          CareFlowFormattedMessageBody(
+                            text: aiReply,
+                            onMedicineTap: (medName) =>
+                                _openNearestClinicsSheet(medicineName: medName),
+                            onClinicTap: (query) =>
+                                _openNearestClinicsSheet(clinicQuery: query),
                           ),
-                          if (structuredTags is Map)
-                            _buildStructuredTags(
-                              Map<String, dynamic>.from(structuredTags),
+                          if (careDiagram != null ||
+                              (generatedImageUrl != null &&
+                                  generatedImageUrl.isNotEmpty))
+                            CareFlowVisualDiagramCard(
+                              diagram: careDiagram ??
+                                  const {
+                                    'title': 'CareFlow Educational Visual Aid',
+                                    'subtitle': 'Visual wellness overview',
+                                    'steps': [],
+                                  },
+                              imageUrl: generatedImageUrl,
                             ),
+                          if (structuredTags != null) ...[
+                            _buildReportExtractionCard(structuredTags),
+                            _buildStructuredTags(structuredTags),
+                          ],
                           if (persistence != null)
                             _buildPersistenceBadge(
                               persistence,
@@ -895,7 +1355,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       _buildSavedMemoriesBadges(savedMemories),
                     if (timeLabel.isNotEmpty)
                       Padding(
-                        padding: const EdgeInsets.only(top: 4, left: 4, bottom: 8),
+                        padding:
+                            const EdgeInsets.only(top: 4, left: 4, bottom: 8),
                         child: Text(
                           timeLabel,
                           style: const TextStyle(
@@ -923,6 +1384,134 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  Widget _buildReportExtractionCard(Map<String, dynamic> tags) {
+    final metrics = tags['extracted_metrics'] is List
+        ? (tags['extracted_metrics'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final medicines = tags['medicines'] is List
+        ? (tags['medicines'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    if (metrics.isEmpty && medicines.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      key: const Key('report_structured_card'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (metrics.isNotEmpty) ...[
+            const Text(
+              'Extracted Lab Values & Normal Ranges',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 6),
+            for (final m in metrics.take(6))
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      flex: 3,
+                      child: Text(
+                        (m['name'] ?? 'Test').toString(),
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Text(
+                        '${m['value'] ?? '-'} ${m['unit'] ?? ''}'.trim(),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: (m['status']?.toString().toLowerCase() ==
+                                      'high' ||
+                                  m['status']?.toString().toLowerCase() == 'low')
+                              ? AppColors.error
+                              : const Color(0xFF15803D),
+                        ),
+                      ),
+                    ),
+                    if ((m['normal_range'] ?? '').toString().trim().isNotEmpty)
+                      Expanded(
+                        flex: 3,
+                        child: Text(
+                          'Ref: ${m['normal_range']}',
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+          if (medicines.isNotEmpty) ...[
+            if (metrics.isNotEmpty) const SizedBox(height: 6),
+            const Text(
+              'Medicines Identified',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: medicines.map((m) {
+                final medName = (m['name'] ?? 'Medicine').toString();
+                final dose = (m['dosage'] ?? '').toString();
+                return ActionChip(
+                  avatar: const Icon(
+                    Icons.medication_rounded,
+                    size: 14,
+                    color: Color(0xFF047857),
+                  ),
+                  label: Text(
+                    dose.isNotEmpty ? '$medName ($dose)' : medName,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF065F46),
+                    ),
+                  ),
+                  backgroundColor: const Color(0xFFECFDF5),
+                  side: const BorderSide(color: Color(0xFF6EE7B7)),
+                  onPressed: () =>
+                      _openNearestClinicsSheet(medicineName: medName),
+                );
+              }).toList(),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   List<String> _cleanList(dynamic raw) {
     if (raw is! List) return [];
     return raw
@@ -941,7 +1530,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final hasTriggers = triggers.isNotEmpty;
     final hasMeds = meds.isNotEmpty;
 
-    // Only render structured tags when real symptoms, triggers, or meds_mentioned exist
     if (!hasSymptoms && !hasTriggers && !hasMeds) {
       return const SizedBox.shrink();
     }
@@ -1020,21 +1608,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _buildSavedMemoriesBadges(List<Map<String, dynamic>> memories) {
     final valid = memories.where((m) {
-      final k = m['fact_key']?.toString().trim() ?? '';
-      final v = m['fact_value']?.toString().trim() ?? '';
+      final k = (m['fact_key'] ?? m['condition_key'] ?? '').toString().trim();
+      final v = (m['fact_value'] ?? m['condition_label'] ?? '').toString().trim();
       return k.isNotEmpty && v.isNotEmpty;
     }).toList();
 
     if (valid.isEmpty) return const SizedBox.shrink();
 
     return Padding(
-      padding: const EdgeInsets.only(top: 6, right: 40),
+      padding: const EdgeInsets.only(top: 6, right: 24),
       child: Wrap(
         spacing: 6,
         runSpacing: 6,
         children: valid.map((m) {
-          final keyLabel = _formatFactKey(m['fact_key'].toString());
-          final valLabel = m['fact_value'].toString().trim();
+          final keyLabel = _formatFactKey(
+            (m['fact_key'] ?? m['condition_key']).toString(),
+          );
+          final valLabel =
+              (m['fact_value'] ?? m['condition_label']).toString().trim();
           return Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
@@ -1053,7 +1644,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 const SizedBox(width: 5),
                 Flexible(
                   child: Text(
-                    'Saved to memory: $keyLabel ($valLabel)',
+                    'Saved to health profile: $keyLabel ($valLabel)',
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w600,
@@ -1147,8 +1738,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final label = storageSaved
         ? 'Verified & Saved to Storage & Records'
         : logSaved
-            ? 'Verified & Saved to Timeline'
-            : 'Verified & Saved to Health Memory';
+            ? 'Verified & Saved to Health Timeline'
+            : 'Saved Permanently to Health Profile';
 
     return Padding(
       padding: const EdgeInsets.only(top: 10),
@@ -1177,71 +1768,87 @@ class _AiChatScreenState extends State<AiChatScreen> {
       padding: const EdgeInsets.only(top: 8, right: 24),
       child: Column(
         children: meds.map((m) {
+          final medName = (m['name'] ?? 'Verified Medicine').toString();
           final uses = _cleanList(m['common_uses']).take(3).join(', ');
           final sides = _cleanList(m['side_effects']).take(3).join(', ');
-          return Container(
-            width: double.infinity,
-            margin: const EdgeInsets.only(bottom: 6),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF0FDF4),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFFBBF7D0)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Icon(Icons.medication_rounded,
-                        size: 16, color: Color(0xFF15803D)),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        '${m['name'] ?? 'Verified Medicine'}',
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: 13,
+          return InkWell(
+            onTap: () => _openNearestClinicsSheet(medicineName: medName),
+            borderRadius: BorderRadius.circular(14),
+            child: Container(
+              width: double.infinity,
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0FDF4),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: const Color(0xFFBBF7D0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.medication_rounded,
+                        size: 16,
+                        color: Color(0xFF15803D),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          medName,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                            decoration: TextDecoration.underline,
+                            color: Color(0xFF065F46),
+                          ),
                         ),
                       ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          'Nearest Clinics →',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF15803D),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${m['generic_name'] ?? ''} • ${m['strength'] ?? ''} • ${m['dosage_form'] ?? ''}',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.textSecondary,
                     ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: const Text(
-                        'PMBI Verified',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          color: Color(0xFF15803D),
-                        ),
+                  ),
+                  if (uses.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text('Uses: $uses', style: const TextStyle(fontSize: 11.5)),
+                  ],
+                  if (sides.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      'Side effects: $sides',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.textSecondary,
                       ),
                     ),
                   ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '${m['generic_name'] ?? ''} • ${m['strength'] ?? ''} • ${m['dosage_form'] ?? ''}',
-                  style: const TextStyle(
-                      fontSize: 11.5, color: AppColors.textSecondary),
-                ),
-                if (uses.isNotEmpty) ...[
-                  const SizedBox(height: 4),
-                  Text('Uses: $uses', style: const TextStyle(fontSize: 11.5)),
                 ],
-                if (sides.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(
-                    'Side effects: $sides',
-                    style: const TextStyle(
-                        fontSize: 11, color: AppColors.textSecondary),
-                  ),
-                ],
-              ],
+              ),
             ),
           );
         }).toList(),
@@ -1264,30 +1871,38 @@ class _AiChatScreenState extends State<AiChatScreen> {
             decoration: BoxDecoration(
               color: Colors.white,
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: AppColors.primaryBlue.withValues(alpha: 0.25)),
+              border: Border.all(
+                color: AppColors.primaryBlue.withValues(alpha: 0.25),
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    const Icon(Icons.local_hospital_outlined,
-                        size: 17, color: AppColors.primaryBlue),
+                    const Icon(
+                      Icons.local_hospital_outlined,
+                      size: 17,
+                      color: AppColors.primaryBlue,
+                    ),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
                         '${d['doctor_name'] ?? 'Doctor'}',
                         style: const TextStyle(
-                            fontWeight: FontWeight.w800, fontSize: 13.5),
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13.5,
+                        ),
                       ),
                     ),
                     if (rating > 0)
                       Text(
                         '★ ${rating.toStringAsFixed(1)}',
                         style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFFD97706)),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFD97706),
+                        ),
                       ),
                   ],
                 ),
@@ -1296,7 +1911,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   '${d['specialization'] ?? ''} • ${d['clinic_name'] ?? ''}'
                   '${d['clinic_city'] != null && d['clinic_city'].toString().isNotEmpty ? ', ${d['clinic_city']}' : ''}',
                   style: const TextStyle(
-                      fontSize: 12, color: AppColors.textSecondary),
+                    fontSize: 12,
+                    color: AppColors.textSecondary,
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Row(
@@ -1305,7 +1922,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       Text(
                         '$dist km away  ',
                         style: const TextStyle(
-                            fontSize: 11.5, fontWeight: FontWeight.w600),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     if (fee != null)
                       Text(
@@ -1336,11 +1955,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       },
                       style: FilledButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 6),
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
                         minimumSize: Size.zero,
                       ),
-                      child: const Text('Book Clinic Visit',
-                          style: TextStyle(fontSize: 12)),
+                      child: const Text(
+                        'Book Clinic Visit',
+                        style: TextStyle(fontSize: 12),
+                      ),
                     ),
                   ],
                 ),
@@ -1352,20 +1975,94 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
-  Widget _buildDisclaimer() {
+  Widget _buildInputBar() {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      color: Colors.white,
-      child: const Row(
+      padding: const EdgeInsets.fromLTRB(6, 8, 10, 6),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Icon(Icons.info_outline_rounded, size: 14, color: AppColors.muted),
-          SizedBox(width: 6),
+          IconButton(
+            key: const Key('upload_report_btn'),
+            icon: const Icon(
+              Icons.attach_file_rounded,
+              color: AppColors.primaryBlue,
+              size: 22,
+            ),
+            tooltip: 'Upload Report or Medical Photo',
+            onPressed: _sending ? null : _pickAndUploadReport,
+          ),
+          IconButton(
+            icon: Icon(
+              _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
+              color: _listening ? AppColors.error : AppColors.primaryBlue,
+              size: 22,
+            ),
+            tooltip: _listening ? 'Stop dictation' : 'Voice input',
+            onPressed: _sending ? null : _toggleVoiceInput,
+          ),
           Expanded(
-            child: Text(
-              'Informational AI companion only — confirm dosing or treatment with your doctor.',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 10.5, color: AppColors.muted),
+            child: Container(
+              decoration: BoxDecoration(
+                color: const Color(0xFFF1F5F9),
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: TextField(
+                key: const Key('ai_chat_input_field'),
+                controller: _controller,
+                focusNode: _inputFocusNode,
+                textInputAction: TextInputAction.send,
+                onSubmitted: (_) => _sendMessage(),
+                minLines: 1,
+                maxLines: 4,
+                decoration: InputDecoration(
+                  hintText: 'Ask $kAiAssistantName anything or log an update...',
+                  hintStyle: const TextStyle(
+                    fontSize: 13,
+                    color: AppColors.textSecondary,
+                  ),
+                  border: InputBorder.none,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 11,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            width: 42,
+            height: 42,
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              shape: BoxShape.circle,
+            ),
+            child: IconButton(
+              key: const Key('ai_send_btn'),
+              padding: EdgeInsets.zero,
+              icon: _sending
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.send_rounded,
+                      color: Colors.white,
+                      size: 20,
+                    ),
+              onPressed: _sending ? null : () => _sendMessage(),
             ),
           ),
         ],
@@ -1373,98 +2070,74 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
-  Widget _buildInputBar() {
-    return Container(
-      padding: const EdgeInsets.fromLTRB(8, 8, 12, 12),
-      decoration: const BoxDecoration(
+  Widget _buildDisclaimer() {
+    return SafeArea(
+      top: false,
+      child: Container(
+        key: const Key('careflow_ai_disclaimer'),
+        width: double.infinity,
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
         color: Colors.white,
-        border: Border(top: BorderSide(color: AppColors.border)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            IconButton(
-              icon: const Icon(
-                Icons.attach_file_rounded,
-                color: AppColors.primaryBlue,
-                size: 22,
-              ),
-              tooltip: 'Upload Report (PDF/Photo)',
-              onPressed: _sending ? null : _pickAndUploadReport,
-            ),
-            IconButton(
-              icon: Icon(
-                _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
-                color: _listening ? AppColors.error : AppColors.primaryBlue,
-                size: 22,
-              ),
-              tooltip: _listening ? 'Stop dictation' : 'Voice input',
-              onPressed: _sending ? null : _toggleVoiceInput,
-            ),
-            Expanded(
-              child: Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFFF1F5F9),
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: TextField(
-                  controller: _controller,
-                  focusNode: _inputFocusNode,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _sendMessage(),
-                  minLines: 1,
-                  maxLines: 4,
-                  decoration: InputDecoration(
-                    hintText: 'Ask $kAiAssistantName anything or log an update...',
-                    hintStyle: const TextStyle(
-                      fontSize: 13,
-                      color: AppColors.textSecondary,
-                    ),
-                    border: InputBorder.none,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 11,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Container(
-              width: 42,
-              height: 42,
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                shape: BoxShape.circle,
-              ),
-              child: IconButton(
-                padding: EdgeInsets.zero,
-                icon: _sending
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(
-                        Icons.send_rounded,
-                        color: Colors.white,
-                        size: 20,
-                      ),
-                onPressed: _sending ? null : () => _sendMessage(),
-              ),
-            ),
-          ],
+        child: const Text(
+          'CareFlow AI can make mistakes. Check important health info with a doctor.',
+          textAlign: TextAlign.center,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 11,
+            color: AppColors.muted,
+          ),
         ),
       ),
+    );
+  }
+}
+
+class _EditMessageDialog extends StatefulWidget {
+  const _EditMessageDialog({required this.initialText});
+
+  final String initialText;
+
+  @override
+  State<_EditMessageDialog> createState() => _EditMessageDialogState();
+}
+
+class _EditMessageDialogState extends State<_EditMessageDialog> {
+  late final TextEditingController _ctrl =
+      TextEditingController(text: widget.initialText);
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Edit Message'),
+      content: TextField(
+        key: const Key('edit_message_field'),
+        controller: _ctrl,
+        maxLines: 4,
+        minLines: 2,
+        autofocus: true,
+        decoration: const InputDecoration(
+          border: OutlineInputBorder(),
+          hintText: 'Update your health question or update...',
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('save_edited_message_btn'),
+          onPressed: () => Navigator.pop(context, _ctrl.text.trim()),
+          child: const Text('Save & Regenerate'),
+        ),
+      ],
     );
   }
 }
@@ -1531,12 +2204,16 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                '$kAiAssistantName is thinking',
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.textSecondary,
+              Flexible(
+                child: Text(
+                  '$kAiAssistantName is thinking',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textSecondary,
+                  ),
                 ),
               ),
               const SizedBox(width: 4),

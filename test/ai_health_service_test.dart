@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'package:careflow/repositories/ai_daily_log_repository.dart';
+import 'package:careflow/screens/patient/ai_assistant/careflow_ai_widgets.dart';
 import 'package:careflow/services/ai_health_service.dart';
 
 void main() {
@@ -168,6 +169,90 @@ void main() {
         logs.any((l) => l.contains('FunctionsFetchException') && l.contains('status: 0')),
         isTrue,
       );
+    });
+
+    test('editAndRegenerateMessage, deleteMessage & deleteChatThread hit Supabase endpoints cleanly', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      final paths = <String>[];
+      final bodies = <Map<String, dynamic>>[];
+
+      server.listen((HttpRequest req) async {
+        paths.add('${req.method} ${req.uri.path}');
+        final rawBody = await utf8.decoder.bind(req).join();
+        if (rawBody.isNotEmpty) {
+          final dec = jsonDecode(rawBody);
+          if (dec is Map) {
+            bodies.add(Map<String, dynamic>.from(dec));
+          }
+        }
+        req.response.headers.contentType = ContentType.json;
+        req.response.statusCode = 200;
+        if (req.uri.path.contains('/functions/v1/careflow-health-chat')) {
+          req.response.write(jsonEncode({
+            'mode': 'care_procedure',
+            'response':
+                '1. **Rest & Fluids:** Drink warm fluids.\n2. **Medicine:** Consider [Dolo 650](medicine:Dolo%20650) with doctor advice.',
+            'log_to_timeline': false,
+            'persistence': {'db_saved': true, 'chat_saved': true, 'memory_count': 1},
+            'saved_log': {'id': 'log-edit-1', 'created_at': '2026-12-10T10:00:00Z'},
+          }));
+        } else {
+          req.response.write(jsonEncode({'success': true, 'deleted_count': 1}));
+        }
+        await req.response.close();
+      });
+
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final service = AiHealthService(
+        repository: AiDailyLogRepository(client: client),
+      );
+
+      final regen = await service.editAndRegenerateMessage(
+        logId: 'log-edit-1',
+        updatedMessage: 'I have diabetes and fever',
+      );
+      expect(regen['reply'], contains('[Dolo 650](medicine:Dolo%20650)'));
+      expect(
+        bodies.any((b) => b['edit_log_id'] == 'log-edit-1'),
+        isTrue,
+      );
+
+      final delOne = await service.deleteMessage(logId: 'log-edit-1', target: 'ai');
+      expect(delOne, isTrue);
+
+      final delAll = await service.deleteChatThread(patientId: 'pat-1');
+      expect(delAll, isTrue);
+
+      expect(
+        paths.any((p) => p.contains('careflow_edit_ai_chat_message')),
+        isTrue,
+      );
+      expect(
+        paths.any((p) => p.contains('careflow_delete_ai_chat_message')),
+        isTrue,
+      );
+      expect(
+        paths.any((p) => p.contains('careflow_delete_ai_chat_thread')),
+        isTrue,
+      );
+    });
+
+    test('enrichMedicineMarkdownLinks promotes plain OTC medicine mentions cleanly', () {
+      const raw = 'Take Dolo 650 or Cetirizine after food.';
+      final linked = enrichMedicineMarkdownLinks(raw);
+      expect(linked, contains('[Dolo 650](medicine:Dolo%20650)'));
+      expect(linked, contains('[Cetirizine](medicine:Cetirizine)'));
+
+      const already = 'Take [Dolo 650](medicine:Dolo%20650) safely.';
+      expect(enrichMedicineMarkdownLinks(already), equals(already));
     });
   });
 }

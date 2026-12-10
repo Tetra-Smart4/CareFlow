@@ -234,32 +234,43 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    // 3. Extract structured data with Gemini (numbered points only, simple language)
-    const systemPrompt = `You are CareFlow AI Report Specialist, an expert medical document analyst.
+    // 3. Extract structured data with Gemini (bold section labels, numbered points, test values + normal ranges + diagnosis + medicines)
+    const systemPrompt = `You are CareFlow AI Report Specialist, a clinical document and medical photo analyst.
 
 MEDICAL SAFETY & FORMATTING RULES:
-1. STRICTLY INFORMATIONAL: Extract and summarize verified document facts only. Never invent test values, diagnose diseases, or prescribe treatments.
-2. NUMBERED POINTS ONLY: In "plain_summary", NEVER write paragraph walls. Always write strictly 4 short, clear numbered points separated by newlines using plain everyday words:
-1. Main finding: ...
-2. What it means in simple words: ...
-3. Comparison or flagged values (if available): ...
-4. Next step to discuss with your doctor: ...
-3. CITATION: Include the actual report date from the document if printed.
-4. OUTPUT FORMAT: Output valid JSON strictly matching this schema:
+1. STRICTLY FACTUAL: Extract verified details printed in the lab report, prescription, or visible in the medical photo. Never invent lab numbers or prescribe treatments.
+2. CLEAN FORMATTING: In "plain_summary", NEVER write paragraph walls. Write strictly 4 short, clear numbered points with **bold** section labels separated by newlines in plain everyday words:
+1. **Main Finding:** ...
+2. **Test Values & Normal Ranges:** ...
+3. **Diagnosis / Medicines:** ... (Wrap any medicine names as clickable links like [Medicine Name](medicine:URL_ENCODED_NAME) when recommending review)
+4. **Next Step with Doctor:** ...
+3. CITATION: Extract the printed report_date if visible.
+4. OUTPUT FORMAT: Return valid JSON strictly matching:
 {
-  "report_date": "YYYY-MM-DD or null if not printed",
-  "report_type": "Blood Test | X-Ray | MRI | CT Scan | Prescription | Discharge Summary | Diagnostic Report | Lab Test",
-  "plain_summary": "1. Main finding: ...\\n2. What it means in simple words: ...\\n3. Flagged values: ...\\n4. Next step to discuss with your doctor: ...",
+  "report_date": "YYYY-MM-DD or null",
+  "report_type": "Blood Test | Lab Report | Prescription | Medical Photo | X-Ray | MRI | CT Scan | Discharge Summary | Diagnostic Report",
+  "diagnosis": "Printed or visible diagnosis/impression, or empty string if none",
+  "medicines": [
+    {
+      "name": "Medicine name (e.g. Dolo 650, Metformin)",
+      "dosage": "Strength/dose if visible (e.g. 500 mg, 1 tablet)",
+      "timing": "Timing/frequency if visible (e.g. 1-0-1 After Food)",
+      "duration": "Duration if visible (e.g. 5 Days)"
+    }
+  ],
+  "health_conditions": ["Chronic or confirmed condition names if present (e.g. Diabetes, Thyroid, Hypertension)"],
+  "plain_summary": "1. **Main Finding:** ...\\n2. **Test Values & Normal Ranges:** ...\\n3. **Diagnosis / Medicines:** ...\\n4. **Next Step with Doctor:** ...",
   "extracted_metrics": [
     {
-      "name": "Parameter Name (e.g. Hemoglobin, Fasting Glucose, Platelets)",
-      "value": "Measured value as string",
-      "unit": "Unit of measurement (e.g. g/dL, mg/dL, or empty)",
+      "name": "Parameter Name (e.g. Hemoglobin, Fasting Glucose, TSH)",
+      "value": "Measured value",
+      "unit": "Unit (e.g. g/dL, mg/dL, mIU/L)",
+      "normal_range": "Reference / normal range printed or standard clinical range (e.g. 70-100 mg/dL)",
       "status": "Normal | High | Low | Info"
     }
   ],
   "flagged_findings": [
-    "Short factual highlight of abnormal/concerning value (e.g. 'Fasting Glucose 145 mg/dL is High')"
+    "Short highlight of abnormal values, key diagnoses, or urgent warnings"
   ]
 }`;
 
@@ -276,12 +287,21 @@ MEDICAL SAFETY & FORMATTING RULES:
     let reportType = body.report_type
       ? String(body.report_type).trim()
       : "Medical Report";
+    let diagnosis = "";
+    let medicines: Array<{
+      name: string;
+      dosage: string;
+      timing: string;
+      duration: string;
+    }> = [];
+    let healthConditions: string[] = [];
     let plainSummary =
-      `1. Main finding: "${fileName}" was safely uploaded and stored in your CareFlow records.\n2. What it means in simple words: Automated text extraction had limited readability for this file.\n3. Flagged values: None extracted automatically; please open the original file to check numbers.\n4. Next step to discuss with your doctor: Share this report during your next in-clinic visit.`;
+      `1. **Main Finding:** "${fileName}" was saved safely in your CareFlow records.\n2. **Test Values & Normal Ranges:** Automated extraction had limited clarity for this image or file.\n3. **Diagnosis / Medicines:** Open the original file to confirm printed values or medicine names.\n4. **Next Step with Doctor:** Share this report with your CareFlow doctor during your next visit.`;
     let extractedMetrics: Array<{
       name: string;
       value: string;
       unit: string;
+      normal_range: string;
       status: string;
     }> = [];
     let flaggedFindings: string[] = [];
@@ -296,7 +316,7 @@ MEDICAL SAFETY & FORMATTING RULES:
             role: "user",
             parts: [
               {
-                text: `Analyze this medical document titled "${fileName}". Extract the report_date, report_type, plain_summary strictly as 4 clear numbered points (1. Main finding, 2. What it means in simple words, 3. Flagged values, 4. Next step to discuss with your doctor), all extracted_metrics with Normal/High/Low status, and flagged_findings.`,
+                text: `Analyze this uploaded medical file or photo titled "${fileName}". Extract structured JSON with report_date, report_type, diagnosis, medicines (name, dosage, timing, duration), health_conditions, extracted_metrics (name, value, unit, normal_range, status), flagged_findings, and a clean 4-point **bold**-headed plain_summary.`,
               },
               {
                 inlineData: {
@@ -328,6 +348,25 @@ MEDICAL SAFETY & FORMATTING RULES:
             if (parsed.report_type) {
               reportType = String(parsed.report_type);
             }
+            if (parsed.diagnosis) {
+              diagnosis = String(parsed.diagnosis).trim();
+            }
+            if (Array.isArray(parsed.medicines)) {
+              medicines = parsed.medicines
+                .filter((m: unknown) => m && typeof m === "object")
+                .map((m: Record<string, unknown>) => ({
+                  name: String(m.name || "").trim(),
+                  dosage: String(m.dosage || "").trim(),
+                  timing: String(m.timing || "").trim(),
+                  duration: String(m.duration || "").trim(),
+                }))
+                .filter((m: { name: string }) => m.name.length > 0);
+            }
+            if (Array.isArray(parsed.health_conditions)) {
+              healthConditions = parsed.health_conditions
+                .map((c: unknown) => String(c || "").trim())
+                .filter(Boolean);
+            }
             if (parsed.plain_summary) {
               plainSummary = String(parsed.plain_summary).trim();
             }
@@ -337,6 +376,7 @@ MEDICAL SAFETY & FORMATTING RULES:
                   name: String(m.name || "Test"),
                   value: String(m.value || "-"),
                   unit: String(m.unit || ""),
+                  normal_range: String(m.normal_range || m.reference_range || ""),
                   status: ["Normal", "High", "Low", "Info"].includes(
                     String(m.status),
                   )
@@ -376,6 +416,17 @@ MEDICAL SAFETY & FORMATTING RULES:
       }
     } catch (_) {}
 
+    const structuredData = {
+      report_date: reportDate,
+      report_type: reportType,
+      diagnosis,
+      medicines,
+      health_conditions: healthConditions,
+      extracted_metrics: extractedMetrics,
+      flagged_findings: flaggedFindings,
+      plain_summary: plainSummary,
+    };
+
     const reportInsertPayload: Record<string, unknown> = {
       patient_id: patientId,
       title,
@@ -387,6 +438,9 @@ MEDICAL SAFETY & FORMATTING RULES:
       file_name: fileName,
       mime_type: mimeType,
       file_size: fileSizeKb || null,
+      diagnosis: diagnosis || null,
+      medicines,
+      structured_data: structuredData,
     };
     if (body.clinic_id) reportInsertPayload.clinic_id = body.clinic_id;
     if (body.doctor_id) reportInsertPayload.doctor_id = body.doctor_id;
@@ -439,6 +493,9 @@ MEDICAL SAFETY & FORMATTING RULES:
           plain_summary: plainSummary,
           extracted_metrics: extractedMetrics,
           flagged_findings: flaggedFindings,
+          diagnosis: diagnosis || null,
+          medicines,
+          structured_data: structuredData,
         })
         .select()
         .maybeSingle();
@@ -471,6 +528,50 @@ MEDICAL SAFETY & FORMATTING RULES:
       .update({ extraction_id: savedExtraction.id })
       .eq("id", savedReport.id);
 
+    // Sync detected chronic/reported conditions to permanent patient health memory
+    const conditionsToSave = new Set<string>(healthConditions);
+    if (diagnosis && diagnosis.length >= 3) {
+      conditionsToSave.add(diagnosis);
+    }
+    for (const cond of conditionsToSave) {
+      const condKey = cond
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+      if (!condKey) continue;
+      try {
+        await supabaseClient
+          .from("careflow_patient_health_memory")
+          .upsert(
+            {
+              patient_id: patientId,
+              category: "condition",
+              condition_key: condKey,
+              condition_label: cond,
+              source: "report_upload",
+              notes: `From ${reportType} (${reportDate})`,
+              is_active: true,
+              last_updated_at: new Date().toISOString(),
+            },
+            { onConflict: "patient_id,condition_key" },
+          );
+        await supabaseClient
+          .from("careflow_ai_memory")
+          .upsert(
+            {
+              patient_id: patientId,
+              category: "condition",
+              fact_key: condKey,
+              fact_value: cond,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "patient_id,fact_key" },
+          );
+      } catch (memErr) {
+        console.error("[careflow-analyze-report] Health memory sync note:", memErr);
+      }
+    }
+
     // Record summary entry into Layer 2 timeline (careflow_ai_daily_logs)
     let logId: string | null = null;
     try {
@@ -485,8 +586,11 @@ MEDICAL SAFETY & FORMATTING RULES:
             symptoms: [],
             severity: "",
             triggers: [],
-            meds_mentioned: [],
+            meds_mentioned: medicines.map((m) => m.name),
             summary: plainSummary,
+            diagnosis,
+            medicines,
+            extracted_metrics: extractedMetrics,
             report_id: savedReport.id,
             extraction_id: savedExtraction.id,
           },
@@ -519,6 +623,8 @@ MEDICAL SAFETY & FORMATTING RULES:
           file_name: fileName,
           report_type: reportType,
           report_date: reportDate,
+          diagnosis,
+          medicines_count: medicines.length,
         },
       });
     } catch (auditErr) {
@@ -528,7 +634,14 @@ MEDICAL SAFETY & FORMATTING RULES:
     return jsonResponse({
       success: true,
       report: { ...savedReport, extraction_id: savedExtraction.id, file_url: signedUrl },
-      extraction: { ...savedExtraction, file_url: signedUrl },
+      extraction: {
+        ...savedExtraction,
+        diagnosis,
+        medicines,
+        structured_data: structuredData,
+        file_url: signedUrl,
+      },
+      structured_data: structuredData,
       persistence: {
         storage_saved: true,
         db_saved: true,

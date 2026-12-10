@@ -35,6 +35,7 @@ class AiHealthService {
   Future<Map<String, dynamic>> sendMessage({
     required String message,
     String? targetDate,
+    String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
   }) async {
@@ -42,6 +43,7 @@ class AiHealthService {
       final result = await _repository.sendChatMessage(
         message: message,
         targetDate: targetDate,
+        editLogId: editLogId,
         history: history,
         location: location,
       );
@@ -62,4 +64,47 @@ class AiHealthService {
       rethrow;
     }
   }
+
+  /// Edits a saved user prompt in Supabase and regenerates CareFlow AI's response.
+  Future<Map<String, dynamic>> editAndRegenerateMessage({
+    required String logId,
+    required String updatedMessage,
+    String? targetDate,
+    List<Map<String, String>>? history,
+    Map<String, dynamic>? location,
+  }) async {
+    await _repository.editMessage(logId: logId, newMessage: updatedMessage);
+    return sendMessage(
+      message: updatedMessage,
+      targetDate: targetDate,
+      editLogId: logId,
+      history: history,
+      location: location,
+    );
+  }
+
+  /// Deletes an individual message ('user', 'ai', or 'both') from Supabase.
+  Future<bool> deleteMessage({
+    required String logId,
+    String target = 'both',
+  }) =>
+      _repository.deleteMessage(logId: logId, target: target);
+
+  /// Deletes the full conversation thread (or filtered date) from Supabase.
+  Future<bool> deleteChatThread({
+    required String patientId,
+    String? logDate,
+    String? conversationId,
+  }) =>
+      _repository.deleteChatThread(
+        patientId: patientId,
+        logDate: logDate,
+        conversationId: conversationId,
+      );
+
+  /// Fetches approved CareFlow clinics & hospitals for clickable medicine/clinic links.
+  Future<List<Map<String, dynamic>>> fetchNearbyClinics({
+    String? specialtyHint,
+  }) =>
+      _repository.fetchNearbyClinics(specialtyHint: specialtyHint);
 }

@@ -57,12 +57,17 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
         });
       }
       for (final l in results[2]) {
+        final tags = l['structured_tags'];
+        if (tags is Map && tags['is_timeline_event'] == false) continue;
+        final rawMsg = (l['raw_message'] ?? '').toString().trim();
+        final aiReply = (l['ai_reply'] ?? '').toString().trim();
+        if (rawMsg.isEmpty && aiReply.isEmpty) continue;
         merged.add({
           'source': 'Patient Log',
           'badge_color': Colors.teal,
           'date': (l['log_date'] ?? l['created_at'] ?? '').toString().split('T').first,
-          'title': l['raw_message'] ?? 'Health Update',
-          'subtitle': l['ai_reply'] ?? '',
+          'title': rawMsg.isNotEmpty ? rawMsg : 'Health Update',
+          'subtitle': aiReply,
           'raw': l,
         });
       }

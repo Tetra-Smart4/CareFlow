@@ -52,11 +52,36 @@ interface ParsedDateRange {
   label: string | null;
 }
 
+interface CareDiagramStep {
+  step: number;
+  title: string;
+  caption: string;
+  icon_name: string;
+}
+
+interface CareDiagram {
+  title: string;
+  subtitle: string;
+  steps: CareDiagramStep[];
+  tip: string;
+}
+
+interface HealthMemoryDraft {
+  category: string;
+  condition_key: string;
+  condition_label: string;
+  severity: string;
+}
+
 interface UnderstandResult {
   dateRange: ParsedDateRange;
   medicineHints: string[];
   isMedicineIntent: boolean;
   isCareProcedureIntent: boolean;
+  isReproductiveHealthIntent: boolean;
+  isPregnancyTerminationIntent: boolean;
+  isImageOrDiagramIntent: boolean;
+  extractedHealthMemory: HealthMemoryDraft[];
   durationHint: string | null;
   isDoctorIntent: boolean;
   specialtyHint: string | null;
@@ -509,6 +534,106 @@ const COMMON_STOP_WORDS = new Set([
   "feeling",
 ]);
 
+function extractHealthMemoryDrafts(message: string): HealthMemoryDraft[] {
+  const drafts = new Map<string, HealthMemoryDraft>();
+  const lower = message.toLowerCase();
+
+  const rules: Array<{
+    pattern: RegExp;
+    category: string;
+    key: string;
+    label: string;
+    severity?: string;
+  }> = [
+    {
+      pattern: /\b(i have|i've got|i am|suffering from|diagnosed with|having)\s+(?:type\s*[12]\s+)?(diabetes|diabetic|sugar|high blood sugar)\b|\bi am diabetic\b/i,
+      category: "condition",
+      key: "diabetes",
+      label: "Diabetes (High Blood Sugar)",
+    },
+    {
+      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(?:a\s+)?(thyroid|hypothyroid|hyperthyroid|thyroid problem)\b/i,
+      category: "condition",
+      key: "thyroid_disorder",
+      label: "Thyroid Disorder",
+    },
+    {
+      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(high bp|hypertension|high blood pressure|bp problem)\b/i,
+      category: "condition",
+      key: "hypertension",
+      label: "High Blood Pressure (Hypertension)",
+    },
+    {
+      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(asthma|wheezing)\b/i,
+      category: "condition",
+      key: "asthma",
+      label: "Asthma",
+    },
+    {
+      pattern: /\b(i have|i've got|having|suffering from)\s+(pcos|pcod)\b/i,
+      category: "condition",
+      key: "pcos",
+      label: "PCOS",
+    },
+    {
+      pattern: /\b(i have|i've got|having|suffering from)\s+(migraine)\b/i,
+      category: "condition",
+      key: "migraine",
+      label: "Migraine",
+    },
+    {
+      pattern: /\b(i have|i've got|having|got|down with)\s+(?:a\s+)?(cold|common cold|runny nose)\b/i,
+      category: "symptom",
+      key: "recent_cold",
+      label: "Common Cold",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|having|got|running)\s+(?:a\s+)?(fever|high temperature|chills)\b/i,
+      category: "symptom",
+      key: "recent_fever",
+      label: "Fever",
+      severity: "moderate",
+    },
+    {
+      pattern: /\b(i have|i've got|having|got)\s+(?:a\s+)?(cough|sore throat)\b/i,
+      category: "symptom",
+      key: "recent_cough",
+      label: "Cough / Sore Throat",
+      severity: "mild",
+    },
+  ];
+
+  for (const r of rules) {
+    if (r.pattern.test(lower)) {
+      drafts.set(r.key, {
+        category: r.category,
+        condition_key: r.key,
+        condition_label: r.label,
+        severity: r.severity || "",
+      });
+    }
+  }
+
+  const allergyMatch = lower.match(
+    /\ballergic\s+to\s+([a-z0-9][a-z0-9\s-]{1,35})/i,
+  );
+  if (allergyMatch?.[1]) {
+    const rawAllergen = allergyMatch[1].split(/[.,;]|and /i)[0].trim();
+    const key = normalizeFactKey(`allergy_${rawAllergen}`);
+    if (key && rawAllergen.length >= 2) {
+      drafts.set(key, {
+        category: "allergy",
+        condition_key: key,
+        condition_label: rawAllergen,
+        severity: "moderate",
+      });
+    }
+  }
+
+  return Array.from(drafts.values());
+}
+
 /**
  * STAGE 1: UNDERSTAND
  * Pre-extracts structured signals (date range, medicine query terms,
@@ -551,7 +676,7 @@ function stage1Understand(params: {
   const cityHint = loc.city ? String(loc.city).trim() : null;
 
   const isMedicineIntent =
-    /\b(medicine|medication|tablet|capsule|syrup|inhaler|ointment|cream|drops|injection|mg|mcg|ml|side effect|dosage|composition|generic|interaction|paracetamol|dolo|augmentin|amoxicillin|metformin|azithromycin|pantoprazole|cetirizine|ibuprofen|aspirin|atorvastatin|amlodipine)\b/i.test(
+    /\b(medicine|medication|tablet|capsule|syrup|inhaler|ointment|cream|drops|injection|mg|mcg|ml|side effect|dosage|composition|generic|interaction|paracetamol|dolo|augmentin|amoxicillin|metformin|azithromycin|pantoprazole|cetirizine|ibuprofen|aspirin|atorvastatin|amlodipine|thyronorm|levothyroxine)\b/i.test(
       message,
     );
 
@@ -563,17 +688,33 @@ function stage1Understand(params: {
     .filter((w) => w.length >= 4 && !COMMON_STOP_WORDS.has(w));
   const medicineHints = Array.from(new Set(words)).slice(0, 5);
 
+  const isPregnancyTerminationIntent =
+    /\b(abort|abortion|terminat\w*\s+(?:a\s+|my\s+)?pregnan|\bmtp\b|unwanted\s+pregnan|end\s+(?:a|my)\s+pregnanc)\b/i.test(
+      lower,
+    );
+
+  const isReproductiveHealthIntent =
+    !isPregnancyTerminationIntent &&
+    /\b(condom|contracept|birth\s+control|safe\s+sex|protected\s+sex|emergency\s+pill|i-pill|family\s+planning|sti\b|std\b)\b/i.test(
+      lower,
+    );
+
+  const isImageOrDiagramIntent =
+    /\b(diagram|illustration|visual\s+(?:guide|chart|care|aid)|flowchart|infographic|generate\s+(?:an?\s+)?(?:image|picture|diagram|chart)|show\s+(?:me\s+)?(?:an?\s+)?(?:diagram|image|picture|visual|chart)|draw\s+(?:a|an))\b/i.test(
+      lower,
+    );
+
   const specialtyMap: Array<[RegExp, string]> = [
     [/\b(cardio|heart|chest pain|palpitation|bp|hypertension)\b/i, "Cardiology"],
     [/\b(derma|skin|rash|acne|eczema|itch)\b/i, "Dermatology"],
     [/\b(ortho|bone|joint|fracture|knee|back pain)\b/i, "Orthopedics"],
     [/\b(pediatr|child|baby|infant)\b/i, "Pediatrics"],
-    [/\b(gynec|obstet|pregnan|period|pcos)\b/i, "Gynecology"],
+    [/\b(gynec|obstet|pregnan|abort|mtp|period|pcos)\b/i, "Gynecology"],
     [/\b(ent|ear|nose|throat|sinus|tonsil)\b/i, "ENT"],
     [/\b(neuro|migraine|seizure|stroke|nerve|vertigo)\b/i, "Neurology"],
     [/\b(gastro|stomach|ulcer|acid|liver|diarrhea)\b/i, "Gastroenterology"],
     [/\b(pulmo|lung|asthma|breath|cough|wheeze)\b/i, "Pulmonology"],
-    [/\b(diabet|thyroid|endocrin)\b/i, "Endocrinology"],
+    [/\b(diabet|thyroid|sugar|endocrin)\b/i, "Endocrinology"],
     [/\b(psych|anxiety|depress|sleep|insomnia)\b/i, "Psychiatry"],
     [/\b(eye|ophthalm|vision)\b/i, "Ophthalmology"],
     [/\b(dent|tooth|gum)\b/i, "Dentistry"],
@@ -598,21 +739,28 @@ function stage1Understand(params: {
   const durationHint = durationMatch ? durationMatch[0].trim() : null;
 
   const isCareProcedureIntent =
-    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm)|what\s+(?:should\s+i\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration)\b/i.test(
+    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm|take\s+care)|what\s+(?:should\s+i\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration|diabet|sugar|thyroid)\b/i.test(
       lower,
     ) && !hasRedFlagTerms;
 
   const isDoctorIntent =
     hasRedFlagTerms ||
-    /\b(doctor|clinic|hospital|specialist|book|appointment|near me|nearby|consult|visit a doctor|which doctor)\b/i.test(
+    isPregnancyTerminationIntent ||
+    /\b(doctor|clinic|hospital|specialist|book|appointment|near me|nearby|consult|visit a doctor|which doctor|certified)\b/i.test(
       lower,
     );
+
+  const extractedHealthMemory = extractHealthMemoryDrafts(message);
 
   return {
     dateRange,
     medicineHints,
     isMedicineIntent,
     isCareProcedureIntent,
+    isReproductiveHealthIntent,
+    isPregnancyTerminationIntent,
+    isImageOrDiagramIntent,
+    extractedHealthMemory,
     durationHint,
     isDoctorIntent,
     specialtyHint,
@@ -657,6 +805,7 @@ async function stage2Retrieve(params: {
   const [
     rawProfileRes,
     aiMemoryRes,
+    healthMemoryRes,
     conditionsRes,
     allergiesRes,
     medicalHistoryRes,
@@ -698,6 +847,15 @@ async function stage2Retrieve(params: {
         .select("category, fact_key, fact_value, updated_at")
         .eq("patient_id", patientId)
         .order("updated_at", { ascending: false }),
+    ),
+    safeQueryRows(
+      "careflow_patient_health_memory",
+      supabaseClient
+        .from("careflow_patient_health_memory")
+        .select("category, condition_key, condition_label, severity, source, notes, is_active, last_updated_at")
+        .eq("patient_id", patientId)
+        .eq("is_active", true)
+        .order("last_updated_at", { ascending: false }),
     ),
     safeQueryRows(
       "careflow_patient_conditions",
@@ -870,12 +1028,13 @@ async function stage2Retrieve(params: {
         .order("report_date", { ascending: false })
         .limit(25),
     ),
+    // Report extractions include structured diagnosis, medicines & normal ranges
     safeQueryRows(
       "careflow_report_extractions",
       supabaseClient
         .from("careflow_report_extractions")
         .select(
-          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, plain_summary, extracted_metrics, flagged_findings, created_at",
+          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, created_at",
         )
         .eq("patient_id", patientId)
         .order("report_date", { ascending: false })
@@ -1134,6 +1293,7 @@ async function stage2Retrieve(params: {
   return {
     patientProfile,
     memories: aiMemoryRes,
+    healthMemory: healthMemoryRes,
     conditions: conditionsRes,
     allergies: allergiesRes,
     medicalHistory: medicalHistoryRes,
@@ -1208,6 +1368,76 @@ function buildConversationContents(
   return contents;
 }
 
+function hasKnownCondition(
+  retrieved: Awaited<ReturnType<typeof stage2Retrieve>>,
+  keywordRegex: RegExp,
+): boolean {
+  const haystack = [
+    ...retrieved.healthMemory.map(
+      (m) => `${m.condition_key ?? ""} ${m.condition_label ?? ""}`,
+    ),
+    ...retrieved.memories.map((m) => `${m.fact_key ?? ""} ${m.fact_value ?? ""}`),
+    ...retrieved.conditions.map((c) => String(c.condition_name ?? "")),
+  ]
+    .join(" ")
+    .toLowerCase();
+  return keywordRegex.test(haystack);
+}
+
+function buildCareDiagramForQuery(message: string): CareDiagram {
+  const lower = message.toLowerCase();
+  if (/\b(diabet|sugar|glucose|insulin|plate)\b/.test(lower)) {
+    return {
+      title: "Healthy Diabetes Daily Plate & Check Guide",
+      subtitle: "Simple daily visual habits for steady blood sugar",
+      tip: "Pair balanced fiber-rich meals with prescribed medicines and check fasting sugar as advised.",
+      steps: [
+        { step: 1, title: "Half Plate Veggies", caption: "Fill 50% with non-starchy greens", icon_name: "plate" },
+        { step: 2, title: "Quarter Protein", caption: "Dal, eggs, fish, paneer, or lean meats", icon_name: "wellness" },
+        { step: 3, title: "Quarter Whole Grain", caption: "Small portion of roti or brown rice", icon_name: "food" },
+        { step: 4, title: "Daily Walk & Sugar Check", caption: "20-30 min walk + check readings", icon_name: "activity" },
+      ],
+    };
+  }
+  if (/\b(thyroid|tsh|levothyroxine|thyronorm)\b/.test(lower)) {
+    return {
+      title: "Thyroid Care & Morning Medicine Routine",
+      subtitle: "Best timing to absorb thyroid medicine cleanly",
+      tip: "Never stop thyroid tablets suddenly; repeat TSH blood tests every 6-12 weeks as ordered.",
+      steps: [
+        { step: 1, title: "Empty Stomach", caption: "Take tablet with plain water on waking", icon_name: "water" },
+        { step: 2, title: "Wait 30-45 Mins", caption: "Wait before tea, coffee, or breakfast", icon_name: "clock" },
+        { step: 3, title: "Separate Supplements", caption: "Take calcium/iron 4 hours apart", icon_name: "medicine" },
+        { step: 4, title: "Clinic Follow-Up", caption: "Track TSH lab test with your doctor", icon_name: "clinic" },
+      ],
+    };
+  }
+  if (/\b(fever|temperature|chills|cold|cough|steam)\b/.test(lower)) {
+    return {
+      title: "Home Recovery Visual Care Guide",
+      subtitle: "Step-by-step relief for cold, cough, or mild fever",
+      tip: "Visit a clinic doctor immediately if fever exceeds 102°F or breathing feels tight.",
+      steps: [
+        { step: 1, title: "Drink Warm Fluids", caption: "Water, clear soup, or sugar-free ORS", icon_name: "water" },
+        { step: 2, title: "Steam & Gargles", caption: "Plain warm steam + salt-water gargle", icon_name: "steam" },
+        { step: 3, title: "Safe Relief Check", caption: "Check OTC meds like Dolo 650 with a clinic", icon_name: "medicine" },
+        { step: 4, title: "Track Temp & Rest", caption: "Check every 6 hrs + sleep well", icon_name: "thermometer" },
+      ],
+    };
+  }
+  return {
+    title: "CareFlow Everyday Health Recovery Steps",
+    subtitle: "Clear visual wellness checklist",
+    tip: "Confirm diagnoses, tests, and medication doses with a licensed CareFlow clinic doctor.",
+    steps: [
+      { step: 1, title: "Rest & Hydrate", caption: "Sip clean water throughout the day", icon_name: "water" },
+      { step: 2, title: "Light Home Food", caption: "Eat gentle, nourishing home meals", icon_name: "food" },
+      { step: 3, title: "Track Symptoms", caption: "Log updates in CareFlow AI daily", icon_name: "chart" },
+      { step: 4, title: "Clinic Visit Ready", caption: "Book an approved CareFlow doctor", icon_name: "clinic" },
+    ],
+  };
+}
+
 function buildFallbackResponse(params: {
   message: string;
   logDate: string;
@@ -1218,16 +1448,66 @@ function buildFallbackResponse(params: {
   response: string;
   shouldLogToTimeline: boolean;
   structuredTags: StructuredTags;
+  careDiagram?: CareDiagram;
 } {
   const { message, logDate, understand, retrieved } = params;
   const lower = message.toLowerCase().trim();
   const { dateRange, hasRedFlagTerms } = understand;
+  const isDiabetic = hasKnownCondition(retrieved, /\b(diabet|sugar|glucose)\b/);
+  const hasThyroid = hasKnownCondition(retrieved, /\b(thyroid|tsh|hypothyroid|hyperthyroid)\b/);
 
-  if (isGreetingOrThanks(lower)) {
+  if (understand.isImageOrDiagramIntent) {
+    const diagram = buildCareDiagramForQuery(message);
+    return {
+      mode: "care_procedure",
+      response:
+        `1. **Visual Guide Ready:** ${diagram.title} is shown below for easy reading.\n` +
+        `2. **Step 1 (${diagram.steps[0].title}):** ${diagram.steps[0].caption}.\n` +
+        `3. **Step 2 (${diagram.steps[1].title}):** ${diagram.steps[1].caption}.\n` +
+        `4. **Clinic Note:** ${diagram.tip} [Find Nearest Clinics](clinic:search)`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+      careDiagram: diagram,
+    };
+  }
+
+  if (understand.isPregnancyTerminationIntent) {
+    const clinicNote = retrieved.recommendedDoctors.length > 0
+      ? `Nearby option: ${retrieved.recommendedDoctors[0].doctor_name} at ${retrieved.recommendedDoctors[0].clinic_name}.`
+      : "Consult a licensed gynecologist or registered hospital clinic.";
+    return {
+      mode: "doctor_recommendation",
+      response:
+        `1. **Safe Licensed Clinical Care:** Pregnancy termination (medical or procedural) is safest and legal only under a qualified gynecologist or licensed hospital.\n` +
+        `2. **Important Safety Warning:** Never attempt home or DIY termination methods or unprescribed pills—they carry serious bleeding and infection risks.\n` +
+        `3. **What a Doctor Checks:** A clinic doctor confirms weeks of pregnancy with a scan, reviews your health history, and guides safe medical options.\n` +
+        `4. **Find Certified Clinics & Hospitals:** ${clinicNote} Tap [Certified Gynecology Clinics & Hospitals](clinic:Gynecology) to view nearby care.`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+    };
+  }
+
+  if (understand.isReproductiveHealthIntent) {
+    return {
+      mode: "general_question",
+      response:
+        `1. **How Condoms Work:** A condom is a thin protective barrier worn during sex to prevent unintended pregnancy and reduce sexually transmitted infections (STIs).\n` +
+        `2. **Proper Safe Use:** Check the expiry date, open carefully without sharp objects, pinch the tip, and use a new condom every time from start to finish.\n` +
+        `3. **What to Avoid:** Avoid oil-based lotions or petroleum jelly with latex condoms because oils can weaken latex and cause breakage.\n` +
+        `4. **When to Visit a Clinic:** If a condom slips or breaks, or you want personalized birth-control advice, speak with a gynecologist at [Nearest Clinics & Hospitals](clinic:Gynecology).`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+    };
+  }
+
+  if (isGreetingOrThanks(lower) && understand.extractedHealthMemory.length === 0) {
     return {
       mode: "casual_chat",
       response:
-        "1. Greeting: Hi! I'm CareFlow AI.\n2. Medicines & reports: Ask about any medicine or upload a PDF/photo report anytime.\n3. Care & history: Ask everyday care steps or check your saved health timeline.\n4. Clinic visits: Ask me to find approved nearby doctors whenever you need a checkup.",
+        `1. **Greeting:** Hi! I am **CareFlow AI**.\n` +
+        `2. **Your Health Profile:** Tell me conditions like diabetes, thyroid, or symptoms and I will remember them for personalized care.\n` +
+        `3. **Reports & Visual Guides:** Upload a PDF/photo lab report for clear range checks or ask for a visual care diagram anytime.\n` +
+        `4. **Nearest Clinics:** Tap any medicine name or ask to view [Nearest Clinics & Hospitals](clinic:search).`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1236,11 +1516,14 @@ function buildFallbackResponse(params: {
   if (hasRedFlagTerms) {
     const docTip = retrieved.recommendedDoctors.length > 0
       ? `Nearby option: ${retrieved.recommendedDoctors[0].doctor_name} at ${retrieved.recommendedDoctors[0].clinic_name}.`
-      : "Use Nearby Doctors to locate the closest open clinic or hospital.";
+      : "Tap [Nearest Clinics & Hospitals](clinic:search) to locate the closest emergency center.";
     return {
       mode: "health_update",
       response:
-        `1. Urgent alert: These symptoms need fast in-person medical evaluation.\n2. Immediate action: Please visit the nearest emergency center or clinic right away.\n3. Nearest CareFlow option: ${docTip}\n4. Safety reminder: Do not drive yourself if you feel dizzy, faint, or short of breath.`,
+        `1. **Urgent Alert:** These symptoms need fast in-person medical evaluation.\n` +
+        `2. **Immediate Action:** Visit the nearest emergency hospital or clinic right away.\n` +
+        `3. **Nearest CareFlow Option:** ${docTip}\n` +
+        `4. **Safety Reminder:** Do not drive yourself if you feel dizzy, faint, or short of breath.`,
       shouldLogToTimeline: true,
       structuredTags: {
         symptoms: [message.slice(0, 80)],
@@ -1257,16 +1540,18 @@ function buildFallbackResponse(params: {
     retrieved.medicineMatches.length > 0
   ) {
     const med = retrieved.medicineMatches[0];
+    const medName = String(med.name ?? "Medicine").trim();
+    const medLink = `[${medName}](medicine:${encodeURIComponent(medName)})`;
     const uses = cleanStringArray(med.common_uses).slice(0, 3).join(", ");
     const precautions = cleanStringArray(med.precautions).slice(0, 2).join("; ");
     const sideEffects = cleanStringArray(med.side_effects).slice(0, 3).join(", ");
     return {
       mode: "medicine_query",
       response:
-        `1. What it is used for: ${med.name} (${med.generic_name} ${med.strength}) — ${med.overview}${uses ? ` Common uses: ${uses}.` : ""}\n` +
-        `2. How to take safely: ${precautions || "Follow the exact dose and timing prescribed by your doctor, and avoid taking extra doses."}\n` +
-        `3. Common side effects: ${sideEffects || "Mild stomach upset or nausea can happen in some people."}\n` +
-        `4. Important warning / when to ask a doctor: Check your allergies and ask an in-clinic doctor if symptoms continue or you notice a rash.`,
+        `1. **What It Is Used For:** ${medLink} (${med.generic_name} ${med.strength}) — ${med.overview}${uses ? ` Common uses: ${uses}.` : ""}\n` +
+        `2. **How to Take Safely:** ${precautions || "Follow exact doctor dosing and meal timing; do not exceed recommended daily dose."}\n` +
+        `3. **Common Side Effects:** ${sideEffects || "Mild stomach upset or drowsiness can happen in some people."}\n` +
+        `4. **Clinic Checkup:** Check your allergies${isDiabetic ? " and sugar control" : ""}; tap ${medLink} to view nearest clinics or pharmacies.`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1283,19 +1568,33 @@ function buildFallbackResponse(params: {
       .map((a) => String(a.allergen ?? a.name ?? "").trim())
       .filter(Boolean);
     const safetySuffix = allergyNotes.length > 0
-      ? ` (Note your saved allergies: ${allergyNotes.join(", ")}.)`
+      ? ` Avoid saved allergies: ${allergyNotes.join(", ")}.`
+      : "";
+    const diabetesNote = isDiabetic
+      ? " **Diabetes Note:** Monitor blood sugar more often while unwell and choose sugar-free liquids/tablets rather than sugary cough syrups."
+      : "";
+    const thyroidNote = hasThyroid
+      ? " **Thyroid Note:** Keep your usual morning thyroid tablet timing steady unless your doctor advises otherwise."
       : "";
 
     if (/\b(cold|cough|sore throat|runny nose|congestion)\b/.test(lower)) {
       return {
         mode: "care_procedure",
         response:
-          `1. Step 1 (Rest & fluids): Rest well and drink warm water, clear soup, or herbal tea through the day.\n` +
-          `2. Step 2 (Home relief): Do warm salt-water gargles 2–3 times daily and breathe plain warm steam for a blocked nose.\n` +
-          `3. Step 3 (What to avoid): Skip very cold drinks, smoke, and dusty air until your throat and nose settle.${safetySuffix}\n` +
-          `4. When to visit a clinic doctor: How many days have you had these symptoms, and do you have a high fever or tight breathing? Visit a clinic if fever lasts over 3 days.`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+          `1. **Rest & Fluids:** Rest well and drink warm water, clear soup, or herbal tea through the day.${diabetesNote}\n` +
+          `2. **Home Relief & Safe OTC Options:** Do warm salt-water gargles 2–3 times daily, breathe warm steam, and ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.\n` +
+          `3. **What to Avoid:** Skip very cold drinks, smoke, dusty air, and unprescribed syrups.${safetySuffix}\n` +
+          `4. **When to Visit a Clinic:** See a clinic doctor at [Nearest Clinics & Hospitals](clinic:search) if fever lasts over 3 days or breathing feels tight.`,
+        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
+        structuredTags: /\b(i have|got|having)\b/.test(lower)
+          ? {
+              symptoms: ["Cold"],
+              severity: "mild",
+              triggers: [],
+              meds_mentioned: [],
+              summary: "Patient reported cold symptoms",
+            }
+          : emptyStructuredTags(),
       };
     }
 
@@ -1303,11 +1602,32 @@ function buildFallbackResponse(params: {
       return {
         mode: "care_procedure",
         response:
-          `1. Step 1 (Rest & fluids): Rest in a cool room and take small, frequent sips of water or oral rehydration fluids.\n` +
-          `2. Step 2 (Home relief): Wear light clothes, check your temperature every 4–6 hours, and use a lukewarm water forehead sponge.\n` +
-          `3. Step 3 (What to avoid): Avoid heavy blankets, alcohol, and unprescribed painkillers on an empty stomach.${safetySuffix}\n` +
-          `4. When to visit a clinic doctor: What is your temperature right now, and how many days has it lasted? See a clinic doctor right away if fever goes above 102°F or stays past 2–3 days.`,
-        shouldLogToTimeline: false,
+          `1. **Rest & Cooling Care:** Rest in an airy room, use a lukewarm forehead sponge, and sip plain water or sugar-free [ORS](medicine:ORS).${diabetesNote}${thyroidNote}\n` +
+          `2. **Fever Medicine Option:** For mild to moderate fever without allergies or liver disease, adults commonly use [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) after checking with a pharmacist/doctor.\n` +
+          `3. **What to Avoid:** Avoid heavy blankets, alcohol, and mixing multiple painkillers on an empty stomach.${safetySuffix}\n` +
+          `4. **When to Visit a Clinic:** Check your temperature every 4–6 hours; visit [Nearest Clinics & Hospitals](clinic:search) right away if fever goes above 102°F or lasts over 2–3 days.`,
+        shouldLogToTimeline: /\b(i have|got|having|running)\b/.test(lower),
+        structuredTags: /\b(i have|got|having|running)\b/.test(lower)
+          ? {
+              symptoms: ["Fever"],
+              severity: "moderate",
+              triggers: [],
+              meds_mentioned: [],
+              summary: "Patient reported fever symptoms",
+            }
+          : emptyStructuredTags(),
+      };
+    }
+
+    if (/\b(diabet|sugar|thyroid)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **Profile Memory Updated:** I have noted your ${/\bthyroid\b/.test(lower) ? "thyroid" : "diabetes / blood sugar"} profile context for future CareFlow AI guidance.\n` +
+          `2. **Daily Care Habits:** Take prescribed medicines at consistent times, eat balanced fiber-rich meals, and stay hydrated.\n` +
+          `3. **Safe Monitoring:** Keep a regular log of lab reports (like HbA1c or TSH) in CareFlow so changes are spotted early.\n` +
+          `4. **Clinic Follow-Up:** Visit an endocrinologist or general physician at [Nearest Clinics & Hospitals](clinic:Endocrinology) for dose checks.`,
+        shouldLogToTimeline: /\b(i have|i am|diagnosed)\b/.test(lower),
         structuredTags: emptyStructuredTags(),
       };
     }
@@ -1316,10 +1636,10 @@ function buildFallbackResponse(params: {
       return {
         mode: "care_procedure",
         response:
-          `1. Step 1 (Rest & fluids): Sip plain cool water slowly and eat small, simple home-cooked meals.\n` +
-          `2. Step 2 (Home relief): Stay upright for at least 2 hours after eating and loosen tight waist clothing.\n` +
-          `3. Step 3 (What to avoid): Skip spicy, oily, fried, or sour foods, fizzy drinks, and coffee on an empty stomach.${safetySuffix}\n` +
-          `4. When to visit a clinic doctor: Do you feel chest tightness or severe pain? Visit an in-clinic doctor if pain feels strong or lasts over 2 days.`,
+          `1. **Sip Water & Light Meals:** Drink plain cool water slowly and eat small home-cooked meals.\n` +
+          `2. **Posture & Relief:** Stay upright for 2 hours after eating; a doctor or pharmacist may advise [Pantoprazole](medicine:Pantoprazole) before breakfast.\n` +
+          `3. **What to Avoid:** Avoid spicy, oily, fried foods, fizzy drinks, and coffee on an empty stomach.${safetySuffix}\n` +
+          `4. **When to Visit a Clinic:** Visit [Nearest Clinics & Hospitals](clinic:Gastroenterology) if pain feels strong or chest feels tight.`,
         shouldLogToTimeline: false,
         structuredTags: emptyStructuredTags(),
       };
@@ -1328,10 +1648,10 @@ function buildFallbackResponse(params: {
     return {
       mode: "care_procedure",
       response:
-        `1. Step 1 (Rest & fluids): Slow down, rest well today, and drink plenty of clean water.\n` +
-        `2. Step 2 (Home relief): Eat light, simple home food and note when your symptoms feel better or worse.\n` +
-        `3. Step 3 (What to avoid): Avoid heavy exertion, skipped meals, smoke, or known personal triggers.${safetySuffix}\n` +
-        `4. When to visit a clinic doctor: How long have you felt this way? Book an in-clinic visit if symptoms worsen or do not ease within 2–3 days.`,
+        `1. **Rest & Fluids:** Slow down, rest well today, and drink plenty of clean water.${diabetesNote}\n` +
+        `2. **Home Relief:** Eat light home food and track your symptoms daily.\n` +
+        `3. **What to Avoid:** Avoid heavy exertion, skipped meals, and known triggers.${safetySuffix}\n` +
+        `4. **When to Visit a Clinic:** Book a visit via [Nearest Clinics & Hospitals](clinic:search) if symptoms do not ease within 2–3 days.`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1349,10 +1669,10 @@ function buildFallbackResponse(params: {
     return {
       mode: "doctor_recommendation",
       response:
-        `1. Best clinic match: ${top.doctor_name} (${top.specialization}) at ${top.clinic_name}${dist}.\n` +
-        `2. Location & fee: ${top.clinic_city || "Approved clinic"} • Consultation fee: ${fee}.\n` +
-        `3. Next step: Tap Book Clinic Visit on the card below to pick a date and open slot.\n` +
-        `4. Clinic visit reminder: Carry any recent reports or medicines you are taking.`,
+        `1. **Best Clinic Match:** ${top.doctor_name} (${top.specialization}) at ${top.clinic_name}${dist}.\n` +
+        `2. **Location & Fee:** ${top.clinic_city || "Approved clinic"} • Consultation fee: ${fee}.\n` +
+        `3. **Next Step:** Tap Book Clinic Visit on the card below or view [Nearest Clinics & Hospitals](clinic:search).\n` +
+        `4. **What to Bring:** Carry your recent lab reports and active medicine list.`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1602,6 +1922,9 @@ Deno.serve(async (req: Request) => {
     const clientLocalTime = body.local_time
       ? body.local_time.toString().trim()
       : null;
+    const editLogId = body.edit_log_id
+      ? body.edit_log_id.toString().trim()
+      : null;
 
     if (!message) {
       return jsonResponse({ error: "Message is required." }, 400);
@@ -1638,9 +1961,10 @@ PIPELINE CONTRACT (UNDERSTAND -> RETRIEVE -> RESPOND -> UPDATE & SAVE):
 - Current Timestamp: ${effectiveCurrentTime}
 - Active Date Filter: ${understand.dateRange.label || explicitTargetDate || "None"}
 
-LAYER 1 (IDENTITY & MEMORY):
+LAYER 1 (IDENTITY & PERMANENT HEALTH MEMORY):
 - Profile: ${JSON.stringify(retrieved.patientProfile)}
 - Living Memory (careflow_ai_memory): ${JSON.stringify(retrieved.memories)}
+- Permanent Health Condition Memory (careflow_patient_health_memory): ${JSON.stringify(retrieved.healthMemory)}
 - Patient Conditions: ${JSON.stringify(retrieved.conditions)}
 - Patient Allergies: ${JSON.stringify(retrieved.allergies)}
 - Medical History Questionnaire: ${JSON.stringify(retrieved.medicalHistory)}
@@ -1669,49 +1993,53 @@ NEARBY APPROVED DOCTORS & CLINICS:
 - Ranked Doctor Matches: ${JSON.stringify(retrieved.recommendedDoctors)}
 
 8-MODE ROUTER — CLASSIFY INTO ONE MODE:
-1. "casual_chat": greetings, thanks, or durable personal profile facts. Set log_to_timeline=false; emit memory_updates if new personal/allergy/condition/medication/lifestyle facts were stated.
-2. "care_procedure": everyday health/recovery or self-care step questions (e.g., "how to cure cold", "what procedure to follow for fever/acidity/cough", "what should I do now"). Tailor safely to Layer 1 allergies/conditions/prescriptions, ask 1–2 short clarifying questions inside Point 4 if needed, and NEVER prescribe prescription-only drugs or recommend telemedicine/video calls. Set log_to_timeline=false.
-3. "general_question": general wellness/body/next-dose questions. Set log_to_timeline=false.
-4. "medicine_query": asking about any medicine, composition, usage, dosage safety, side effect, or drug interaction. Answer strictly using Verified Catalogue Matches and patient's Prescriptions/Allergies; never invent unverified medicines. Set log_to_timeline=false.
-5. "doctor_recommendation": asking for nearby in-clinic doctors, clinics, specialists, booking, or experiencing red-flag symptoms. Summarize top matched approved clinics/doctors (distance, specialty, fee) and invite them to book an in-clinic visit from the cards shown in UI. Never suggest video calls or telemedicine. Set log_to_timeline=false.
-6. "history_recall": asking about past symptoms, diagnoses, vitals, prescribed drugs, missed doses, date ranges, or comparing medical reports. Ground every number/date strictly in Layer 1/2/3 SQL results and distinguish Doctor-confirmed diagnosis vs. Verified report value vs. Patient-reported log. Set log_to_timeline=false.
-7. "report_upload": confirming or discussing a newly attached medical report.
-8. "health_update": actively reporting a personal acute symptom, vital reading, or medication intake right now. Set log_to_timeline=true and populate symptoms/severity/triggers/mentioned_medications/health_summary.
+1. "casual_chat": greetings, thanks, or durable personal profile facts. Set log_to_timeline=false; emit memory_updates if any chronic condition (diabetes, thyroid, high bp, asthma), symptom, allergy, or lifestyle fact is shared.
+2. "care_procedure": everyday health/recovery, diabetes/thyroid care, self-care steps, or visual diagram requests. ALWAYS tailor advice to saved allergies and chronic conditions in LAYER 1 (e.g., for a diabetic patient with fever/cold, remind them to monitor sugar more often and pick sugar-free liquids/medicines). Set log_to_timeline=false unless an acute symptom update was reported right now.
+3. "general_question": general wellness, thyroid, diabetes, body questions, and reproductive/contraception/condom questions. Answer clearly, non-judgmentally, factually, with zero stigma. Set log_to_timeline=false.
+4. "medicine_query": asking about any medicine, composition, usage, dosage safety, side effect, or drug interaction. Answer strictly using Verified Catalogue Matches and patient's Prescriptions/Allergies; format medicine names as clickable links. Set log_to_timeline=false.
+5. "doctor_recommendation": asking for nearby in-clinic doctors, clinics, specialists, booking, experiencing red-flag symptoms, OR pregnancy termination inquiries. For pregnancy termination queries, NEVER provide unsafe DIY/home/herbal termination methods or instructions; provide calm, supportive guidance on safe licensed clinical/hospital gynecological care and link [Nearest Certified Clinics & Hospitals](clinic:Gynecology). Never suggest telemedicine/video calls. Set log_to_timeline=false.
+6. "history_recall": asking about past symptoms, diagnoses, vitals, prescribed drugs, missed doses, date ranges, or comparing medical reports. Ground every number/date strictly in Layer 1/2/3 SQL results and compare normal ranges when present. Set log_to_timeline=false.
+7. "report_upload": confirming or discussing a newly attached medical report or medical photo.
+8. "health_update": actively reporting a personal acute symptom (e.g., "I have cold", "I have fever"), vital reading, chronic diagnosis update ("I have diabetes", "I have thyroid"), or medication intake right now. Set log_to_timeline=true AND populate memory_updates so CareFlow saves the condition permanently.
 
-MANDATORY NUMBERED-POINT RESPONSE FORMAT (NO PARAGRAPH WALLS):
-- EVERY "response" MUST be formatted as clear, short, numbered points ("1.", "2.", "3.", "4.") separated by newlines — NEVER write paragraphs.
-- Keep each point to one simple everyday sentence without medical jargon.
-- Use these exact structures:
+MANDATORY CLEAN RESPONSE FORMAT (NO DENSE PARAGRAPHS):
+- EVERY "response" MUST have clean visual spacing using **bold** section labels and short numbered points ("1. **Label:** ...", "2. **Label:** ...", "3. **Label:** ...", "4. **Label:** ...") separated by newlines so anyone from a child to an elder can read easily.
+- Whenever you mention any helpful OTC medicine (e.g. Dolo 650, Paracetamol, Cetirizine, ORS, Pantoprazole, Ibuprofen), ALWAYS format it as an interactive clickable medicine link using exact markdown syntax: \`[Medicine Name](medicine:URL_ENCODED_NAME)\` (for example \`[Dolo 650](medicine:Dolo%20650)\`).
+- Whenever recommending clinic/hospital care, you may include \`[Nearest Clinics & Hospitals](clinic:search)\` or \`[Certified Gynecology Clinics](clinic:Gynecology)\`.
+- Use these clean structures:
+  * Care / Wellness / Symptom Advice ("care_procedure", "health_update", "general_question"):
+    1. **Main Guidance:** ...
+    2. **Simple Steps / Safe Relief:** ...
+    3. **What to Avoid (Your Health Profile):** ...
+    4. **When to Visit a Clinic:** ...
   * Medicine Queries ("medicine_query"):
-    1. What it is used for: ...
-    2. How to take safely: ...
-    3. Common side effects: ...
-    4. Important warning / when to ask a doctor: ...
-  * Care Procedures / Everyday Symptoms ("care_procedure", "health_update", "general_question"):
-    1. Step 1 (Rest & fluids): ...
-    2. Step 2 (Home relief): ...
-    3. Step 3 (What to avoid): ...
-    4. When to visit a clinic doctor: ...
+    1. **What It Is Used For:** ...
+    2. **How to Take Safely:** ...
+    3. **Common Side Effects:** ...
+    4. **Clinic Warning & Where to Get It:** ...
   * Report Explanations & History Recall ("report_upload", "history_recall"):
-    1. Main finding: ...
-    2. What it means in simple words: ...
-    3. Comparison with past records (if available): ...
-    4. Next step to discuss with your doctor: ...
-  * Nearby Doctor Recommendations ("doctor_recommendation"):
-    1. Best clinic match: ...
-    2. Location & fee: ...
-    3. Availability & next step: ...
-    4. What to carry to your clinic visit: ...
+    1. **Main Finding:** ...
+    2. **Test Values & Meaning:** ...
+    3. **Comparison with Past Records:** ...
+    4. **Next Step with Your Doctor:** ...
+  * Nearby Doctor / Clinic Care ("doctor_recommendation"):
+    1. **Safe Care Recommendation:** ...
+    2. **Closest Approved Clinics:** ...
+    3. **How to Book / Visit:** ...
+    4. **What to Bring:** ...
+
+VISUAL CARE DIAGRAM GENERATION:
+- Whenever the user asks for an educational diagram, chart, illustration, visual guide, or picture (or when helpful for recovery steps), populate "care_diagram" cleanly with 3-4 short steps using one of these icon names: "water", "thermometer", "steam", "medicine", "plate", "food", "activity", "clock", "clinic", "chart", "wellness". Otherwise set "care_diagram": null.
 
 SAFETY & PERSISTENCE RULES:
-- CareFlow supports **in-clinic visits + continuous AI health memory** ONLY—never mention or suggest telemedicine, video consultations, or online video calls.
-- ONLY set "log_to_timeline": true when mode is "health_update" or "report_upload". NEVER set "log_to_timeline": true for medicine_query, general_question, care_procedure, history_recall, doctor_recommendation, or casual_chat.
-- NEVER write "Saved to your database/records" yourself because Stage 4 executes after you reply and the client UI renders the real Stage 4 persistence badge.
-- Do NOT append repetitive legal disclaimers. Never diagnose or prescribe.
+- Never mention or suggest telemedicine, video consultations, or online video calls.
+- ONLY set "log_to_timeline": true when mode is "health_update" or "report_upload".
+- NEVER write "Saved to database" yourself; the client shows the Stage 4 persistence badge.
+- Do NOT append legal disclaimers at the end of "response" (the UI shows the permanent footer disclaimer).
 - Output ONLY valid JSON matching:
 {
   "mode": "general_question | care_procedure | health_update | history_recall | report_upload | medicine_query | doctor_recommendation | casual_chat",
-  "response": "1. ...\\n2. ...\\n3. ...\\n4. ...",
+  "response": "1. **Label:** ...\\n2. **Label:** ...\\n3. **Label:** ...\\n4. **Label:** ...",
   "log_to_timeline": false,
   "symptoms": [],
   "severity": "",
@@ -1721,6 +2049,14 @@ SAFETY & PERSISTENCE RULES:
   "memory_updates": [
     { "category": "personal|allergy|condition|medication|lifestyle", "fact_key": "snake_case_key", "fact_value": "value" }
   ],
+  "care_diagram": {
+    "title": "Diagram Title",
+    "subtitle": "Short subtitle",
+    "tip": "Short safety tip",
+    "steps": [
+      { "step": 1, "title": "Short Step", "caption": "4-7 word caption", "icon_name": "water" }
+    ]
+  },
   "include_doctor_cards": false,
   "include_medicine_cards": false
 }`;
@@ -1745,6 +2081,8 @@ SAFETY & PERSISTENCE RULES:
     let shouldLogToTimeline = false;
     let structuredTags: StructuredTags = emptyStructuredTags();
     let memoryUpdates: MemoryUpdate[] = [];
+    let careDiagram: CareDiagram | null = null;
+    let generatedImageUrl: string | null = null;
     let includeDoctorCards =
       understand.isDoctorIntent && retrieved.recommendedDoctors.length > 0;
     let includeMedicineCards =
@@ -1754,9 +2092,19 @@ SAFETY & PERSISTENCE RULES:
       const geminiRes = await callGeminiWithFallback(geminiApiKey, {
         systemInstruction: { parts: [{ text: systemPrompt }] },
         contents: conversationContents,
+        safetySettings: [
+          {
+            category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+            threshold: "BLOCK_ONLY_HIGH",
+          },
+          {
+            category: "HARM_CATEGORY_DANGEROUS_CONTENT",
+            threshold: "BLOCK_ONLY_HIGH",
+          },
+        ],
         generationConfig: {
           responseMimeType: "application/json",
-          temperature: 0.35,
+          temperature: 0.3,
         },
       });
 
@@ -1789,6 +2137,8 @@ SAFETY & PERSISTENCE RULES:
               mode === "doctor_recommendation" ||
               parsed.include_doctor_cards === true ||
               (understand.hasRedFlagTerms &&
+                retrieved.recommendedDoctors.length > 0) ||
+              (understand.isPregnancyTerminationIntent &&
                 retrieved.recommendedDoctors.length > 0)
             ) {
               includeDoctorCards = retrieved.recommendedDoctors.length > 0;
@@ -1800,32 +2150,50 @@ SAFETY & PERSISTENCE RULES:
               includeMedicineCards = retrieved.medicineMatches.length > 0;
             }
 
-            if (shouldLogToTimeline) {
-              const rawTags =
-                parsed.structured_tags && typeof parsed.structured_tags === "object"
-                  ? (parsed.structured_tags as Record<string, unknown>)
-                  : {};
-              const sev = String(parsed.severity ?? rawTags.severity ?? "")
-                .trim()
-                .toLowerCase();
-              structuredTags = {
-                symptoms: cleanStringArray(parsed.symptoms ?? rawTags.symptoms),
-                severity: ["mild", "moderate", "severe"].includes(sev) ? sev : "",
-                triggers: cleanStringArray(parsed.triggers ?? rawTags.triggers),
-                meds_mentioned: cleanStringArray(
-                  parsed.mentioned_medications ??
-                    parsed.meds_mentioned ??
-                    rawTags.mentioned_medications ??
-                    rawTags.meds_mentioned,
-                ),
-                summary: String(
-                  parsed.health_summary ??
-                    rawTags.health_summary ??
-                    rawTags.summary ??
-                    "",
-                ).trim(),
-              };
+            if (parsed.care_diagram && typeof parsed.care_diagram === "object") {
+              const cd = parsed.care_diagram as Record<string, unknown>;
+              if (Array.isArray(cd.steps) && cd.steps.length > 0) {
+                careDiagram = {
+                  title: String(cd.title || "CareFlow Visual Care Guide").trim(),
+                  subtitle: String(cd.subtitle || "").trim(),
+                  tip: String(cd.tip || "").trim(),
+                  steps: cd.steps.slice(0, 6).map((s: unknown, idx: number) => {
+                    const stepObj = (s && typeof s === "object" ? s : {}) as Record<string, unknown>;
+                    return {
+                      step: Number(stepObj.step) || idx + 1,
+                      title: String(stepObj.title || `Step ${idx + 1}`).trim(),
+                      caption: String(stepObj.caption || "").trim(),
+                      icon_name: String(stepObj.icon_name || "wellness").trim(),
+                    };
+                  }),
+                };
+              }
             }
+
+            const rawTags =
+              parsed.structured_tags && typeof parsed.structured_tags === "object"
+                ? (parsed.structured_tags as Record<string, unknown>)
+                : {};
+            const sev = String(parsed.severity ?? rawTags.severity ?? "")
+              .trim()
+              .toLowerCase();
+            structuredTags = {
+              symptoms: cleanStringArray(parsed.symptoms ?? rawTags.symptoms),
+              severity: ["mild", "moderate", "severe"].includes(sev) ? sev : "",
+              triggers: cleanStringArray(parsed.triggers ?? rawTags.triggers),
+              meds_mentioned: cleanStringArray(
+                parsed.mentioned_medications ??
+                  parsed.meds_mentioned ??
+                  rawTags.mentioned_medications ??
+                  rawTags.meds_mentioned,
+              ),
+              summary: String(
+                parsed.health_summary ??
+                  rawTags.health_summary ??
+                  rawTags.summary ??
+                  "",
+              ).trim(),
+            };
 
             memoryUpdates = normalizeMemoryUpdates(parsed.memory_updates);
           } catch (parseErr) {
@@ -1852,6 +2220,7 @@ SAFETY & PERSISTENCE RULES:
       reply = fb.response;
       shouldLogToTimeline = fb.shouldLogToTimeline;
       structuredTags = fb.structuredTags;
+      careDiagram = fb.careDiagram ?? careDiagram;
       includeDoctorCards =
         (mode === "doctor_recommendation" || understand.isDoctorIntent) &&
         retrieved.recommendedDoctors.length > 0;
@@ -1859,25 +2228,173 @@ SAFETY & PERSISTENCE RULES:
         mode === "medicine_query" && retrieved.medicineMatches.length > 0;
     }
 
-    // STAGE 4: UPDATE & SAVE (VERIFIED PERSISTENCE)
+    // Ensure educational diagram card + optional AI image generation when diagram/image requested
+    if (understand.isImageOrDiagramIntent) {
+      if (!careDiagram) {
+        careDiagram = buildCareDiagramForQuery(message);
+      }
+      if (geminiApiKey) {
+        try {
+          const imgController = new AbortController();
+          const imgTimeout = setTimeout(() => imgController.abort(), 5000);
+          const imgRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key=${geminiApiKey}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              signal: imgController.signal,
+              body: JSON.stringify({
+                contents: [
+                  {
+                    role: "user",
+                    parts: [
+                      {
+                        text: `Create a clean, child-friendly, flat healthcare illustration diagram with minimal labels and calming colors on white background for: ${careDiagram.title}. Safe educational health care diagram only.`,
+                      },
+                    ],
+                  },
+                ],
+                generationConfig: {
+                  responseModalities: ["IMAGE", "TEXT"],
+                },
+              }),
+            },
+          );
+          clearTimeout(imgTimeout);
+          if (imgRes.ok) {
+            const imgJson = await imgRes.json();
+            const parts = imgJson?.candidates?.[0]?.content?.parts;
+            if (Array.isArray(parts)) {
+              const imgPart = parts.find(
+                (p: Record<string, unknown>) =>
+                  p?.inlineData &&
+                  typeof (p.inlineData as Record<string, unknown>).data === "string",
+              );
+              if (imgPart?.inlineData?.data) {
+                const base64 = String(imgPart.inlineData.data);
+                const mime = String(imgPart.inlineData.mimeType || "image/png");
+                const binStr = atob(base64);
+                const bytes = new Uint8Array(binStr.length);
+                for (let i = 0; i < binStr.length; i++) {
+                  bytes[i] = binStr.charCodeAt(i);
+                }
+                const storagePath = `${patientId}/diagrams/careflow_${Date.now()}.png`;
+                const { error: upErr } = await supabaseClient.storage
+                  .from("careflow-reports")
+                  .upload(storagePath, bytes, {
+                    contentType: mime,
+                    upsert: true,
+                  });
+                if (!upErr) {
+                  const { data: signed } = await supabaseClient.storage
+                    .from("careflow-reports")
+                    .createSignedUrl(storagePath, 3600 * 24);
+                  if (signed?.signedUrl) {
+                    generatedImageUrl = signed.signedUrl;
+                  }
+                }
+              }
+            }
+          }
+        } catch (imgErr) {
+          console.log("[careflow-health-chat] Optional raster image fallback to structured care_diagram:", imgErr);
+        }
+      }
+    }
+
+    // STAGE 4: UPDATE & SAVE (PERMANENT HEALTH MEMORY + CHAT HISTORY)
+    const mergedHealthMemories = new Map<
+      string,
+      { category: string; key: string; label: string; severity: string }
+    >();
+    for (const d of understand.extractedHealthMemory) {
+      mergedHealthMemories.set(d.condition_key, {
+        category: d.category,
+        key: d.condition_key,
+        label: d.condition_label,
+        severity: d.severity,
+      });
+    }
+    for (const m of memoryUpdates) {
+      mergedHealthMemories.set(m.fact_key, {
+        category: m.category,
+        key: m.fact_key,
+        label: m.fact_value,
+        severity: "",
+      });
+    }
+
     let savedMemories: Array<Record<string, unknown>> = [];
-    let memorySaved = memoryUpdates.length === 0;
+    let memorySaved = mergedHealthMemories.size === 0;
     let memoryErrorMessage: string | null = null;
 
-    if (memoryUpdates.length > 0) {
+    if (mergedHealthMemories.size > 0) {
       const nowTimestamp = new Date().toISOString();
-      const rowsToUpsert = memoryUpdates.map((m) => ({
+      const memEntries = Array.from(mergedHealthMemories.values());
+
+      const rowsToUpsert = memEntries.map((m) => ({
         patient_id: patientId,
-        category: m.category,
-        fact_key: m.fact_key,
-        fact_value: m.fact_value,
+        category: VALID_MEMORY_CATEGORIES.has(m.category)
+          ? m.category
+          : "condition",
+        fact_key: m.key,
+        fact_value: m.label,
         updated_at: nowTimestamp,
+      }));
+
+      const healthMemRows = memEntries.map((m) => ({
+        patient_id: patientId,
+        category: ["condition", "symptom", "allergy", "medication", "report_finding", "personal", "lifestyle"].includes(m.category)
+          ? m.category
+          : "condition",
+        condition_key: m.key,
+        condition_label: m.label,
+        severity: m.severity || null,
+        source: "chat",
+        is_active: true,
+        last_updated_at: nowTimestamp,
       }));
 
       const { data: upsertedMemories, error: memoryError } = await supabaseClient
         .from("careflow_ai_memory")
         .upsert(rowsToUpsert, { onConflict: "patient_id,fact_key" })
         .select("id, category, fact_key, fact_value, updated_at");
+
+      try {
+        await supabaseClient
+          .from("careflow_patient_health_memory")
+          .upsert(healthMemRows, { onConflict: "patient_id,condition_key" });
+
+        // Sync chronic/reported conditions to careflow_patient_conditions
+        for (const entry of memEntries) {
+          if (entry.category === "condition") {
+            const { data: existingCond } = await supabaseClient
+              .from("careflow_patient_conditions")
+              .select("id")
+              .eq("patient_id", patientId)
+              .ilike("condition_name", entry.label)
+              .limit(1)
+              .maybeSingle();
+            if (!existingCond) {
+              await supabaseClient
+                .from("careflow_patient_conditions")
+                .insert({
+                  patient_id: patientId,
+                  condition_name: entry.label,
+                  severity: entry.severity || null,
+                  diagnosed_date: todayStr,
+                  notes: "Saved from CareFlow AI chat memory",
+                  is_active: true,
+                });
+            }
+          }
+        }
+      } catch (healthMemErr) {
+        console.error(
+          "[careflow-health-chat] Permanent health memory sync error:",
+          healthMemErr,
+        );
+      }
 
       if (memoryError) {
         console.error(
@@ -1892,11 +2409,48 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
+    // Persist chat exchange so every message can be edited/deleted cleanly across sessions.
+    // HealthTimelineScreen checks structured_tags.is_timeline_event !== false to show only clinical/health logs.
+    const enrichedStructuredTags: Record<string, unknown> = {
+      ...structuredTags,
+      is_timeline_event: shouldLogToTimeline,
+      mode,
+      ...(careDiagram ? { care_diagram: careDiagram } : {}),
+      ...(generatedImageUrl ? { generated_image_url: generatedImageUrl } : {}),
+    };
+
     let savedLog: Record<string, unknown> | null = null;
-    let logSaved = !shouldLogToTimeline;
+    let chatSaved = false;
     let logErrorMessage: string | null = null;
 
-    if (shouldLogToTimeline && TIMELINE_LOGGABLE_MODES.has(mode)) {
+    if (editLogId) {
+      const { data: updatedLog, error: editError } = await supabaseClient
+        .from("careflow_ai_daily_logs")
+        .update({
+          raw_message: message,
+          ai_reply: reply,
+          structured_tags: enrichedStructuredTags,
+          edited_at: new Date().toISOString(),
+          is_edited: true,
+        })
+        .eq("id", editLogId)
+        .eq("patient_id", patientId)
+        .select()
+        .maybeSingle();
+
+      if (editError || !updatedLog) {
+        console.error(
+          "[careflow-health-chat] Error editing log row:",
+          editError,
+        );
+        logErrorMessage = editError?.message || "Failed to update edited message.";
+      } else {
+        savedLog = updatedLog;
+        chatSaved = true;
+      }
+    }
+
+    if (!editLogId || !chatSaved) {
       const { data: insertedLog, error: saveError } = await supabaseClient
         .from("careflow_ai_daily_logs")
         .insert({
@@ -1904,25 +2458,26 @@ SAFETY & PERSISTENCE RULES:
           log_date: logDate,
           raw_message: message,
           ai_reply: reply,
-          structured_tags: structuredTags,
+          structured_tags: enrichedStructuredTags,
         })
         .select()
         .maybeSingle();
 
       if (saveError || !insertedLog) {
         console.error(
-          "[careflow-health-chat] Error saving log to careflow_ai_daily_logs:",
+          "[careflow-health-chat] Error saving chat log to careflow_ai_daily_logs:",
           saveError,
         );
-        logSaved = false;
-        logErrorMessage = saveError?.message || "Failed to insert daily health log.";
+        chatSaved = false;
+        logErrorMessage = saveError?.message || "Failed to save chat log.";
       } else {
         savedLog = insertedLog;
-        logSaved = true;
+        chatSaved = true;
       }
     }
 
-    const dbSaved = memorySaved && logSaved;
+    const logSaved = shouldLogToTimeline && chatSaved;
+    const dbSaved = memorySaved && chatSaved;
     const persistenceError = memoryErrorMessage || logErrorMessage;
 
     return jsonResponse({
@@ -1935,7 +2490,13 @@ SAFETY & PERSISTENCE RULES:
       triggers: structuredTags.triggers,
       mentioned_medications: structuredTags.meds_mentioned,
       health_summary: structuredTags.summary,
-      memory_updates: memoryUpdates,
+      memory_updates: Array.from(mergedHealthMemories.values()).map((m) => ({
+        category: m.category,
+        fact_key: m.key,
+        fact_value: m.label,
+      })),
+      care_diagram: careDiagram,
+      generated_image_url: generatedImageUrl,
       date_range:
         understand.dateRange.startDate && understand.dateRange.endDate
           ? {
@@ -1945,9 +2506,10 @@ SAFETY & PERSISTENCE RULES:
           : null,
       // Stage 4 explicit verified persistence receipt
       persistence: {
-        storage_saved: false,
+        storage_saved: Boolean(generatedImageUrl),
         db_saved: dbSaved,
         memory_saved: memorySaved,
+        chat_saved: chatSaved,
         log_saved: logSaved,
         log_id: savedLog?.id ?? null,
         memory_count: savedMemories.length,
@@ -1964,7 +2526,7 @@ SAFETY & PERSISTENCE RULES:
       intent: mode,
       reply,
       should_log_to_timeline: shouldLogToTimeline,
-      structured_tags: structuredTags,
+      structured_tags: enrichedStructuredTags,
       saved_memories: savedMemories,
       log_date: logDate,
       saved_log: savedLog,

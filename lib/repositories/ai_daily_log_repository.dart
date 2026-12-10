@@ -86,6 +86,7 @@ class AiDailyLogRepository {
   Future<Map<String, dynamic>> sendChatMessage({
     required String message,
     String? targetDate,
+    String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
   }) async {
@@ -136,6 +137,9 @@ class AiDailyLogRepository {
       };
       if (targetDate != null) {
         payload['target_date'] = targetDate;
+      }
+      if (editLogId != null && editLogId.isNotEmpty) {
+        payload['edit_log_id'] = editLogId;
       }
       if (history != null && history.isNotEmpty) {
         payload['history'] = history;
@@ -214,6 +218,148 @@ class AiDailyLogRepository {
         errorType: '${e.runtimeType}',
         errorMessage: e.toString(),
       );
+    }
+  }
+
+  /// Updates a user's saved message in `careflow_ai_daily_logs`.
+  Future<bool> editMessage({
+    required String logId,
+    required String newMessage,
+  }) async {
+    final trimmed = newMessage.trim();
+    if (trimmed.isEmpty) return false;
+    try {
+      final res = await client.rpc(
+        'careflow_edit_ai_chat_message',
+        params: {'p_log_id': logId, 'p_new_message': trimmed},
+      );
+      if (res is Map && res['success'] == true) return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] editMessage RPC fallback: $e');
+    }
+    try {
+      await client
+          .from('careflow_ai_daily_logs')
+          .update({
+            'raw_message': trimmed,
+            'edited_at': DateTime.now().toUtc().toIso8601String(),
+            'is_edited': true,
+          })
+          .eq('id', logId);
+      return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] editMessage failed: $e');
+      return false;
+    }
+  }
+
+  /// Deletes an individual user or AI message (or the full turn) from `careflow_ai_daily_logs`.
+  Future<bool> deleteMessage({
+    required String logId,
+    String target = 'both',
+  }) async {
+    try {
+      final res = await client.rpc(
+        'careflow_delete_ai_chat_message',
+        params: {'p_log_id': logId, 'p_target': target},
+      );
+      if (res is Map && res['success'] == true) return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] deleteMessage RPC fallback: $e');
+    }
+    try {
+      if (target == 'user') {
+        await client
+            .from('careflow_ai_daily_logs')
+            .update({'raw_message': ''})
+            .eq('id', logId);
+      } else if (target == 'ai') {
+        await client
+            .from('careflow_ai_daily_logs')
+            .update({'ai_reply': null})
+            .eq('id', logId);
+      } else {
+        await client.from('careflow_ai_daily_logs').delete().eq('id', logId);
+      }
+      return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] deleteMessage failed: $e');
+      return false;
+    }
+  }
+
+  /// Deletes the entire conversation thread (or filtered date) from `careflow_ai_daily_logs`.
+  Future<bool> deleteChatThread({
+    required String patientId,
+    String? logDate,
+    String? conversationId,
+  }) async {
+    try {
+      final res = await client.rpc(
+        'careflow_delete_ai_chat_thread',
+        params: {
+          'p_log_date': logDate,
+          'p_conversation_id': conversationId,
+        },
+      );
+      if (res is Map && res['success'] == true) return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] deleteChatThread RPC fallback: $e');
+    }
+    try {
+      var query = client
+          .from('careflow_ai_daily_logs')
+          .delete()
+          .eq('patient_id', patientId);
+      if (conversationId != null && conversationId.isNotEmpty) {
+        query = query.eq('conversation_id', conversationId);
+      } else if (logDate != null && logDate.isNotEmpty) {
+        query = query.eq('log_date', logDate);
+      }
+      await query;
+      return true;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] deleteChatThread failed: $e');
+      return false;
+    }
+  }
+
+  /// Loads approved clinics & hospitals for clickable medicine/clinic deep links.
+  Future<List<Map<String, dynamic>>> fetchNearbyClinics({
+    String? specialtyHint,
+    int limit = 25,
+  }) async {
+    try {
+      final res = await client
+          .from('clinics')
+          .select(
+            'id, name, address, city, state, pincode, phone, clinic_type, latitude, longitude, rating, status',
+          )
+          .eq('status', 'approved')
+          .limit(limit);
+      final list = List<Map<String, dynamic>>.from(res);
+      if (specialtyHint != null && specialtyHint.trim().isNotEmpty) {
+        final hint = specialtyHint.trim().toLowerCase();
+        list.sort((a, b) {
+          final matchA = (a['clinic_type'] ?? a['name'] ?? '')
+                  .toString()
+                  .toLowerCase()
+                  .contains(hint)
+              ? 0
+              : 1;
+          final matchB = (b['clinic_type'] ?? b['name'] ?? '')
+                  .toString()
+                  .toLowerCase()
+                  .contains(hint)
+              ? 0
+              : 1;
+          return matchA.compareTo(matchB);
+        });
+      }
+      return list;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] fetchNearbyClinics failed: $e');
+      return [];
     }
   }
 }
