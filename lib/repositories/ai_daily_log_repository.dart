@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -7,10 +8,14 @@ class AiDailyLogRepository {
   AiDailyLogRepository({
     this._client,
     this._logger,
+    this.requestTimeout = defaultChatTimeout,
   });
+
+  static const Duration defaultChatTimeout = Duration(seconds: 45);
 
   final SupabaseClient? _client;
   final void Function(String message)? _logger;
+  final Duration requestTimeout;
 
   SupabaseClient get client => _client ?? Supabase.instance.client;
 
@@ -48,9 +53,14 @@ class AiDailyLogRepository {
       'saved_memories': <Map<String, dynamic>>[],
       'log_date': effectiveDate,
       'is_error': true,
+      'retryable': !isGenuineOffline || errorStatus == 0,
       'error_status': errorStatus,
       'error_type': errorType,
       'error_message': errorMessage,
+      'persistence': {
+        'db_saved': false,
+        'chat_saved': false,
+      },
     };
   }
 
@@ -123,13 +133,15 @@ class AiDailyLogRepository {
   }
 
   /// Sends a message to the Supabase Edge Function `careflow-health-chat`.
-  /// Returns Stage 3 response, Stage 4 persistence receipts, and structured cards.
+  /// Enforces a 45-second default timeout so Edge Function cold starts or fallback
+  /// paths are never prematurely aborted client-side.
   Future<Map<String, dynamic>> sendChatMessage({
     required String message,
     String? targetDate,
     String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    Duration? timeoutOverride,
   }) async {
     final nowLocal = DateTime.now();
     final effectiveDate =
@@ -140,6 +152,9 @@ class AiDailyLogRepository {
     final amPm = nowLocal.hour >= 12 ? 'PM' : 'AM';
     final localTimeReadable =
         '$effectiveDate $hour:$min $amPm (${nowLocal.timeZoneName})';
+
+    final effectiveTimeout = timeoutOverride ?? requestTimeout;
+    final abortCompleter = Completer<void>();
 
     try {
       Map<String, String>? invokeHeaders;
@@ -189,11 +204,25 @@ class AiDailyLogRepository {
         payload['location'] = location;
       }
 
-      final res = await client.functions.invoke(
-        'careflow-health-chat',
-        headers: invokeHeaders,
-        body: payload,
-      );
+      final res = await client.functions
+          .invoke(
+            'careflow-health-chat',
+            headers: invokeHeaders,
+            body: payload,
+            abortSignal: abortCompleter.future,
+          )
+          .timeout(
+            effectiveTimeout,
+            onTimeout: () {
+              if (!abortCompleter.isCompleted) {
+                abortCompleter.complete();
+              }
+              throw TimeoutException(
+                'careflow-health-chat timed out after ${effectiveTimeout.inSeconds}s',
+                effectiveTimeout,
+              );
+            },
+          );
 
       Map<String, dynamic>? parsed;
       if (res.data is Map) {
@@ -227,6 +256,20 @@ class AiDailyLogRepository {
         errorType: 'InvalidFunctionResponse',
         errorMessage: 'Unexpected status ${res.status} or empty reply: ${res.data}',
       );
+    } on TimeoutException catch (e, st) {
+      if (!abortCompleter.isCompleted) {
+        abortCompleter.complete();
+      }
+      _logError(
+        '[AiDailyLogRepository] careflow-health-chat timed out '
+        '(TimeoutException, status: 408): ${e.message ?? e}\n$st',
+      );
+      return _errorResponse(
+        effectiveDate: effectiveDate,
+        errorStatus: 408,
+        errorType: 'TimeoutException',
+        errorMessage: e.message ?? 'Edge Function request timed out',
+      );
     } on FunctionException catch (e, st) {
       _logError(
         '[AiDailyLogRepository] careflow-health-chat failed '
@@ -251,6 +294,18 @@ class AiDailyLogRepository {
         errorMessage: e.message,
       );
     } catch (e, st) {
+      if (abortCompleter.isCompleted) {
+        _logError(
+          '[AiDailyLogRepository] careflow-health-chat aborted on timeout '
+          '(TimeoutException, status: 408): $e\n$st',
+        );
+        return _errorResponse(
+          effectiveDate: effectiveDate,
+          errorStatus: 408,
+          errorType: 'TimeoutException',
+          errorMessage: 'Edge Function request timed out after ${effectiveTimeout.inSeconds}s',
+        );
+      }
       _logError(
         '[AiDailyLogRepository] careflow-health-chat failed (${e.runtimeType}): $e\n$st',
       );

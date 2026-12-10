@@ -442,5 +442,74 @@ void main() {
         contains('Simple Daily Advice For You'),
       );
     });
+
+    test('enforces 45s default client timeout and returns retryable 408 error on slow responses', () async {
+      expect(
+        AiDailyLogRepository.defaultChatTimeout,
+        equals(const Duration(seconds: 45)),
+      );
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      var allowFast = false;
+      server.listen((HttpRequest req) async {
+        await utf8.decoder.bind(req).join();
+        if (!allowFast) {
+          await Future<void>.delayed(const Duration(milliseconds: 350));
+        }
+        try {
+          req.response.headers.contentType = ContentType.json;
+          req.response.statusCode = 200;
+          req.response.write(jsonEncode({
+            'is_error': false,
+            'mode': 'history_recall',
+            'person_scope': 'first_person',
+            'response':
+                '1. **Your Saved Conditions & Recent Symptoms:** Diabetes.\n'
+                '2. **Your Lab Reports & Key Numbers:** Hemoglobin 14.0 g/dL Normal.\n'
+                '3. **Your Active Medicines & Doctor Visits:** Metformin 500 mg.\n'
+                '4. **Simple Daily Advice For You:** Drink water daily.',
+            'log_to_timeline': false,
+            'persistence': {'db_saved': true, 'chat_saved': true, 'log_saved': false},
+          }));
+          await req.response.close();
+        } catch (_) {}
+      });
+
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final logs = <String>[];
+      final repo = AiDailyLogRepository(
+        client: client,
+        logger: logs.add,
+        requestTimeout: const Duration(milliseconds: 120),
+      );
+      final service = AiHealthService(repository: repo, logger: logs.add);
+
+      final timedOut = await service.sendMessage(message: 'say what about me');
+      expect(timedOut['is_error'], isTrue);
+      expect(timedOut['error_status'], equals(408));
+      expect(timedOut['error_type'], equals('TimeoutException'));
+      expect(timedOut['retryable'], isTrue);
+      expect(timedOut['persistence']['db_saved'], isFalse);
+      expect(
+        timedOut['reply'].toString(),
+        contains('taking a little extra time right now'),
+      );
+      expect(timedOut['reply'].toString(), isNot(contains('Connection issue:')));
+
+      allowFast = true;
+      final recovered = await service.sendMessage(message: 'say what about me');
+      expect(recovered['is_error'], isFalse);
+      expect(recovered['should_log_to_timeline'], isFalse);
+      expect(recovered['persistence']['db_saved'], isTrue);
+      expect(recovered['reply'].toString(), contains('Diabetes'));
+    });
   });
 }

@@ -970,12 +970,78 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Save Failed Retry re-invokes CareFlow AI in place, renders real response & clears Save Failed badge on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService()
+            ..failSummaryAttemptCount = 1;
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'say what about me',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          // Failed first attempt shows friendly timeout note and Save Failed + Retry
+          expect(
+            find.textContaining('taking a little extra time right now'),
+            findsOneWidget,
+          );
+          expect(find.text('Save Failed'), findsOneWidget);
+          expect(
+            find.byKey(const Key('retry_failed_msg_btn_0')),
+            findsOneWidget,
+          );
+          expect(fakeService.sendCallCount, equals(1));
+
+          // Tapping Retry replaces the error bubble IN PLACE (still only 1 user message)
+          await tester.ensureVisible(
+            find.byKey(const Key('retry_failed_msg_btn_0')),
+          );
+          await tester.tap(find.byKey(const Key('retry_failed_msg_btn_0')));
+          await tester.pumpAndSettle();
+
+          expect(fakeService.sendCallCount, equals(2));
+          expect(find.text('say what about me'), findsOneWidget);
+          expect(
+            find.textContaining('taking a little extra time right now'),
+            findsNothing,
+          );
+          expect(find.text('Save Failed'), findsNothing);
+          expect(
+            find.byKey(const Key('retry_failed_msg_btn_0')),
+            findsNothing,
+          );
+          expect(
+            find.textContaining('Your Saved Conditions & Recent Symptoms:'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 
 class _EmergencyFakeAiHealthService extends AiHealthService {
   bool caretakerNotifiedCalled = false;
   bool omitEmergencyFieldsForFallbackTest = false;
+  int failSummaryAttemptCount = 0;
+  int sendCallCount = 0;
 
   @override
   Future<List<Map<String, dynamic>>> loadLogs({
@@ -1010,6 +1076,7 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
   }) async {
+    sendCallCount++;
     final lower = message.toLowerCase();
     if (omitEmergencyFieldsForFallbackTest) {
       return {
@@ -1027,6 +1094,18 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
     if (lower.contains('about me') ||
         lower.contains('overall health') ||
         lower.contains('what did i get')) {
+      if (failSummaryAttemptCount > 0) {
+        failSummaryAttemptCount--;
+        return {
+          'intent': 'general_question',
+          'reply':
+              'CareFlow AI is taking a little extra time right now. Please try sending your question again in a moment.',
+          'is_error': true,
+          'retryable': true,
+          'error_status': 408,
+          'persistence': {'db_saved': false, 'chat_saved': false},
+        };
+      }
       return {
         'mode': 'history_recall',
         'person_scope': 'first_person',

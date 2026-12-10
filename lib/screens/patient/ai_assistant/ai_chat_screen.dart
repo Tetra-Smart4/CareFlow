@@ -574,31 +574,134 @@ class _AiChatScreenState extends State<AiChatScreen> {
     });
     _scrollToBottom();
 
-    final locationCtx = await _tryGetLocationContext();
-    final rawResult = await _service.sendMessage(
-      message: text,
-      targetDate: _selectedDateStr,
-      history: history,
-      location: locationCtx,
-    );
-    final result = await _enrichResultWithEmergencyAndHospitals(text, rawResult);
+    try {
+      final locationCtx = await _tryGetLocationContext();
+      final rawResult = await _service.sendMessage(
+        message: text,
+        targetDate: _selectedDateStr,
+        history: history,
+        location: locationCtx,
+      );
+      final result = await _enrichResultWithEmergencyAndHospitals(text, rawResult);
 
-    if (mounted) {
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
+          if (lastIdx != -1) {
+            _logs[lastIdx] = _mapResultToLog(rawMessage: text, result: result);
+          }
+        });
+        _scrollToBottom();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
+          if (lastIdx != -1) {
+            _logs[lastIdx] = {
+              ..._logs[lastIdx],
+              'ai_reply':
+                  '$kAiAssistantName is taking a little extra time right now. Please tap Retry to try again.',
+              'is_optimistic': false,
+              'is_error': true,
+              'persistence': const {'db_saved': false, 'chat_saved': false},
+            };
+          }
+        });
+        _scrollToBottom();
+      }
+    }
+  }
+
+  Future<void> _regenerateLogAtIndex({
+    required int index,
+    required Map<String, dynamic> previousLog,
+    required String messageText,
+    required bool isEdited,
+  }) async {
+    if (_sending || index < 0 || index >= _logs.length) return;
+    final cleanMsg = messageText.trim();
+    if (cleanMsg.isEmpty) return;
+
+    final logId = previousLog['id']?.toString();
+    final history = _buildHistory(excludeIndex: index);
+
+    setState(() {
+      _sending = true;
+      _logs[index] = {
+        ...previousLog,
+        'raw_message': cleanMsg,
+        'ai_reply': null,
+        'is_edited': isEdited,
+        'is_error': false,
+        'persistence': null,
+        'is_optimistic': true,
+      };
+    });
+
+    try {
+      final locationCtx = await _tryGetLocationContext();
+      final rawResult = (logId != null && logId.isNotEmpty)
+          ? await _service.editAndRegenerateMessage(
+              logId: logId,
+              updatedMessage: cleanMsg,
+              targetDate: _selectedDateStr,
+              history: history,
+              location: locationCtx,
+            )
+          : await _service.sendMessage(
+              message: cleanMsg,
+              targetDate: _selectedDateStr,
+              history: history,
+              location: locationCtx,
+            );
+      final result =
+          await _enrichResultWithEmergencyAndHospitals(cleanMsg, rawResult);
+
+      if (!mounted) return;
       setState(() {
         _sending = false;
-        final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
-        if (lastIdx != -1) {
-          _logs[lastIdx] = _mapResultToLog(rawMessage: text, result: result);
+        if (index < _logs.length) {
+          _logs[index] = _mapResultToLog(
+            rawMessage: cleanMsg,
+            result: result,
+            fallbackId: logId,
+            isEdited: isEdited,
+          );
         }
       });
-      _scrollToBottom();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _sending = false;
+        if (index < _logs.length) {
+          _logs[index] = {
+            ...previousLog,
+            'is_error': true,
+            'is_optimistic': false,
+            'persistence': const {'db_saved': false, 'chat_saved': false},
+          };
+        }
+      });
     }
+  }
+
+  Future<void> _retryFailedMessage(int index, Map<String, dynamic> log) async {
+    final rawMessage = (log['raw_message'] ?? '').toString().trim();
+    if (rawMessage.isEmpty) return;
+    await _regenerateLogAtIndex(
+      index: index,
+      previousLog: Map<String, dynamic>.from(log),
+      messageText: rawMessage,
+      isEdited: log['is_edited'] == true,
+    );
   }
 
   Future<void> _editUserMessage(int index, Map<String, dynamic> log) async {
     if (_sending) return;
     final originalText = log['raw_message']?.toString() ?? '';
-    final logId = log['id']?.toString();
 
     final updatedText = await showDialog<String>(
       context: context,
@@ -612,47 +715,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
       return;
     }
 
-    final edited = updatedText.trim();
-    final history = _buildHistory(excludeIndex: index);
-
-    setState(() {
-      _sending = true;
-      _logs[index] = {
-        ...log,
-        'raw_message': edited,
-        'ai_reply': null,
-        'is_edited': true,
-        'is_optimistic': true,
-      };
-    });
-
-    final locationCtx = await _tryGetLocationContext();
-    final rawResult = (logId != null && logId.isNotEmpty)
-        ? await _service.editAndRegenerateMessage(
-            logId: logId,
-            updatedMessage: edited,
-            targetDate: _selectedDateStr,
-            history: history,
-            location: locationCtx,
-          )
-        : await _service.sendMessage(
-            message: edited,
-            targetDate: _selectedDateStr,
-            history: history,
-            location: locationCtx,
-          );
-    final result = await _enrichResultWithEmergencyAndHospitals(edited, rawResult);
-
-    if (!mounted) return;
-    setState(() {
-      _sending = false;
-      _logs[index] = _mapResultToLog(
-        rawMessage: edited,
-        result: result,
-        fallbackId: logId,
-        isEdited: true,
-      );
-    });
+    await _regenerateLogAtIndex(
+      index: index,
+      previousLog: Map<String, dynamic>.from(log),
+      messageText: updatedText.trim(),
+      isEdited: true,
+    );
   }
 
   Future<void> _deleteSingleMessage(
@@ -2288,12 +2356,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               ),
                             ),
                           ],
-                          if (persistence != null)
+                          if (persistence != null || log['is_error'] == true)
                             _buildPersistenceBadge(
-                              persistence,
+                              persistence ??
+                                  const <String, dynamic>{
+                                    'db_saved': false,
+                                    'chat_saved': false,
+                                  },
                               suppressHealthTimelineBadge: isThirdPerson,
-                              onRetry: rawMessage.isNotEmpty
-                                  ? () => _sendMessage(rawMessage)
+                              retryButtonKey: Key('retry_failed_msg_btn_$index'),
+                              onRetry: (!_sending && rawMessage.isNotEmpty)
+                                  ? () => _retryFailedMessage(index, log)
                                   : null,
                             ),
                         ],
@@ -2552,6 +2625,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
   Widget _buildPersistenceBadge(
     Map<String, dynamic> persistence, {
     bool suppressHealthTimelineBadge = false,
+    Key? retryButtonKey,
     VoidCallback? onRetry,
   }) {
     final storageSaved = persistence['storage_saved'] == true;
@@ -2585,6 +2659,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               if (onRetry != null) ...[
                 const SizedBox(width: 8),
                 InkWell(
+                  key: retryButtonKey,
                   onTap: onRetry,
                   child: const Text(
                     'Retry',

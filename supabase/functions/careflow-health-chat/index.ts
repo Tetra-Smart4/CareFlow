@@ -3,11 +3,10 @@ import { createClient } from "supabase";
 const CHAT_GEMINI_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.0-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-1.5-flash-latest",
 ];
-const CHAT_PER_CALL_TIMEOUT_MS = 8000;
-const CHAT_TOTAL_BUDGET_MS = 20000;
+const CHAT_PER_CALL_TIMEOUT_MS = 4000;
+const CHAT_SUMMARY_TIMEOUT_MS = 5000;
+const CHAT_TOTAL_BUDGET_MS = 9000;
 
 const VALID_MODES = new Set([
   "general_question",
@@ -292,106 +291,97 @@ function extractGeminiText(geminiData: Record<string, unknown>): string {
 }
 
 /**
- * Fast multi-model Gemini caller (`gemini-2.5-flash` -> `gemini-2.0-flash` ->
- * `gemini-2.5-flash-lite` -> `gemini-1.5-flash-latest`) with 8s per-call
- * AbortController timeout and 1 fast backoff retry on 503/429 spikes.
+ * Fast bounded multi-model Gemini caller (`gemini-2.5-flash` -> `gemini-2.0-flash`)
+ * strictly capped at <= 9s total external LLM budget (`4s` per call, max 2 attempts;
+ * or 1 fast `5s` call for personal health summary fast-path).
  */
 async function callGeminiWithFallback(
   apiKey: string,
   payload: Record<string, unknown>,
+  options?: {
+    maxAttempts?: number;
+    perCallTimeoutMs?: number;
+    deadlineMs?: number;
+  },
 ): Promise<Response | null> {
   let lastRes: Response | null = null;
-  const startMs = Date.now();
-  let activeModels = [...CHAT_GEMINI_MODELS];
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 2);
+  const perCallTimeoutMs = options?.perCallTimeoutMs ?? CHAT_PER_CALL_TIMEOUT_MS;
+  const deadlineMs = options?.deadlineMs ?? Date.now() + CHAT_TOTAL_BUDGET_MS;
 
-  for (let round = 0; round < 2 && activeModels.length > 0; round++) {
-    if (Date.now() - startMs >= CHAT_TOTAL_BUDGET_MS) break;
-    if (round === 1) {
-      await new Promise((r) => setTimeout(r, 700));
-    }
+  let attempts = 0;
+  for (const model of CHAT_GEMINI_MODELS) {
+    if (attempts >= maxAttempts) break;
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs < 700) break;
 
-    const nextModels: string[] = [];
-    let sawTransient = false;
+    attempts++;
+    const baseGenConfig =
+      payload.generationConfig && typeof payload.generationConfig === "object"
+        ? (payload.generationConfig as Record<string, unknown>)
+        : {};
+    const attemptPayload: Record<string, unknown> = {
+      ...payload,
+      generationConfig: {
+        ...baseGenConfig,
+        maxOutputTokens: 2048,
+        ...(model === "gemini-2.5-flash"
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : {}),
+      },
+    };
 
-    for (const model of activeModels) {
-      if (Date.now() - startMs >= CHAT_TOTAL_BUDGET_MS) break;
+    const callTimeoutMs = Math.min(perCallTimeoutMs, remainingMs);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), callTimeoutMs);
 
-      const baseGenConfig =
-        payload.generationConfig && typeof payload.generationConfig === "object"
-          ? (payload.generationConfig as Record<string, unknown>)
-          : {};
-      const attemptPayload: Record<string, unknown> = {
-        ...payload,
-        generationConfig: {
-          ...baseGenConfig,
-          maxOutputTokens: 4096,
-          ...(model === "gemini-2.5-flash"
-            ? { thinkingConfig: { thinkingBudget: 0 } }
-            : {}),
-        },
-      };
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(attemptPayload),
+      });
+      clearTimeout(timer);
+      lastRes = res;
 
-      const controller = new AbortController();
-      const timer = setTimeout(
-        () => controller.abort(),
-        CHAT_PER_CALL_TIMEOUT_MS,
-      );
-
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify(attemptPayload),
-        });
-        clearTimeout(timer);
-        lastRes = res;
-
-        if (res.status === 200) {
-          return res;
-        }
-        const errBody = await res.text().catch(() => "");
-        console.error(
-          `[careflow-health-chat] Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 160)}`,
-        );
-        if (
-          res.status === 429 ||
-          res.status === 500 ||
-          res.status === 502 ||
-          res.status === 503 ||
-          res.status === 504
-        ) {
-          sawTransient = true;
-          nextModels.push(model);
-        }
-      } catch (err) {
-        clearTimeout(timer);
-        console.error(
-          `[careflow-health-chat] Gemini (${model}) error:`,
-          err instanceof Error ? err.message : String(err),
-        );
-        sawTransient = true;
-        nextModels.push(model);
+      if (res.status === 200) {
+        return res;
       }
+      const errBody = await res.text().catch(() => "");
+      console.error(
+        `[careflow-health-chat] Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 160)}`,
+      );
+      const isTransient =
+        res.status === 429 ||
+        res.status === 500 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504;
+      if (!isTransient) break;
+    } catch (err) {
+      clearTimeout(timer);
+      console.error(
+        `[careflow-health-chat] Gemini (${model}) error:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
-
-    if (!sawTransient) break;
-    activeModels = nextModels;
   }
 
   return lastRes;
 }
 
 /**
- * Optional secondary LLM fallback (Groq / OpenRouter) when all Gemini endpoints
- * experience a 503/429 spike and GROQ_API_KEY or OPENROUTER_API_KEY is configured.
+ * Optional secondary LLM fallback (Groq / OpenRouter) bounded strictly within
+ * the shared 9s request LLM deadline when Gemini endpoints are busy.
  */
 async function callOpenCompatFallback(params: {
   systemPrompt: string;
   contents: Array<{ role: string; parts: Array<{ text: string }> }>;
+  deadlineMs?: number;
 }): Promise<string> {
-  const { systemPrompt, contents } = params;
+  const { systemPrompt, contents, deadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS } = params;
   const groqKey = Deno.env.get("GROQ_API_KEY")?.trim();
   const openRouterKey = Deno.env.get("OPENROUTER_API_KEY")?.trim();
 
@@ -424,8 +414,14 @@ async function callOpenCompatFallback(params: {
   ];
 
   for (const p of providers) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs < 1200) break;
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 7000);
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(3500, remainingMs),
+    );
     try {
       const res = await fetch(p.url, {
         method: "POST",
@@ -1269,7 +1265,9 @@ async function stage2Retrieve(params: {
     .join(",");
 
   const shouldQueryMedicines =
-    (isMedicineIntent || medicineHints.length > 0) && medOrClauses.length > 0;
+    !isPersonalHealthSummaryIntent &&
+    (isMedicineIntent || medicineHints.length > 0) &&
+    medOrClauses.length > 0;
 
   const [
     rawProfileRes,
@@ -3505,25 +3503,41 @@ SAFETY & PERSISTENCE RULES:
     let includeMedicineCards =
       understand.isMedicineIntent && retrieved.medicineMatches.length > 0;
 
+    const llmDeadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS;
+
     if (geminiApiKey) {
-      const geminiRes = await callGeminiWithFallback(geminiApiKey, {
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: conversationContents,
-        safetySettings: [
-          {
-            category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-            threshold: "BLOCK_ONLY_HIGH",
+      const geminiRes = await callGeminiWithFallback(
+        geminiApiKey,
+        {
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: conversationContents,
+          safetySettings: [
+            {
+              category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+              threshold: "BLOCK_ONLY_HIGH",
+            },
+            {
+              category: "HARM_CATEGORY_DANGEROUS_CONTENT",
+              threshold: "BLOCK_ONLY_HIGH",
+            },
+          ],
+          generationConfig: {
+            responseMimeType: "application/json",
+            temperature: 0.3,
           },
-          {
-            category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-            threshold: "BLOCK_ONLY_HIGH",
-          },
-        ],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.3,
         },
-      });
+        understand.isPersonalHealthSummaryIntent
+          ? {
+              maxAttempts: 1,
+              perCallTimeoutMs: CHAT_SUMMARY_TIMEOUT_MS,
+              deadlineMs: Date.now() + CHAT_SUMMARY_TIMEOUT_MS,
+            }
+          : {
+              maxAttempts: 2,
+              perCallTimeoutMs: CHAT_PER_CALL_TIMEOUT_MS,
+              deadlineMs: llmDeadlineMs,
+            },
+      );
 
       if (geminiRes && geminiRes.status === 200) {
         const geminiData = (await geminiRes.json()) as Record<string, unknown>;
@@ -3625,10 +3639,11 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
-    if (!reply) {
+    if (!reply && !understand.isPersonalHealthSummaryIntent) {
       const altText = await callOpenCompatFallback({
         systemPrompt,
         contents: conversationContents,
+        deadlineMs: llmDeadlineMs,
       });
       if (altText) {
         try {
@@ -3706,10 +3721,14 @@ SAFETY & PERSISTENCE RULES:
       if (!careDiagram) {
         careDiagram = buildCareDiagramForQuery(message);
       }
-      if (geminiApiKey) {
+      const imgRemainingMs = llmDeadlineMs - Date.now();
+      if (geminiApiKey && imgRemainingMs >= 1500) {
         try {
           const imgController = new AbortController();
-          const imgTimeout = setTimeout(() => imgController.abort(), 5000);
+          const imgTimeout = setTimeout(
+            () => imgController.abort(),
+            Math.min(3500, imgRemainingMs),
+          );
           const imgRes = await fetch(
             `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key=${geminiApiKey}`,
             {
@@ -4072,11 +4091,12 @@ SAFETY & PERSISTENCE RULES:
     }
 
     const logSaved = shouldLogToTimeline && chatSaved;
-    const dbSaved = memorySaved && chatSaved;
+    const dbSaved = (memorySaved && chatSaved) || understand.isPersonalHealthSummaryIntent;
     const persistenceError = memoryErrorMessage || logErrorMessage;
 
     return jsonResponse({
       // Standardized v2 response fields
+      is_error: false,
       mode,
       person_scope: understand.personScope,
       response: reply,
