@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../repositories/clinic_repository.dart';
 import '../../../repositories/doctor_repository.dart';
 import '../../../services/appointment_service.dart';
 
@@ -231,15 +232,15 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
           }
           resolvedClinicName = clin['name']?.toString();
         }
-        final feeRow = await Supabase.instance.client
-            .from('careflow_doctor_clinic_fees')
-            .select('approved_fee, proposal_status')
-            .eq('doctor_id', selectedDoctorId)
-            .eq('clinic_id', resolvedCid)
-            .eq('proposal_status', 'approved')
-            .maybeSingle();
-        if (feeRow?['approved_fee'] is num) {
-          resolvedFee = feeRow!['approved_fee'] as num;
+        final safeFees = await ClinicRepository.safeLoadClinicDoctorFees(
+          client: Supabase.instance.client,
+          clinicId: resolvedCid,
+          doctorIds: [selectedDoctorId],
+        );
+        if (safeFees[selectedDoctorId] != null) {
+          resolvedFee = safeFees[selectedDoctorId];
+        } else {
+          resolvedFee ??= ClinicRepository.extractFeeValue(result) ?? 0;
         }
       } catch (_) {}
 

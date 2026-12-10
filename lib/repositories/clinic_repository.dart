@@ -4,18 +4,128 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class ClinicRepository {
   SupabaseClient get client => Supabase.instance.client;
 
-  static const Set<String> _blockedDoctorStatuses = {
-    'rejected',
-    'suspended',
-    'removed',
-    'inactive',
-  };
+  static const Set<String> _approvedDoctorStatuses = {'active', 'approved'};
 
   static bool isApprovedClinicMap(Map<String, dynamic> clinic) {
     final status = (clinic['status'] ?? '').toString().trim().toLowerCase();
     final isApproved = clinic['is_approved'] == true;
     if (status == 'rejected' || status == 'suspended') return false;
     return isApproved || status == 'approved';
+  }
+
+  /// Strict doctor approval gate: requires non-inactive/approved association
+  /// (`clinic_doctors.active != false`, `status` in `active/approved`) and
+  /// non-pending/non-rejected `doctors.approval_status` and `profiles.status`.
+  static bool isApprovedDoctorEntry({
+    required Map<String, dynamic> profile,
+    required Map<String, dynamic> doctor,
+    required Map<String, dynamic> assoc,
+  }) {
+    if (assoc['active'] == false) return false;
+    final linkStatus = (assoc['status'] ?? 'active').toString().trim().toLowerCase();
+    if (!_approvedDoctorStatuses.contains(linkStatus)) return false;
+
+    final docApproval = (doctor['approval_status'] ?? 'approved')
+        .toString()
+        .trim()
+        .toLowerCase();
+    if (!_approvedDoctorStatuses.contains(docApproval)) return false;
+
+    final profileStatus = (profile['status'] ?? 'active')
+        .toString()
+        .trim()
+        .toLowerCase();
+    if (!_approvedDoctorStatuses.contains(profileStatus)) return false;
+
+    return true;
+  }
+
+  /// Safely extracts a fee amount from a fee or doctor row regardless of
+  /// whether the table uses `consultation_fee`, `fee`, `amount`, or `approved_fee`.
+  static num? extractFeeValue(Map<String, dynamic> row) {
+    final proposalStatus =
+        row['proposal_status']?.toString().trim().toLowerCase();
+    if (proposalStatus != null &&
+        proposalStatus.isNotEmpty &&
+        proposalStatus != 'approved') {
+      final rawApproved = row['approved_fee'];
+      if (rawApproved is num) return rawApproved;
+      return num.tryParse(rawApproved?.toString() ?? '');
+    }
+
+    for (final key in const [
+      'approved_fee',
+      'consultation_fee',
+      'fee',
+      'amount',
+      'proposed_fee',
+    ]) {
+      final value = row[key];
+      if (value is num) return value;
+      if (value != null) {
+        final parsed = num.tryParse(value.toString());
+        if (parsed != null) return parsed;
+      }
+    }
+    return null;
+  }
+
+  /// Safely queries `careflow_doctor_clinic_fees` for one clinic without assuming
+  /// optional columns (`approved_fee`, `proposal_status`), returning `{doctorId: fee}`.
+  static Future<Map<String, num>> safeLoadClinicDoctorFees({
+    required SupabaseClient client,
+    required String clinicId,
+    List<String>? doctorIds,
+  }) async {
+    final fees = <String, num>{};
+    try {
+      var query = client
+          .from('careflow_doctor_clinic_fees')
+          .select()
+          .eq('clinic_id', clinicId);
+      if (doctorIds != null && doctorIds.isNotEmpty) {
+        query = query.inFilter('doctor_id', doctorIds);
+      }
+      final raw = await query;
+      for (final row in List<Map<String, dynamic>>.from(raw)) {
+        final did = row['doctor_id']?.toString() ?? '';
+        final amount = extractFeeValue(row);
+        if (did.isNotEmpty && amount != null) {
+          fees[did] = amount;
+        }
+      }
+    } catch (_) {}
+    return fees;
+  }
+
+  /// Safely queries `careflow_doctor_clinic_fees` across multiple clinics,
+  /// returning `{'$clinicId:$doctorId': fee}`.
+  static Future<Map<String, num>> safeLoadFeesForClinics({
+    required SupabaseClient client,
+    required List<String> clinicIds,
+    List<String>? doctorIds,
+  }) async {
+    final fees = <String, num>{};
+    if (clinicIds.isEmpty) return fees;
+    try {
+      var query = client
+          .from('careflow_doctor_clinic_fees')
+          .select()
+          .inFilter('clinic_id', clinicIds);
+      if (doctorIds != null && doctorIds.isNotEmpty) {
+        query = query.inFilter('doctor_id', doctorIds);
+      }
+      final raw = await query;
+      for (final row in List<Map<String, dynamic>>.from(raw)) {
+        final cid = row['clinic_id']?.toString() ?? '';
+        final did = row['doctor_id']?.toString() ?? '';
+        final amount = extractFeeValue(row);
+        if (cid.isNotEmpty && did.isNotEmpty && amount != null) {
+          fees['$cid:$did'] = amount;
+        }
+      }
+    } catch (_) {}
+    return fees;
   }
 
   static double haversineKm(
@@ -149,11 +259,12 @@ class ClinicRepository {
     try {
       final links = await client
           .from('clinic_doctors')
-          .select('clinic_id, doctor_id, status')
+          .select('clinic_id, doctor_id, active, status')
           .inFilter('clinic_id', clinicIds);
       for (final row in List<Map<String, dynamic>>.from(links)) {
+        if (row['active'] == false) continue;
         final st = (row['status'] ?? 'active').toString().toLowerCase();
-        if (_blockedDoctorStatuses.contains(st)) continue;
+        if (!_approvedDoctorStatuses.contains(st)) continue;
         final cid = row['clinic_id']?.toString() ?? '';
         final did = row['doctor_id']?.toString() ?? '';
         if (cid.isNotEmpty && did.isNotEmpty) {
@@ -200,7 +311,7 @@ class ClinicRepository {
     double? patientLongitude,
   }) async {
     final clinic = await getById(clinicId);
-    if (clinic == null) return null;
+    if (clinic == null || !isApprovedClinicMap(clinic)) return null;
 
     final cLat = (clinic['latitude'] as num?)?.toDouble();
     final cLng = (clinic['longitude'] as num?)?.toDouble();
@@ -216,8 +327,11 @@ class ClinicRepository {
         .select('clinic_id, doctor_id, active, status, is_available, consultation_fee')
         .eq('clinic_id', clinicId);
     final associations = List<Map<String, dynamic>>.from(associationsRaw)
-        .where((a) => !_blockedDoctorStatuses
-            .contains((a['status'] ?? 'active').toString().toLowerCase()))
+        .where((a) {
+          if (a['active'] == false) return false;
+          final st = (a['status'] ?? 'active').toString().trim().toLowerCase();
+          return _approvedDoctorStatuses.contains(st);
+        })
         .toList();
 
     final assocByDocId = <String, Map<String, dynamic>>{
@@ -225,26 +339,25 @@ class ClinicRepository {
         if (a['doctor_id'] != null) a['doctor_id'].toString(): a,
     };
 
-    // Also include doctors directly linked via profiles.clinic_id (if any)
+    // Safely include doctors directly associated via doctors.clinic_id if present in DB
     try {
-      final profileDocs = await client
-          .from('profiles')
-          .select('id, status')
-          .eq('role', 'doctor')
-          .eq('clinic_id', clinicId);
-      for (final p in List<Map<String, dynamic>>.from(profileDocs)) {
-        final pid = p['id']?.toString() ?? '';
-        final pst = (p['status'] ?? 'active').toString().toLowerCase();
-        if (pid.isNotEmpty &&
-            !_blockedDoctorStatuses.contains(pst) &&
-            !assocByDocId.containsKey(pid)) {
-          assocByDocId[pid] = {
-            'clinic_id': clinicId,
-            'doctor_id': pid,
-            'active': true,
-            'status': 'active',
-            'is_available': true,
-          };
+      final directDoctorsRaw = await client.from('doctors').select();
+      for (final d in List<Map<String, dynamic>>.from(directDoctorsRaw)) {
+        if (d['clinic_id']?.toString() == clinicId && d['id'] != null) {
+          final did = d['id'].toString();
+          final approval =
+              (d['approval_status'] ?? 'approved').toString().trim().toLowerCase();
+          if (_approvedDoctorStatuses.contains(approval) &&
+              !assocByDocId.containsKey(did)) {
+            assocByDocId[did] = {
+              'clinic_id': clinicId,
+              'doctor_id': did,
+              'active': true,
+              'status': 'active',
+              'is_available': d['is_available'] != false,
+              'consultation_fee': d['consultation_fee'],
+            };
+          }
         }
       }
     } catch (_) {}
@@ -258,7 +371,8 @@ class ClinicRepository {
       };
     }
 
-    final [profilesRaw, doctorsRaw, feesRaw, availabilityRaw] = await Future.wait([
+    final [profilesRaw, doctorsRaw, feeByDocId, availabilityRaw] =
+        await Future.wait<dynamic>(<Future<dynamic>>[
       client
           .from('profiles')
           .select('id, full_name, role, status, phone, email, qualification, registration_number')
@@ -267,12 +381,11 @@ class ClinicRepository {
           .from('doctors')
           .select('id, doctor_id, specialization, qualification, experience, consultation_fee, is_available, approval_status, bio, rating, review_count')
           .inFilter('id', doctorIds),
-      client
-          .from('careflow_doctor_clinic_fees')
-          .select('doctor_id, approved_fee, proposal_status')
-          .eq('clinic_id', clinicId)
-          .inFilter('doctor_id', doctorIds)
-          .eq('proposal_status', 'approved'),
+      safeLoadClinicDoctorFees(
+        client: client,
+        clinicId: clinicId,
+        doctorIds: doctorIds,
+      ),
       client
           .from('careflow_doctor_availability')
           .select('doctor_id, day_of_week, start_time, end_time, slot_duration_minutes')
@@ -282,22 +395,17 @@ class ClinicRepository {
     ]);
 
     final profileById = {
-      for (final p in List<Map<String, dynamic>>.from(profilesRaw))
+      for (final p in List<Map<String, dynamic>>.from(profilesRaw as List))
         p['id'].toString(): p,
     };
     final doctorById = {
-      for (final d in List<Map<String, dynamic>>.from(doctorsRaw))
+      for (final d in List<Map<String, dynamic>>.from(doctorsRaw as List))
         d['id'].toString(): d,
     };
-    final feeByDocId = <String, num>{};
-    for (final f in List<Map<String, dynamic>>.from(feesRaw)) {
-      if (f['approved_fee'] is num && f['doctor_id'] != null) {
-        feeByDocId[f['doctor_id'].toString()] = f['approved_fee'] as num;
-      }
-    }
+    final typedFeeMap = feeByDocId as Map<String, num>;
     final availDaysMap = <String, List<int>>{};
     final scheduleSlotsMap = <String, List<Map<String, dynamic>>>{};
-    for (final row in List<Map<String, dynamic>>.from(availabilityRaw)) {
+    for (final row in List<Map<String, dynamic>>.from(availabilityRaw as List)) {
       final did = row['doctor_id']?.toString() ?? '';
       if (did.isEmpty) continue;
       final dow = int.tryParse(row['day_of_week']?.toString() ?? '');
@@ -320,19 +428,20 @@ class ClinicRepository {
       final profile = profileById[docId] ?? <String, dynamic>{};
       final docDetails = doctorById[docId] ?? <String, dynamic>{};
 
-      final pStatus = (profile['status'] ?? 'active').toString().toLowerCase();
-      final approvalStatus =
-          (docDetails['approval_status'] ?? 'approved').toString().toLowerCase();
-      if (_blockedDoctorStatuses.contains(pStatus) ||
-          _blockedDoctorStatuses.contains(approvalStatus)) {
+      if (!isApprovedDoctorEntry(
+        profile: profile,
+        doctor: docDetails,
+        assoc: assoc,
+      )) {
         continue;
       }
 
       final days = List<int>.from(availDaysMap[docId] ?? [])..sort();
       final slots = scheduleSlotsMap[docId] ?? const <Map<String, dynamic>>[];
-      final fee = feeByDocId[docId] ??
-          assoc['consultation_fee'] ??
-          docDetails['consultation_fee'];
+      final fee = typedFeeMap[docId] ??
+          extractFeeValue(assoc) ??
+          extractFeeValue(docDetails) ??
+          0;
 
       doctorList.add({
         'id': docId,
@@ -412,14 +521,10 @@ class ClinicRepository {
     try {
       final profile = await client
           .from('profiles')
-          .select('role, clinic_id')
+          .select('role')
           .eq('id', user.id)
           .maybeSingle();
       if (profile != null) {
-        final profileClinicId = profile['clinic_id']?.toString();
-        if (profileClinicId != null && profileClinicId.isNotEmpty) {
-          return profileClinicId;
-        }
         final role = profile['role']?.toString().toLowerCase().trim();
         if (role == 'clinic' || role == 'admin') {
           return user.id;

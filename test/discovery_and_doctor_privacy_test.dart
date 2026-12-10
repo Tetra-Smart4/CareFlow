@@ -88,6 +88,44 @@ void main() {
       expect(textUri.toString(), contains('Hyderabad'));
     });
 
+    test('ClinicRepository approves only approved clinics/doctors and safely extracts dynamic fees', () {
+      expect(
+        ClinicRepository.isApprovedDoctorEntry(
+          profile: const {'status': 'active'},
+          doctor: const {'approval_status': 'approved'},
+          assoc: const {'active': true, 'status': 'active'},
+        ),
+        isTrue,
+      );
+      expect(
+        ClinicRepository.isApprovedDoctorEntry(
+          profile: const {'status': 'pending'},
+          doctor: const {'approval_status': 'pending_admin'},
+          assoc: const {'active': false, 'status': 'pending_admin'},
+        ),
+        isFalse,
+      );
+      expect(
+        ClinicRepository.isApprovedDoctorEntry(
+          profile: const {'status': 'active'},
+          doctor: const {'approval_status': 'rejected'},
+          assoc: const {'active': true, 'status': 'active'},
+        ),
+        isFalse,
+      );
+
+      expect(ClinicRepository.extractFeeValue({'consultation_fee': 450}), 450);
+      expect(ClinicRepository.extractFeeValue({'fee': 350}), 350);
+      expect(ClinicRepository.extractFeeValue({'amount': '600'}), 600);
+      expect(
+        ClinicRepository.extractFeeValue({
+          'proposal_status': 'pending',
+          'proposed_fee': 700,
+        }),
+        isNull,
+      );
+    });
+
     test('PatientRepository active appointment & queue checks strictly exclude completed/cancelled', () {
       for (final active in [
         'pending',
@@ -142,13 +180,22 @@ void main() {
       },
     ];
 
-    testWidgets('ClinicSearchScreen sorts Nearest First, filters by city fallback, and launches Google Maps cleanly', (tester) async {
+    testWidgets('ClinicSearchScreen uses single search bar + 3 clean chips, sorts Nearest First & excludes unapproved clinics', (tester) async {
       for (final size in const [Size(360, 800), Size(1280, 800)]) {
         Uri? launchedUri;
         await _pumpWithSize(
           tester,
           ClinicSearchScreen(
-            initialClinicsForTesting: clinics,
+            initialClinicsForTesting: [
+              ...clinics,
+              const {
+                'id': 'clin-pending',
+                'name': 'Hidden Pending Clinic',
+                'city': 'Hyderabad',
+                'status': 'pending',
+                'is_approved': false,
+              },
+            ],
             initialLatitudeForTesting: 17.4250,
             initialLongitudeForTesting: 78.4100,
             onLaunchMapsForTesting: (uri) async {
@@ -160,7 +207,16 @@ void main() {
 
         expect(find.text('Get Your Clinic'), findsOneWidget);
         expect(find.text('Sunrise Specialty Clinic'), findsOneWidget);
+        expect(find.text('Hidden Pending Clinic'), findsNothing);
         expect(find.text('3 Doctors'), findsOneWidget);
+
+        // Simplified UI: single search bar + 3 chips, zero city/all clutter
+        expect(find.byKey(const Key('clinic_search_field')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_near_me_chip')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_clinics_chip')), findsOneWidget);
+        expect(find.byKey(const Key('clinic_doctors_chip')), findsOneWidget);
+        expect(find.text('Filter by City'), findsNothing);
+        expect(find.text('All'), findsNothing);
 
         // Nearest clinic renders first above far clinic
         final nearY = tester.getTopLeft(find.text('Get Your Clinic')).dy;
@@ -174,12 +230,9 @@ void main() {
         expect(launchedUri, isNotNull);
         expect(launchedUri.toString(), contains('17.431900,78.407100'));
 
-        // City fallback filter works when opened
-        await tester.ensureVisible(find.byKey(const Key('clinic_city_filter_chip')));
-        await tester.tap(find.byKey(const Key('clinic_city_filter_chip')));
-        await tester.pumpAndSettle();
+        // City filtering via single search bar
         await tester.enterText(
-          find.byKey(const Key('clinic_city_fallback_input')),
+          find.byKey(const Key('clinic_search_field')),
           'Hyderabad',
         );
         await tester.pumpAndSettle();
@@ -204,7 +257,7 @@ void main() {
                 'full_name': 'Dr. Venkat',
                 'specialization': 'General Medicine',
                 'qualification': 'MBBS, MD',
-                'approved_fee': 500,
+                'consultation_fee': 500,
                 'schedule_slots': [
                   {'day_name': 'Mon', 'start_time': '9:00 AM', 'end_time': '1:00 PM'},
                   {'day_name': 'Wed', 'start_time': '9:00 AM', 'end_time': '1:00 PM'},
@@ -232,12 +285,22 @@ void main() {
       }
     });
 
-    testWidgets('DoctorSearchScreen shows approved clinic doctors, Google Maps action, and Nearby Clinics button', (tester) async {
+    testWidgets('DoctorSearchScreen shows clean single search + Near Me/Clinics/Doctors chips, hides unapproved records & launches Google Maps', (tester) async {
       for (final size in const [Size(360, 800), Size(1280, 800)]) {
         Uri? mapsUri;
         await _pumpWithSize(
           tester,
           DoctorSearchScreen(
+            initialClinicsForTesting: [
+              ...clinics,
+              const {
+                'id': 'clin-unapproved',
+                'name': 'Unapproved Test Clinic',
+                'city': 'Delhi',
+                'status': 'pending',
+                'is_approved': false,
+              },
+            ],
             initialDoctorsForTesting: const [
               {
                 'id': 'doc-venkat',
@@ -249,8 +312,17 @@ void main() {
                 'clinic_address': 'Jubilee Hills',
                 'clinic_latitude': 17.4319,
                 'clinic_longitude': 78.4071,
-                'approved_fee': 500,
-                'available_days': [1, 3, 5],
+                'consultation_fee': 500,
+                'approval_status': 'approved',
+                'schedule_slots': [
+                  {'day_name': 'Mon', 'start_time': '9:00 AM', 'end_time': '1:00 PM'},
+                ],
+              },
+              {
+                'id': 'doc-pending',
+                'full_name': 'Dr. Unapproved Pending',
+                'specialization': 'Dermatology',
+                'approval_status': 'pending_admin',
               },
             ],
             initialLatitudeForTesting: 17.4250,
@@ -262,10 +334,20 @@ void main() {
           size,
         );
 
+        // Single clean search bar + 3 chips only
+        expect(find.byKey(const Key('discovery_search_field')), findsOneWidget);
+        expect(find.byKey(const Key('near_me_filter_chip')), findsOneWidget);
+        expect(find.byKey(const Key('clinics_filter_chip')), findsOneWidget);
+        expect(find.byKey(const Key('doctors_filter_chip')), findsOneWidget);
+        expect(find.text('Filter by city or area name (fallback when GPS is off)'), findsNothing);
+        expect(find.text('City'), findsNothing);
+        expect(find.text('All'), findsNothing);
+
+        // Approved doctors shown; unapproved doctors excluded
         expect(find.text('Dr. Venkat'), findsOneWidget);
+        expect(find.text('Dr. Unapproved Pending'), findsNothing);
         expect(find.textContaining('Get Your Clinic, Hyderabad'), findsOneWidget);
-        expect(find.byKey(const Key('browse_clinics_action_btn')), findsOneWidget);
-        expect(find.byKey(const Key('doctor_search_clinics_chip')), findsOneWidget);
+        expect(find.textContaining('Mon: 9:00 AM - 1:00 PM'), findsOneWidget);
         expect(find.byKey(const Key('open_maps_doctor_doc-venkat')), findsOneWidget);
         expect(find.byKey(const Key('book_doctor_doc-venkat')), findsOneWidget);
 
@@ -273,6 +355,14 @@ void main() {
         await tester.tap(find.byKey(const Key('open_maps_doctor_doc-venkat')));
         await tester.pumpAndSettle();
         expect(mapsUri, isNotNull);
+
+        // Switch to Clinics chip -> shows approved clinics and excludes pending clinic
+        await tester.tap(find.byKey(const Key('clinics_filter_chip')));
+        await tester.pumpAndSettle();
+        expect(find.text('Get Your Clinic'), findsOneWidget);
+        expect(find.text('Sunrise Specialty Clinic'), findsOneWidget);
+        expect(find.text('Unapproved Test Clinic'), findsNothing);
+
         expect(tester.takeException(), isNull);
       }
     });
