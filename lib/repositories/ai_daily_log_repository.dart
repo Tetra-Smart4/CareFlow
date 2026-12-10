@@ -28,10 +28,15 @@ class AiDailyLogRepository {
     required String errorMessage,
     int? errorStatus,
   }) {
+    final isGenuineOffline =
+        errorStatus == 0 || errorType.contains('FunctionsFetchException');
+    final friendlyReply = isGenuineOffline
+        ? 'Connection issue: It looks like there is no internet connection right now. Please check your Wi-Fi or mobile data and try again.'
+        : '$kAiAssistantName is taking a little extra time right now. Please try sending your question again in a moment.';
+
     return {
       'intent': 'general_question',
-      'reply':
-          'I could not reach $kAiAssistantName right now. Please check your connection and try again.',
+      'reply': friendlyReply,
       'should_log_to_timeline': false,
       'structured_tags': {
         'symptoms': <String>[],

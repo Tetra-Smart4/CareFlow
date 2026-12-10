@@ -310,5 +310,54 @@ void main() {
       );
       expect(fallbackNotify['notified'], isFalse);
     });
+
+    test('sendMessage automatically retries once on transient 503 and differentiates offline errors', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      var attempts = 0;
+      server.listen((HttpRequest req) async {
+        await utf8.decoder.bind(req).join();
+        attempts++;
+        req.response.headers.contentType = ContentType.json;
+        if (attempts == 1) {
+          req.response.statusCode = 503;
+          req.response.write(jsonEncode({'error': 'High demand 503'}));
+        } else {
+          req.response.statusCode = 200;
+          req.response.write(jsonEncode({
+            'mode': 'care_procedure',
+            'response':
+                '1. **What To Do First:** Rest well and use a warm water bag.',
+            'log_to_timeline': false,
+            'persistence': {'db_saved': true, 'chat_saved': true},
+          }));
+        }
+        await req.response.close();
+      });
+
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final service = AiHealthService(
+        repository: AiDailyLogRepository(client: client),
+      );
+
+      final recovered = await service.sendMessage(message: 'periods cramps');
+      expect(attempts, equals(2));
+      expect(recovered['is_error'], isNull);
+      expect(recovered['reply'], contains('warm water bag'));
+
+      // Now close server to verify genuine socket offline shows Connection issue
+      await server.close(force: true);
+      final offlineRes = await service.sendMessage(message: 'periods cramps');
+      expect(offlineRes['is_error'], isTrue);
+      expect(offlineRes['error_status'], equals(0));
+      expect(offlineRes['reply'].toString(), contains('Connection issue:'));
+    });
   });
 }

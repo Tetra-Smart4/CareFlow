@@ -854,6 +854,37 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Periods/menstruation query renders reassuring 5th-grade comfort steps without false trauma emergency card on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'I got period bleeding and cramps what to do',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(const Key('emergency_action_card')), findsNothing);
+          expect(find.textContaining('clean sanitary pad'), findsOneWidget);
+          expect(find.textContaining('warm water bag'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 
@@ -908,6 +939,25 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
         },
       };
     }
+    if (lower.contains('period') ||
+        lower.contains('menstruat') ||
+        lower.contains('cramp')) {
+      return {
+        'mode': 'care_procedure',
+        'reply':
+            '1. **What To Do First:** Having your period can bring tummy cramps, back ache, or tired feelings—this is common and manageable at home.\n\n'
+            '2. **Simple Care & Comfort Steps:**\n- Use a clean sanitary pad or cup and change it every 4 to 6 hours.\n- Place a warm water bag gently on your lower tummy for 15 minutes.\n- Drink warm water and eat dates, spinach, or dal.\n\n'
+            '3. **When To Ask a Doctor:** Visit a clinic only if bleeding is very heavy or pain is unbearable.',
+        'is_emergency': false,
+        'log_to_timeline': true,
+        'persistence': {'db_saved': true, 'chat_saved': true},
+        'saved_log': {
+          'id': 'log-period-1',
+          'created_at': '2026-12-10T11:07:00Z',
+        },
+      };
+    }
+
     if (lower.contains('accident') || lower.contains('bleeding')) {
       return {
         'mode': 'emergency',

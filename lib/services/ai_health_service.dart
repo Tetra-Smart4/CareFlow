@@ -31,7 +31,8 @@ class AiHealthService {
     );
   }
 
-  /// Sends a health query or daily check-in message via the AI Edge Function.
+  /// Sends a health query or daily check-in message via the AI Edge Function,
+  /// automatically retrying once on transient server/empty responses (`5xx`, `429`, `200` empty).
   Future<Map<String, dynamic>> sendMessage({
     required String message,
     String? targetDate,
@@ -40,13 +41,37 @@ class AiHealthService {
     Map<String, dynamic>? location,
   }) async {
     try {
-      final result = await _repository.sendChatMessage(
+      var result = await _repository.sendChatMessage(
         message: message,
         targetDate: targetDate,
         editLogId: editLogId,
         history: history,
         location: location,
       );
+
+      final rawStatus = result['error_status'];
+      final errorStatus = rawStatus is int ? rawStatus : int.tryParse('$rawStatus');
+      final isRetryableServerStatus = result['is_error'] == true &&
+          (errorStatus == 200 ||
+              errorStatus == 429 ||
+              (errorStatus != null && errorStatus >= 500));
+
+      if (isRetryableServerStatus) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        final retryResult = await _repository.sendChatMessage(
+          message: message,
+          targetDate: targetDate,
+          editLogId: editLogId,
+          history: history,
+          location: location,
+        );
+        if (retryResult['is_error'] != true ||
+            (retryResult['error_status'] != null &&
+                retryResult['error_status'] != 0)) {
+          result = retryResult;
+        }
+      }
+
       if (result['is_error'] == true) {
         _logError(
           '[AiHealthService] careflow-health-chat failed '

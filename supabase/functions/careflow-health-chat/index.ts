@@ -375,6 +375,83 @@ async function callGeminiWithFallback(
   return lastRes;
 }
 
+/**
+ * Optional secondary LLM fallback (Groq / OpenRouter) when all Gemini endpoints
+ * experience a 503/429 spike and GROQ_API_KEY or OPENROUTER_API_KEY is configured.
+ */
+async function callOpenCompatFallback(params: {
+  systemPrompt: string;
+  contents: Array<{ role: string; parts: Array<{ text: string }> }>;
+}): Promise<string> {
+  const { systemPrompt, contents } = params;
+  const groqKey = Deno.env.get("GROQ_API_KEY")?.trim();
+  const openRouterKey = Deno.env.get("OPENROUTER_API_KEY")?.trim();
+
+  const providers: Array<{ url: string; apiKey: string; model: string; name: string }> = [];
+  if (groqKey) {
+    providers.push({
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      apiKey: groqKey,
+      model: "llama-3.3-70b-versatile",
+      name: "Groq",
+    });
+  }
+  if (openRouterKey) {
+    providers.push({
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: openRouterKey,
+      model: "google/gemini-2.0-flash-exp:free",
+      name: "OpenRouter",
+    });
+  }
+
+  if (providers.length === 0) return "";
+
+  const messages = [
+    { role: "system", content: systemPrompt },
+    ...contents.slice(-8).map((c) => ({
+      role: c.role === "model" ? "assistant" : "user",
+      content: c.parts.map((p) => p.text).join("\n"),
+    })),
+  ];
+
+  for (const p of providers) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7000);
+    try {
+      const res = await fetch(p.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${p.apiKey}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: p.model,
+          messages,
+          temperature: 0.3,
+          response_format: { type: "json_object" },
+        }),
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const json = (await res.json()) as Record<string, unknown>;
+        const choices = Array.isArray(json?.choices) ? json.choices : [];
+        const first = choices[0] as Record<string, unknown> | undefined;
+        const msg = first?.message as Record<string, unknown> | undefined;
+        const text = String(msg?.content ?? "").trim();
+        if (text) return text;
+      } else {
+        console.error(`[careflow-health-chat] ${p.name} HTTP ${res.status}`);
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      console.error(`[careflow-health-chat] ${p.name} error:`, err instanceof Error ? err.message : String(err));
+    }
+  }
+  return "";
+}
+
 function isGreetingOrThanks(lower: string): boolean {
   const cleaned = lower.replace(/[!.,?]+$/g, "").trim();
   const greetings = [
@@ -822,10 +899,14 @@ function stage1Understand(params: {
     }
   }
 
+  const isPeriodMention =
+    /\b(period|periods|menstruat|monthly\s*cycle|mensuration)\b/i.test(lower);
+
   const hasRedFlagTerms =
-    /\b(accident|road\s+accident|car\s+crash|bike\s+crash|heavy\s+bleeding|severe\s+bleeding|bleeding|chest\s+pain|heart\s+attack|shortness\s+of\s+breath|difficulty\s+breathing|can'?t\s+breathe|not\s+breathing|stopped\s+breathing|choking|fainted|unconscious|stroke|paralysis|seizure|fits|snake\s+bite|poison|burn|burns|severe\s+burn|broken\s+bone|fracture|head\s+injury|suicidal|anaphylaxis|swelling\s+of\s+throat|emergency|ambulance)\b/i.test(
+    /\b(accident|road\s+accident|car\s+crash|bike\s+crash|heavy\s+bleeding|severe\s+bleeding|chest\s+pain|heart\s+attack|shortness\s+of\s+breath|difficulty\s+breathing|can'?t\s+breathe|not\s+breathing|stopped\s+breathing|choking|fainted|unconscious|stroke|paralysis|seizure|fits|snake\s+bite|poison|burn|burns|severe\s+burn|broken\s+bone|fracture|head\s+injury|suicidal|anaphylaxis|swelling\s+of\s+throat|emergency|ambulance)\b/i.test(
       lower,
-    );
+    ) ||
+    (!isPeriodMention && /\bbleeding\b/i.test(lower));
 
   const durationMatch = message.match(
     /\b(?:for|since)\s+(?:past\s+)?(\d+\s+(?:hour|hours|day|days|week|weeks)|yesterday|morning|last\s+night)\b/i,
@@ -1785,11 +1866,11 @@ function buildFallbackResponse(params: {
   }
 
   if (
-    understand.isCareProcedureIntent &&
-    !lower.includes("report") &&
-    !lower.includes("consultation") &&
+    !understand.isDoctorIntent &&
     !understand.isMedicineIntent &&
-    !understand.isDoctorIntent
+    !understand.isFoodDietIntent &&
+    !understand.isConditionFollowUpIntent &&
+    !/\b(report|consultation|last\s+visit|missed|skipped|allerg)\b/.test(lower)
   ) {
     const allergyNotes = retrieved.allergies
       .map((a) => String(a.allergen ?? a.name ?? "").trim())
@@ -1806,7 +1887,27 @@ function buildFallbackResponse(params: {
     const topClinic = retrieved.nearbyClinics?.[0];
     const hospitalContactText = topClinic
       ? `${topClinic.name}${topClinic.city ? ` (${topClinic.city})` : ""}${topClinic.phone ? ` — Call: ${topClinic.phone}` : ""}. Tap [Nearest Clinics & Hospitals](clinic:search) to call or get directions.`
-      : "Tap [Nearest Clinics & Hospitals](clinic:search) to call a nearby clinic or open Google Maps.";
+      : "Tap [Nearest Clinics & Hospitals](clinic:search) to call a nearby clinic or check directions.";
+
+    if (/\b(period|periods|menstruat|cramp|cramps|mensuration|pms|sanitary|pad)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Having your period can bring tummy cramps, back ache, or tired feelings—this is common and manageable at home.${diabetesNote}\n` +
+          `2. **Simple Care & Comfort Steps:**\n- Use a clean sanitary pad or cup and change it every **4 to 6 hours** to stay fresh and prevent infection.\n- Place a **warm water bag** or warm towel gently on your lower tummy for 15 minutes to ease cramps.\n- Drink warm water or ginger tea, eat iron-rich home foods like **dates, jaggery, spinach, and dal**, and rest well.${safetySuffix}\n` +
+          `3. **When To Ask a Doctor:** Visit a clinic at [Nearest Clinics & Hospitals](clinic:Gynecology) only if bleeding is very heavy (soaking a pad every hour), makes you feel faint, or pain feels unbearable.`,
+        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
+        structuredTags: /\b(i have|got|having)\b/.test(lower)
+          ? {
+              symptoms: ["Periods / Menstrual Cramps"],
+              severity: "mild",
+              triggers: [],
+              meds_mentioned: [],
+              summary: "Patient asked for period comfort care",
+            }
+          : emptyStructuredTags(),
+      };
+    }
 
     if (/\b(cold|cough|sore throat|runny nose|congestion)\b/.test(lower)) {
       return {
@@ -1814,7 +1915,7 @@ function buildFallbackResponse(params: {
         response:
           `1. **What To Do First:** You likely have a mild cold or throat infection. Rest well and keep your throat warm and wet.${diabetesNote}\n` +
           `2. **Simple First Aid Steps:**\n- Sip warm water or clear soup often.\n- Gargle with warm salt water 2 or 3 times a day.\n- Breathe warm steam to open a blocked nose.\n- Ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.${safetySuffix}\n` +
-          `3. **Nearest Hospitals & Direct Contact:** Visit or call ${hospitalContactText}`,
+          `3. **Simple Next Step:** Rest at home and contact ${hospitalContactText} if fever or breathing trouble starts.`,
         shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
         structuredTags: /\b(i have|got|having)\b/.test(lower)
           ? {
@@ -1834,7 +1935,7 @@ function buildFallbackResponse(params: {
         response:
           `1. **What To Do First:** Rest in a cool room and drink plenty of water so your body does not dry out.${diabetesNote}${thyroidNote}\n` +
           `2. **Simple First Aid Steps:**\n- Place a cool wet cloth on your forehead.\n- Drink clean water or sugar-free [ORS](medicine:ORS) in small sips.\n- Ask a doctor or chemist about [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) if you have no allergies.\n- Do not wear heavy blankets.${safetySuffix}\n` +
-          `3. **Nearest Hospitals & Direct Contact:** Visit a clinic if fever lasts over 2 days. Closest option: ${hospitalContactText}`,
+          `3. **Simple Next Step:** Visit a clinic if fever lasts over 2 days. Closest option: ${hospitalContactText}`,
         shouldLogToTimeline: /\b(i have|got|having|running)\b/.test(lower),
         structuredTags: /\b(i have|got|having|running)\b/.test(lower)
           ? {
@@ -1848,39 +1949,101 @@ function buildFallbackResponse(params: {
       };
     }
 
+    if (/\b(headache|head pain|migraine)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Sit or lie down in a quiet, dim room and drink a full glass of plain water—many headaches happen when the body is tired or dry.${diabetesNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Place a cool damp cloth across your forehead and rest your eyes.\n- Eat a light snack or meal if you have been hungry for hours.\n- Avoid bright phone screens and loud noise for 30 minutes.${safetySuffix}\n` +
+          `3. **Simple Next Step:** Ask a doctor about safe relief like [Paracetamol](medicine:Paracetamol) or visit [Nearest Clinics & Hospitals](clinic:search) if headache is sudden, severe, or comes with blurred vision.`,
+        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
+        structuredTags: emptyStructuredTags(),
+      };
+    }
+
+    if (/\b(vomit|vomiting|nausea|loose motion|diarrhea|diarrhoea)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Keeping water and salts inside your body is the top priority right now.${diabetesNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Take small, slow sips of [ORS](medicine:ORS) or coconut water every few minutes instead of big gulps.\n- Eat very soft, plain food when hungry: dal khichdi, curd rice, banana, or toast.\n- Skip milk, spicy food, street food, and fried snacks today.${safetySuffix}\n` +
+          `3. **When To See a Doctor:** Go to [Nearest Clinics & Hospitals](clinic:search) if vomiting lasts over 24 hours or you feel very dizzy.`,
+        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
+        structuredTags: emptyStructuredTags(),
+      };
+    }
+
+    if (/\b(weakness|weak|tired|fatigue|dizzy|dizziness|low energy)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Sit down safely, drink clean water, and eat a nourishing home-cooked meal—feeling weak often happens from dehydration, low iron, or skipped meals.${diabetesNote}${thyroidNote}\n` +
+          `2. **Simple Care Steps:**\n- Drink water, buttermilk, or fresh coconut water slowly.\n- Eat healthy strength foods like dal, eggs or paneer, greens, banana, and dates.\n- Sleep well tonight and avoid heavy lifting today.${safetySuffix}\n` +
+          `3. **Simple Next Step:** If dizziness or weakness keeps coming back, get a simple blood check via [Nearest Clinics & Hospitals](clinic:search).`,
+        shouldLogToTimeline: false,
+        structuredTags: emptyStructuredTags(),
+      };
+    }
+
+    if (/\b(rash|itch|itching|allergy|hives|skin|redness|pimple|boil)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Wash the skin gently with cool clean water and stop any new soap, lotion, or cream.${diabetesNote}\n` +
+          `2. **Simple Care Steps:**\n- Pat dry softly with a clean cotton towel and wear loose cotton clothes.\n- Avoid scratching so the skin does not get infected.\n- Ask a clinic or chemist about mild soothing relief like [Cetirizine](medicine:Cetirizine) if itching keeps bothering you.${safetySuffix}\n` +
+          `3. **Simple Next Step:** See a clinic doctor at [Nearest Clinics & Hospitals](clinic:Dermatology) if the rash spreads fast or blisters form.`,
+        shouldLogToTimeline: false,
+        structuredTags: emptyStructuredTags(),
+      };
+    }
+
+    if (/\b(back pain|knee pain|joint pain|body ache|muscle pain|neck pain|sprain|pain)\b/.test(lower) && !/\b(stomach|tummy|belly|abdomen|chest)\b/.test(lower)) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Rest the sore area and avoid heavy bending or lifting today.${diabetesNote}\n` +
+          `2. **Simple Care Steps:**\n- Apply an ice pack wrapped in cloth if swollen (new injury), or a warm towel if muscles just feel stiff.\n- Drink water and keep comfortable posture while sitting.\n- Gentle walking or mild stretching helps once sharp pain calms down.${safetySuffix}\n` +
+          `3. **Simple Next Step:** Visit [Nearest Clinics & Hospitals](clinic:Orthopedics) if swelling, numbness, or pain lasts over 3 days.`,
+        shouldLogToTimeline: false,
+        structuredTags: emptyStructuredTags(),
+      };
+    }
+
     if (/\b(diabet|sugar|thyroid)\b/.test(lower)) {
       return {
         mode: "care_procedure",
         response:
           `1. **What To Do First:** I saved your ${/\bthyroid\b/.test(lower) ? "thyroid" : "diabetes / blood sugar"} info in your CareFlow profile so every reply stays safe for you.\n` +
           `2. **Simple Care Steps:** Take your daily tablets on time, eat regular home meals with vegetables, and drink plain water.\n` +
-          `3. **Nearest Hospitals & Direct Contact:** For blood sugar or thyroid checkups, contact ${hospitalContactText}`,
+          `3. **Simple Next Step:** For checkups, contact ${hospitalContactText}`,
         shouldLogToTimeline: /\b(i have|i am|diagnosed)\b/.test(lower),
         structuredTags: emptyStructuredTags(),
       };
     }
 
-    if (/\b(acidity|heartburn|gas|indigestion|stomach)\b/.test(lower)) {
+    if (/\b(acidity|heartburn|gas|indigestion|stomach|tummy|belly|abdomen)\b/.test(lower)) {
       return {
         mode: "care_procedure",
         response:
-          `1. **What To Do First:** Sit up straight and sip cool plain water slowly to calm stomach acid.\n` +
-          `2. **Simple First Aid Steps:**\n- Eat light plain food like rice, banana, or toast.\n- Stay upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.${safetySuffix}\n- Ask a clinic doctor about [Pantoprazole](medicine:Pantoprazole) if needed.\n` +
-          `3. **Nearest Hospitals & Direct Contact:** If stomach pain gets strong, call ${hospitalContactText}`,
+          `1. **What To Do First:** Sit up straight and sip warm or plain water slowly to calm your stomach.${diabetesNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Eat light plain food like rice, banana, curd, or toast.\n- Stay upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.${safetySuffix}\n- Ask a clinic doctor about [Pantoprazole](medicine:Pantoprazole) if burning continues.\n` +
+          `3. **Simple Next Step:** If stomach pain becomes sharp or comes with fever, visit ${hospitalContactText}`,
         shouldLogToTimeline: false,
         structuredTags: emptyStructuredTags(),
       };
     }
 
-    return {
-      mode: "care_procedure",
-      response:
-        `1. **What To Do First:** Slow down, rest today, and keep your body hydrated with clean water.${diabetesNote}\n` +
-        `2. **Simple First Aid Steps:**\n- Rest in a comfortable place.\n- Eat simple home-cooked food.\n- Keep away from anything that gives you allergies.${safetySuffix}\n` +
-        `3. **Nearest Hospitals & Direct Contact:** See a doctor if pain or sickness gets worse: ${hospitalContactText}`,
-      shouldLogToTimeline: false,
-      structuredTags: emptyStructuredTags(),
-    };
+    if (understand.isCareProcedureIntent) {
+      return {
+        mode: "care_procedure",
+        response:
+          `1. **What To Do First:** Slow down, rest today, and keep your body hydrated with clean water.${diabetesNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Rest in a comfortable place.\n- Eat simple home-cooked food.\n- Keep away from anything that gives you allergies.${safetySuffix}\n` +
+          `3. **Simple Next Step:** See a doctor if pain or sickness gets worse: ${hospitalContactText}`,
+        shouldLogToTimeline: false,
+        structuredTags: emptyStructuredTags(),
+      };
+    }
   }
 
   if (
@@ -2274,10 +2437,20 @@ function buildFallbackResponse(params: {
     };
   }
 
+  const savedConds = retrieved.healthMemory
+    .filter((m) => m.condition_label)
+    .map((m) => String(m.condition_label))
+    .slice(0, 3);
+  const condNote = savedConds.length > 0
+    ? ` Keeping in mind your saved notes (${savedConds.join(", ")}), focus on safe everyday care.`
+    : "";
+
   return {
     mode: "general_question",
     response:
-      "1. Connection issue: I could not reach CareFlow AI right now.\n2. Safety check: This message was not logged to your health timeline.\n3. What you can do: Please retry your question in a moment.\n4. Urgent help: Visit a clinic or emergency service directly if symptoms feel severe.",
+      `1. **Simple Care & Comfort First:** Take it easy, drink clean water regularly, and watch how your body feels today.${condNote}\n\n` +
+      `2. **Healthy Daily Steps:**\n- Eat light, warm home-cooked food like dal, rice, vegetables, and fresh fruit.\n- Rest well and check your temperature or scheduled medicines.\n- Tell me your exact symptoms (like fever, pain, cough, or diet goal) so I can share more specific steps.\n\n` +
+      `3. **When To Ask a Doctor:** If discomfort lasts more than 2–3 days or gets stronger, speak with a CareFlow doctor at [Nearest Clinics & Hospitals](clinic:search).`,
     shouldLogToTimeline: false,
     structuredTags: emptyStructuredTags(),
   };
@@ -2628,6 +2801,29 @@ SAFETY & PERSISTENCE RULES:
             mode = "general_question";
             shouldLogToTimeline = false;
           }
+        }
+      }
+    }
+
+    if (!reply) {
+      const altText = await callOpenCompatFallback({
+        systemPrompt,
+        contents: conversationContents,
+      });
+      if (altText) {
+        try {
+          const parsedAlt = JSON.parse(stripJsonFences(altText));
+          const rawAltMode = String(parsedAlt.mode ?? "").trim().toLowerCase();
+          mode = VALID_MODES.has(rawAltMode) ? rawAltMode : "general_question";
+          reply = String(parsedAlt.response ?? parsedAlt.reply ?? "").trim();
+          shouldLogToTimeline =
+            TIMELINE_LOGGABLE_MODES.has(mode) &&
+            (parsedAlt.log_to_timeline === true ||
+              parsedAlt.should_log_to_timeline === true);
+          memoryUpdates = normalizeMemoryUpdates(parsedAlt.memory_updates);
+        } catch (_) {
+          reply = altText;
+          mode = "general_question";
         }
       }
     }

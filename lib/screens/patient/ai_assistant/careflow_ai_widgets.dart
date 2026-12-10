@@ -491,7 +491,20 @@ class CareFlowAiEmergencyHelper {
     caseSensitive: false,
   );
 
-  static bool isEmergencyText(String text) => emergencyKeywordRegex.hasMatch(text);
+  static final RegExp _periodContextRegex = RegExp(
+    r'\b(period|periods|menstruat|monthly\s*cycle|mensuration)\b',
+    caseSensitive: false,
+  );
+
+  static bool isEmergencyText(String text) {
+    if (_periodContextRegex.hasMatch(text)) {
+      return RegExp(
+        r'\b(heavy\s+bleeding|severe\s+bleeding|fainted|unconscious|chest\s+pain|emergency|ambulance)\b',
+        caseSensitive: false,
+      ).hasMatch(text);
+    }
+    return emergencyKeywordRegex.hasMatch(text);
+  }
 
   static List<String> firstAidStepsForEmergency(String text) {
     final lower = text.toLowerCase();
