@@ -66,7 +66,9 @@ class AiDailyLogRepository {
       }
 
       final res = await query.order('created_at', ascending: true);
-      return List<Map<String, dynamic>>.from(res);
+      final logs = List<Map<String, dynamic>>.from(res);
+      await _hydrateImageSignedUrls(logs);
+      return logs;
     } on PostgrestException catch (e, st) {
       _logError(
         '[AiDailyLogRepository] listLogs failed '
@@ -78,6 +80,40 @@ class AiDailyLogRepository {
         '[AiDailyLogRepository] listLogs failed (${e.runtimeType}): $e\n$st',
       );
       return [];
+    }
+  }
+
+  /// Refreshes signed URLs on uploaded image report messages stored inside `structured_tags`
+  /// so image previews inside chat bubbles continue rendering after URL expiry.
+  Future<void> _hydrateImageSignedUrls(
+    List<Map<String, dynamic>> logs,
+  ) async {
+    for (final row in logs) {
+      final rawTags = row['structured_tags'];
+      if (rawTags is! Map) continue;
+      final tags = Map<String, dynamic>.from(rawTags);
+      final storagePath = (tags['storage_path'] ?? '').toString().trim();
+      final mimeType = (tags['mime_type'] ?? '').toString().toLowerCase();
+      final isImagePath = mimeType.startsWith('image/') ||
+          RegExp(r'\.(png|jpe?g|webp|heic|heif)$', caseSensitive: false)
+              .hasMatch(storagePath);
+
+      if (storagePath.isEmpty || !isImagePath) continue;
+
+      try {
+        final signedUrl = await client.storage
+            .from('careflow-reports')
+            .createSignedUrl(storagePath, 3600);
+        if (signedUrl.isNotEmpty) {
+          tags['image_url'] = signedUrl;
+          tags['file_url'] = signedUrl;
+          row['structured_tags'] = tags;
+          row['image_url'] = signedUrl;
+          row['file_url'] = signedUrl;
+          row['storage_path'] = storagePath;
+          row['mime_type'] = mimeType;
+        }
+      } catch (_) {}
     }
   }
 

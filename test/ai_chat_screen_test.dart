@@ -659,6 +659,152 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Displays uploaded image preview inside user bubble with tap-to-zoom viewer and handles 503 Retry Reading Report flow on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          var uploadAttempts = 0;
+          final fakeService = _EmergencyFakeAiHealthService();
+
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              initialStagedAttachmentForTesting: const {
+                'file_name': 'blood_report_photo.png',
+                'mime_type': 'image/png',
+              },
+              uploadReportForTesting: () async {
+                uploadAttempts++;
+                if (uploadAttempts == 1) {
+                  return const {
+                    'id': 'ext-503',
+                    'report_id': 'rep-503',
+                    'file_name': 'blood_report_photo.png',
+                    'storage_path': 'u1/blood_report_photo.png',
+                    'mime_type': 'image/png',
+                    'report_type': 'Medical Document',
+                    'report_date': '2026-12-10',
+                    'retryable': true,
+                    'plain_summary':
+                        '1. **Document & Lab / Clinic Details:** "blood_report_photo.png" (2026-12-10) was saved safely in your CareFlow Storage.\n\n'
+                        '2. **Complete Test / Item Breakdown (High, Low & Normal):** Our AI reader is experiencing very high demand right now, so it could not finish reading the document yet.\n\n'
+                        '3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below in a few seconds so CareFlow AI can read it automatically.',
+                    'persistence': {
+                      'storage_saved': true,
+                      'db_saved': true,
+                      'report_id': 'rep-503',
+                      'extraction_id': 'ext-503',
+                      'log_id': 'log-503',
+                      'retryable': true,
+                    },
+                  };
+                }
+                return const {
+                  'id': 'ext-503',
+                  'report_id': 'rep-503',
+                  'file_name': 'blood_report_photo.png',
+                  'storage_path': 'u1/blood_report_photo.png',
+                  'mime_type': 'image/png',
+                  'report_type': 'Blood Test',
+                  'report_date': '2026-12-10',
+                  'lab_name': 'City Lab',
+                  'retryable': false,
+                  'plain_summary':
+                      '1. **Document & Lab / Clinic Details:** Center / Lab: City Lab • Date: 2026-12-10\n\n'
+                      '2. **Complete Test / Item Breakdown (High, Low & Normal):**\n'
+                      '- **Hemoglobin:** 13.8 g/dL — **Normal** (Normal range: 13.0 - 17.0) — Oxygen level in blood looks healthy.\n\n'
+                      '3. **Simple Home Care & Next Steps:** Stay hydrated and discuss with [Nearest Clinics & Hospitals](clinic:search).',
+                  'extracted_metrics': [
+                    {
+                      'name': 'Hemoglobin',
+                      'value': '13.8',
+                      'unit': 'g/dL',
+                      'normal_range': '13.0 - 17.0',
+                      'status': 'Normal',
+                      'simple_meaning': 'Oxygen level in blood looks healthy.',
+                    },
+                  ],
+                  'persistence': {
+                    'storage_saved': true,
+                    'db_saved': true,
+                    'report_id': 'rep-503',
+                    'extraction_id': 'ext-503',
+                    'log_id': 'log-503',
+                    'retryable': false,
+                  },
+                };
+              },
+            ),
+            size,
+          );
+
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          // Actual uploaded image preview appears inside user bubble (Image.memory)
+          expect(find.byKey(const Key('user_uploaded_image_0')), findsOneWidget);
+          expect(find.text('Tap to zoom'), findsOneWidget);
+
+          // Ensure no raw JSON 503 dump is visible and Retry Reading Report button renders
+          expect(find.textContaining('"code": 503'), findsNothing);
+          expect(find.byKey(const Key('retry_reading_report_btn_0')), findsOneWidget);
+
+          // Tap user bubble image to open full-screen zoom viewer
+          await tester.ensureVisible(find.byKey(const Key('user_uploaded_image_0')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('user_uploaded_image_0')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('fullscreen_image_viewer')), findsOneWidget);
+          expect(find.byType(InteractiveViewer), findsOneWidget);
+          await tester.tap(find.byKey(const Key('close_fullscreen_image_btn')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('fullscreen_image_viewer')), findsNothing);
+
+          // Tap Retry Reading Report to recover cleanly in place
+          await tester.ensureVisible(
+            find.byKey(const Key('retry_reading_report_btn_0')),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('retry_reading_report_btn_0')));
+          await tester.pumpAndSettle();
+
+          expect(uploadAttempts, 2);
+          expect(find.byKey(const Key('retry_reading_report_btn_0')), findsNothing);
+          expect(find.byKey(const Key('user_uploaded_image_0')), findsOneWidget);
+          expect(find.textContaining('Hemoglobin'), findsWidgets);
+
+          // Also verify reloaded history log with image_url renders user image bubble
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [
+                {
+                  'id': 'log-hist-img',
+                  'raw_message': 'Uploaded medical report: saved_scan.png',
+                  'ai_reply': '1. **Document & Lab / Clinic Details:** Saved Lab scan.',
+                  'structured_tags': {
+                    'storage_path': 'u1/saved_scan.png',
+                    'image_url': 'https://example.com/saved_scan.png',
+                    'mime_type': 'image/png',
+                    'file_name': 'saved_scan.png',
+                  },
+                  'created_at': '2026-12-10T09:00:00Z',
+                },
+              ],
+            ),
+            size,
+          );
+          expect(find.byKey(const Key('user_uploaded_image_0')), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 

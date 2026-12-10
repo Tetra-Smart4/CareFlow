@@ -81,9 +81,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
     if (widget.initialStagedAttachmentForTesting != null) {
       final raw = widget.initialStagedAttachmentForTesting!;
       final rawBytes = raw['bytes'];
+      // Valid 1x1 transparent PNG so Image.memory decodes cleanly in widget tests
       final bytes = rawBytes is Uint8List
           ? rawBytes
-          : Uint8List.fromList(<int>[137, 80, 78, 71]);
+          : Uint8List.fromList(const <int>[
+              0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+              0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+              0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+              0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+              0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+              0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+            ]);
       final mime = (raw['mime_type'] ?? 'image/png').toString();
       _stagedAttachment = _StagedAttachment(
         fileName: (raw['file_name'] ?? 'lab_report.png').toString(),
@@ -939,18 +947,153 @@ class _AiChatScreenState extends State<AiChatScreen> {
     }
   }
 
+  Future<void> _retryReadingReport(int index, Map<String, dynamic> log) async {
+    if (_sending) return;
+    final tags = log['structured_tags'] is Map
+        ? Map<String, dynamic>.from(log['structured_tags'] as Map)
+        : <String, dynamic>{};
+    final persistence = log['persistence'] is Map
+        ? Map<String, dynamic>.from(log['persistence'] as Map)
+        : <String, dynamic>{};
+
+    final fileName =
+        (log['file_name'] ?? tags['file_name'] ?? 'medical_report.png')
+            .toString();
+    final mimeType =
+        (log['mime_type'] ?? tags['mime_type'] ?? 'image/jpeg').toString();
+    final storagePath =
+        (log['storage_path'] ?? tags['storage_path'] ?? '').toString();
+    final localBytes = log['local_image_bytes'] is Uint8List
+        ? log['local_image_bytes'] as Uint8List
+        : Uint8List(0);
+    final reportId =
+        (tags['report_id'] ?? persistence['report_id'] ?? '').toString();
+    final extractionId =
+        (tags['extraction_id'] ?? persistence['extraction_id'] ?? '').toString();
+    final logId = (log['id'] ?? persistence['log_id'] ?? '').toString();
+
+    await _analyzeAttachment(
+      fileName: fileName,
+      bytes: localBytes,
+      mimeType: mimeType,
+      retryIndex: index,
+      retryStoragePath: storagePath.isNotEmpty ? storagePath : null,
+      retryReportId: reportId.isNotEmpty ? reportId : null,
+      retryExtractionId: extractionId.isNotEmpty ? extractionId : null,
+      retryLogId: logId.isNotEmpty ? logId : null,
+    );
+  }
+
+  Future<void> _showFullScreenImage({
+    Uint8List? bytes,
+    String? imageUrl,
+    required String title,
+  }) async {
+    await showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.9),
+      builder: (dlgCtx) => Dialog.fullscreen(
+        key: const Key('fullscreen_image_viewer'),
+        backgroundColor: Colors.black,
+        child: SafeArea(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    IconButton(
+                      key: const Key('close_fullscreen_image_btn'),
+                      icon: const Icon(Icons.close_rounded, color: Colors.white),
+                      onPressed: () => Navigator.pop(dlgCtx),
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: InteractiveViewer(
+                  minScale: 0.5,
+                  maxScale: 4.5,
+                  child: Center(
+                    child: bytes != null && bytes.isNotEmpty
+                        ? Image.memory(
+                            bytes,
+                            fit: BoxFit.contain,
+                            errorBuilder: (_, _, _) => const Icon(
+                              Icons.broken_image_outlined,
+                              color: Colors.white54,
+                              size: 56,
+                            ),
+                          )
+                        : (imageUrl != null && imageUrl.isNotEmpty
+                            ? Image.network(
+                                imageUrl,
+                                fit: BoxFit.contain,
+                                errorBuilder: (_, _, _) => const Icon(
+                                  Icons.broken_image_outlined,
+                                  color: Colors.white54,
+                                  size: 56,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.image_not_supported_outlined,
+                                color: Colors.white54,
+                                size: 56,
+                              )),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _analyzeAttachment({
     required String fileName,
     required Uint8List bytes,
     required String mimeType,
     String userNote = '',
+    int? retryIndex,
+    String? retryStoragePath,
+    String? retryReportId,
+    String? retryExtractionId,
+    String? retryLogId,
   }) async {
+    final previousLogSnapshot =
+        (retryIndex != null && retryIndex >= 0 && retryIndex < _logs.length)
+            ? Map<String, dynamic>.from(_logs[retryIndex])
+            : null;
     try {
       Map<String, dynamic> extraction;
       var displayFileName = fileName;
-      final bubbleMessage = userNote.isNotEmpty
-          ? 'Uploaded $fileName: $userNote'
-          : 'Uploaded medical report: $displayFileName';
+      final existingMessage = previousLogSnapshot?['raw_message']?.toString() ?? '';
+      final bubbleMessage = existingMessage.isNotEmpty
+          ? existingMessage
+          : (userNote.isNotEmpty
+              ? 'Uploaded $fileName: $userNote'
+              : 'Uploaded medical report: $displayFileName');
+      final localBytesForBubble =
+          (bytes.isNotEmpty && mimeType.startsWith('image/'))
+              ? bytes
+              : (previousLogSnapshot?['local_image_bytes'] is Uint8List
+                  ? previousLogSnapshot!['local_image_bytes'] as Uint8List
+                  : null);
+      final priorImageUrl = previousLogSnapshot?['image_url']?.toString();
 
       if (userNote.isNotEmpty) {
         _controller.clear();
@@ -960,14 +1103,28 @@ class _AiChatScreenState extends State<AiChatScreen> {
         setState(() {
           _sending = true;
           _isNewChatView = false;
-          _logs.add({
+          final optimisticEntry = <String, dynamic>{
+            'id': ?retryLogId,
             'raw_message': bubbleMessage,
             'ai_reply': null,
-            'structured_tags': null,
+            'structured_tags': previousLogSnapshot?['structured_tags'],
             'saved_memories': const <Map<String, dynamic>>[],
-            'created_at': DateTime.now().toIso8601String(),
+            'created_at':
+                previousLogSnapshot?['created_at'] ?? DateTime.now().toIso8601String(),
+            'local_image_bytes': ?localBytesForBubble,
+            'image_url': ?priorImageUrl,
+            'storage_path': ?retryStoragePath,
+            'file_name': displayFileName,
+            'mime_type': mimeType,
             'is_optimistic': true,
-          });
+          };
+          if (retryIndex != null &&
+              retryIndex >= 0 &&
+              retryIndex < _logs.length) {
+            _logs[retryIndex] = optimisticEntry;
+          } else {
+            _logs.add(optimisticEntry);
+          }
         });
         extraction = await widget.uploadReportForTesting!();
         displayFileName =
@@ -979,14 +1136,28 @@ class _AiChatScreenState extends State<AiChatScreen> {
         setState(() {
           _sending = true;
           _isNewChatView = false;
-          _logs.add({
+          final optimisticEntry = <String, dynamic>{
+            'id': ?retryLogId,
             'raw_message': bubbleMessage,
             'ai_reply': null,
-            'structured_tags': null,
+            'structured_tags': previousLogSnapshot?['structured_tags'],
             'saved_memories': const <Map<String, dynamic>>[],
-            'created_at': DateTime.now().toIso8601String(),
+            'created_at':
+                previousLogSnapshot?['created_at'] ?? DateTime.now().toIso8601String(),
+            'local_image_bytes': ?localBytesForBubble,
+            'image_url': ?priorImageUrl,
+            'storage_path': ?retryStoragePath,
+            'file_name': displayFileName,
+            'mime_type': mimeType,
             'is_optimistic': true,
-          });
+          };
+          if (retryIndex != null &&
+              retryIndex >= 0 &&
+              retryIndex < _logs.length) {
+            _logs[retryIndex] = optimisticEntry;
+          } else {
+            _logs.add(optimisticEntry);
+          }
         });
         _scrollToBottom();
 
@@ -996,6 +1167,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
           bytes: bytes,
           mimeType: mimeType,
           userNote: userNote,
+          existingStoragePath: retryStoragePath,
+          retryReportId: retryReportId,
+          retryExtractionId: retryExtractionId,
+          retryLogId: retryLogId,
         );
       }
 
@@ -1085,6 +1260,40 @@ class _AiChatScreenState extends State<AiChatScreen> {
       final flagged = _cleanList(
         extraction['flagged_findings'] ?? extractedData['flagged_findings'],
       );
+      final isRetryable = extraction['retryable'] == true ||
+          extractedData['retryable'] == true ||
+          persistence['retryable'] == true ||
+          persistence['ai_fallback'] == true;
+      final resolvedStoragePath =
+          (extraction['storage_path'] ??
+                  extractedData['storage_path'] ??
+                  retryStoragePath ??
+                  '')
+              .toString()
+              .trim();
+      final resolvedMime =
+          (extraction['mime_type'] ?? extractedData['mime_type'] ?? mimeType)
+              .toString()
+              .trim();
+      final resolvedImageUrl = resolvedMime.startsWith('image/')
+          ? (extraction['image_url'] ??
+                  extraction['file_url'] ??
+                  extraction['signed_url'] ??
+                  extractedData['image_url'] ??
+                  priorImageUrl ??
+                  '')
+              .toString()
+              .trim()
+          : '';
+      final resolvedReportId =
+          (persistence['report_id'] ?? retryReportId ?? '').toString().trim();
+      final resolvedExtractionId =
+          (persistence['extraction_id'] ??
+                  extraction['id'] ??
+                  retryExtractionId ??
+                  '')
+              .toString()
+              .trim();
 
       final lines = <String>[
         '**$type${labName.isNotEmpty ? ' • $labName' : ''}${date.isNotEmpty ? ' ($date)' : ''}**',
@@ -1098,17 +1307,25 @@ class _AiChatScreenState extends State<AiChatScreen> {
         lines.add('**Key Highlights:** ${flagged.join(' • ')}');
       }
 
-      final logId = persistence['log_id']?.toString();
+      final logId = persistence['log_id']?.toString() ?? retryLogId;
 
       if (mounted) {
         setState(() {
           _sending = false;
-          final lastIdx = _logs.indexWhere((l) => l['is_optimistic'] == true);
-          if (lastIdx != -1) {
+          final lastIdx = retryIndex ??
+              _logs.indexWhere((l) => l['is_optimistic'] == true);
+          if (lastIdx != -1 && lastIdx < _logs.length) {
             _logs[lastIdx] = {
               'id': ?logId,
               'raw_message': bubbleMessage,
               'ai_reply': lines.join('\n\n'),
+              'local_image_bytes': ?localBytesForBubble,
+              if (resolvedImageUrl.isNotEmpty) 'image_url': resolvedImageUrl,
+              if (resolvedStoragePath.isNotEmpty)
+                'storage_path': resolvedStoragePath,
+              'file_name': displayFileName,
+              'mime_type': resolvedMime,
+              'retryable': isRetryable,
               'structured_tags': {
                 'diagnosis': diagnosis,
                 'lab_name': labName,
@@ -1117,10 +1334,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 'extracted_metrics': metrics,
                 'bill_items': billItems,
                 'total_amount': totalAmount,
+                if (resolvedStoragePath.isNotEmpty)
+                  'storage_path': resolvedStoragePath,
+                if (resolvedImageUrl.isNotEmpty) 'image_url': resolvedImageUrl,
+                'file_name': displayFileName,
+                'mime_type': resolvedMime,
+                if (resolvedReportId.isNotEmpty) 'report_id': resolvedReportId,
+                if (resolvedExtractionId.isNotEmpty)
+                  'extraction_id': resolvedExtractionId,
+                'retryable': isRetryable,
               },
               'saved_memories': const <Map<String, dynamic>>[],
               'persistence': persistence,
-              'created_at': DateTime.now().toIso8601String(),
+              'created_at': previousLogSnapshot?['created_at'] ??
+                  DateTime.now().toIso8601String(),
             };
           }
         });
@@ -1130,7 +1357,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
       if (mounted) {
         setState(() {
           _sending = false;
-          _logs.removeWhere((l) => l['is_optimistic'] == true);
+          if (retryIndex != null &&
+              previousLogSnapshot != null &&
+              retryIndex < _logs.length) {
+            _logs[retryIndex] = previousLogSnapshot;
+          } else {
+            _logs.removeWhere((l) => l['is_optimistic'] == true);
+          }
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Report upload error: $e')),
@@ -1550,12 +1783,36 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 ? CareFlowAiEmergencyHelper.firstAidStepsForEmergency(
                     rawMessage)
                 : const <String>[]);
+        final localImageBytes = log['local_image_bytes'] is Uint8List
+            ? log['local_image_bytes'] as Uint8List
+            : null;
+        final uploadImageUrl =
+            (log['image_url'] ?? structuredTags?['image_url'] ?? '')
+                .toString()
+                .trim();
+        final uploadMimeType =
+            (log['mime_type'] ?? structuredTags?['mime_type'] ?? '')
+                .toString()
+                .trim()
+                .toLowerCase();
+        final uploadFileName = (log['file_name'] ??
+                structuredTags?['file_name'] ??
+                'Uploaded Report')
+            .toString();
+        final isImageAttachment = localImageBytes != null ||
+            (uploadImageUrl.isNotEmpty &&
+                (uploadMimeType.isEmpty ||
+                    uploadMimeType.startsWith('image/')));
+        final isRetryableReport = log['retryable'] == true ||
+            structuredTags?['retryable'] == true ||
+            persistence?['retryable'] == true ||
+            persistence?['ai_fallback'] == true;
         final timeLabel = _formatTimestamp(log['created_at']);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (rawMessage.isNotEmpty)
+            if (rawMessage.isNotEmpty || isImageAttachment)
               Align(
                 alignment: Alignment.centerRight,
                 child: Column(
@@ -1586,14 +1843,148 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
-                          Text(
-                            rawMessage,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 14,
-                              height: 1.4,
+                          if (isImageAttachment) ...[
+                            GestureDetector(
+                              key: Key('user_uploaded_image_$index'),
+                              onTap: () => _showFullScreenImage(
+                                bytes: localImageBytes,
+                                imageUrl: uploadImageUrl,
+                                title: uploadFileName,
+                              ),
+                              child: Stack(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 220,
+                                        maxHeight: 165,
+                                      ),
+                                      child: localImageBytes != null
+                                          ? Image.memory(
+                                              localImageBytes,
+                                              width: 220,
+                                              height: 155,
+                                              fit: BoxFit.cover,
+                                              errorBuilder: (_, _, _) =>
+                                                  Container(
+                                                width: 200,
+                                                height: 100,
+                                                color: Colors.white
+                                                    .withValues(alpha: 0.14),
+                                                alignment: Alignment.center,
+                                                child: const Icon(
+                                                  Icons.image_outlined,
+                                                  color: Colors.white,
+                                                  size: 32,
+                                                ),
+                                              ),
+                                            )
+                                          : Image.network(
+                                              uploadImageUrl,
+                                              width: 220,
+                                              height: 155,
+                                              fit: BoxFit.cover,
+                                              loadingBuilder: (ctx, child, prog) {
+                                                if (prog == null) return child;
+                                                return Container(
+                                                  width: 220,
+                                                  height: 155,
+                                                  color: Colors.white
+                                                      .withValues(alpha: 0.14),
+                                                  alignment: Alignment.center,
+                                                  child:
+                                                      const CircularProgressIndicator(
+                                                    strokeWidth: 2,
+                                                    color: Colors.white,
+                                                  ),
+                                                );
+                                              },
+                                              errorBuilder: (_, _, _) =>
+                                                  Container(
+                                                width: 200,
+                                                height: 90,
+                                                padding:
+                                                    const EdgeInsets.all(10),
+                                                color: Colors.white
+                                                    .withValues(alpha: 0.14),
+                                                alignment: Alignment.center,
+                                                child: const Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    Icon(
+                                                      Icons.image_outlined,
+                                                      color: Colors.white,
+                                                      size: 20,
+                                                    ),
+                                                    SizedBox(width: 6),
+                                                    Flexible(
+                                                      child: Text(
+                                                        'Uploaded Report Image',
+                                                        style: TextStyle(
+                                                          color: Colors.white,
+                                                          fontSize: 12,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    right: 6,
+                                    bottom: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color:
+                                            Colors.black.withValues(alpha: 0.6),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: const Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.zoom_in_rounded,
+                                            size: 13,
+                                            color: Colors.white,
+                                          ),
+                                          SizedBox(width: 3),
+                                          Text(
+                                            'Tap to zoom',
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
+                            if (rawMessage.isNotEmpty)
+                              const SizedBox(height: 8),
+                          ],
+                          if (rawMessage.isNotEmpty)
+                            Text(
+                              rawMessage,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 14,
+                                height: 1.4,
+                              ),
+                            ),
                           if (isEdited)
                             const Padding(
                               padding: EdgeInsets.only(top: 3),
@@ -1804,6 +2195,30 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           if (structuredTags != null) ...[
                             _buildReportExtractionCard(structuredTags),
                             _buildStructuredTags(structuredTags),
+                          ],
+                          if (isRetryableReport) ...[
+                            const SizedBox(height: 10),
+                            FilledButton.icon(
+                              key: Key('retry_reading_report_btn_$index'),
+                              onPressed: _sending
+                                  ? null
+                                  : () => _retryReadingReport(index, log),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF4F46E5),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                              ),
+                              icon: const Icon(Icons.refresh_rounded, size: 17),
+                              label: const Text(
+                                'Retry Reading Report',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
                           ],
                           if (persistence != null)
                             _buildPersistenceBadge(

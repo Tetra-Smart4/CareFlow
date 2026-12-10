@@ -3,8 +3,11 @@ import { createClient } from "supabase";
 const VISION_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.0-flash",
-  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash-lite",
 ];
+
+const RETRY_BACKOFF_MS = [1200, 2500, 4000];
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,6 +62,10 @@ function jsonResponse(
     status,
     headers: corsHeaders,
   });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function stripJsonFences(text: string): string {
@@ -217,10 +224,14 @@ function parseGeminiJsonSafe(rawText: string): Record<string, unknown> | null {
   return null;
 }
 
+function isTransientStatus(status: number): boolean {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
 /**
- * Calls Gemini Vision models (`gemini-2.5-flash` -> `gemini-2.0-flash` ->
- * `gemini-flash-latest`), stripping `thinkingConfig` automatically if a model
- * rejects it, and returning parsed JSON plus exact diagnostic errors if all fail.
+ * Resilient multi-model Gemini Vision caller with exponential backoff on 503/429
+ * spikes across `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-2.5-flash-lite`,
+ * and `gemini-2.0-flash-lite`.
  */
 async function callGeminiVisionPass(params: {
   apiKey: string;
@@ -229,107 +240,178 @@ async function callGeminiVisionPass(params: {
   mimeType: string;
   base64Data: string;
   useJsonMode: boolean;
+  maxBackoffRounds?: number;
 }): Promise<{
   parsed: Record<string, unknown> | null;
   rawText: string;
   errors: string[];
+  hadTransientError: boolean;
+  modelUsed: string;
 }> {
-  const { apiKey, systemPrompt, userPrompt, mimeType, base64Data, useJsonMode } =
-    params;
+  const {
+    apiKey,
+    systemPrompt,
+    userPrompt,
+    mimeType,
+    base64Data,
+    useJsonMode,
+    maxBackoffRounds = RETRY_BACKOFF_MS.length,
+  } = params;
+
   const errors: string[] = [];
+  let hadTransientError = false;
+  let activeModels = [...VISION_MODELS];
+  const totalRounds = Math.max(1, maxBackoffRounds + 1);
 
-  for (const model of VISION_MODELS) {
-    const baseGenConfig: Record<string, unknown> = {
-      temperature: 0.1,
-      maxOutputTokens: 8192,
-      ...(useJsonMode ? { responseMimeType: "application/json" } : {}),
-    };
+  for (let round = 0; round < totalRounds && activeModels.length > 0; round++) {
+    if (round > 0) {
+      const delayMs = RETRY_BACKOFF_MS[round - 1] ?? 4000;
+      console.log(
+        `[careflow-analyze-report] Backoff round ${round}: waiting ${delayMs}ms before retrying [${activeModels.join(", ")}]`,
+      );
+      await sleep(delayMs);
+    }
 
-    const attemptConfigs: Array<Record<string, unknown>> =
-      model.startsWith("gemini-2.5") || model === "gemini-flash-latest"
-        ? [
-            { ...baseGenConfig, thinkingConfig: { thinkingBudget: 0 } },
-            baseGenConfig,
-          ]
-        : [baseGenConfig];
+    const nextRoundModels: string[] = [];
+    for (const model of activeModels) {
+      const baseGenConfig: Record<string, unknown> = {
+        temperature: 0.1,
+        maxOutputTokens: 8192,
+        ...(useJsonMode ? { responseMimeType: "application/json" } : {}),
+      };
 
-    for (const genConfig of attemptConfigs) {
-      try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [
-              {
-                role: "user",
-                parts: [
-                  { text: userPrompt },
-                  {
-                    inlineData: {
-                      mimeType,
-                      data: base64Data,
+      const attemptConfigs: Array<Record<string, unknown>> =
+        model.startsWith("gemini-2.5")
+          ? [
+              { ...baseGenConfig, thinkingConfig: { thinkingBudget: 0 } },
+              baseGenConfig,
+            ]
+          : [baseGenConfig];
+
+      for (const genConfig of attemptConfigs) {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+          const res = await fetch(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              systemInstruction: { parts: [{ text: systemPrompt }] },
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    { text: userPrompt },
+                    {
+                      inlineData: {
+                        mimeType,
+                        data: base64Data,
+                      },
                     },
-                  },
-                ],
-              },
-            ],
-            generationConfig: genConfig,
-          }),
-        });
+                  ],
+                },
+              ],
+              generationConfig: genConfig,
+            }),
+          });
 
-        if (res.status !== 200) {
-          const errText = await res.text().catch(() => "");
-          const msg = `${model} HTTP ${res.status}: ${errText.slice(0, 260)}`;
-          console.error(`[careflow-analyze-report] ${msg}`);
-          errors.push(msg);
-          if (
-            res.status === 400 &&
-            errText.toLowerCase().includes("thinkingconfig") &&
-            "thinkingConfig" in genConfig
-          ) {
-            continue;
+          if (res.status !== 200) {
+            const errText = await res.text().catch(() => "");
+            const conciseErr = `${model} HTTP ${res.status}: ${errText.slice(0, 200)}`;
+            console.error(`[careflow-analyze-report] ${conciseErr}`);
+            errors.push(conciseErr);
+
+            if (
+              res.status === 400 &&
+              errText.toLowerCase().includes("thinkingconfig") &&
+              "thinkingConfig" in genConfig
+            ) {
+              continue;
+            }
+            if (isTransientStatus(res.status)) {
+              hadTransientError = true;
+              nextRoundModels.push(model);
+            }
+            break;
           }
-          break;
-        }
 
-        const data = (await res.json()) as Record<string, unknown>;
-        const candidateText = extractGeminiText(data);
-        if (!candidateText) {
-          const msg = `${model} returned empty candidate text`;
+          const data = (await res.json()) as Record<string, unknown>;
+          const candidateText = extractGeminiText(data);
+          if (!candidateText) {
+            const msg = `${model} returned empty candidate text`;
+            console.error(`[careflow-analyze-report] ${msg}`);
+            errors.push(msg);
+            nextRoundModels.push(model);
+            break;
+          }
+
+          const parsed = parseGeminiJsonSafe(candidateText);
+          if (parsed) {
+            return {
+              parsed,
+              rawText: candidateText,
+              errors,
+              hadTransientError,
+              modelUsed: model,
+            };
+          }
+
+          const parseMsg = `${model} non-JSON response (${candidateText.slice(0, 140)})`;
+          console.error(`[careflow-analyze-report] ${parseMsg}`);
+          errors.push(parseMsg);
+          if (!useJsonMode) {
+            return {
+              parsed: null,
+              rawText: candidateText,
+              errors,
+              hadTransientError,
+              modelUsed: model,
+            };
+          }
+          nextRoundModels.push(model);
+          break;
+        } catch (err) {
+          const msg = `${model} fetch exception: ${err instanceof Error ? err.message : String(err)}`;
           console.error(`[careflow-analyze-report] ${msg}`);
           errors.push(msg);
+          hadTransientError = true;
+          nextRoundModels.push(model);
           break;
         }
-
-        const parsed = parseGeminiJsonSafe(candidateText);
-        if (parsed) {
-          return { parsed, rawText: candidateText, errors };
-        }
-
-        const parseMsg = `${model} non-JSON response: ${candidateText.slice(0, 240)}`;
-        console.error(`[careflow-analyze-report] ${parseMsg}`);
-        errors.push(parseMsg);
-        break;
-      } catch (err) {
-        const msg = `${model} fetch exception: ${err instanceof Error ? err.message : String(err)}`;
-        console.error(`[careflow-analyze-report] ${msg}`);
-        errors.push(msg);
-        break;
       }
+    }
+
+    activeModels = Array.from(new Set(nextRoundModels));
+    if (!hadTransientError) {
+      break;
     }
   }
 
-  return { parsed: null, rawText: "", errors };
+  return {
+    parsed: null,
+    rawText: "",
+    errors,
+    hadTransientError,
+    modelUsed: "",
+  };
 }
 
 function normalizeFlagStatus(rawFlag: unknown): string {
   const s = String(rawFlag ?? "").trim().toUpperCase();
-  if (s === "HIGH" || s === "H" || s.includes("HIGH") || s.includes("ELEVATED") || s.includes("ABOVE")) {
+  if (
+    s === "HIGH" ||
+    s === "H" ||
+    s.includes("HIGH") ||
+    s.includes("ELEVATED") ||
+    s.includes("ABOVE")
+  ) {
     return "HIGH";
   }
-  if (s === "LOW" || s === "L" || s.includes("LOW") || s.includes("BELOW")) {
+  if (
+    s === "LOW" ||
+    s === "L" ||
+    s.includes("LOW") ||
+    s.includes("BELOW")
+  ) {
     return "LOW";
   }
   if (s === "NORMAL" || s === "N" || s.includes("WITHIN")) {
@@ -366,7 +448,6 @@ function buildStructuredPlainSummary(params: {
     aiSummary,
   } = params;
 
-  // Build Section 1: Document & Lab / Clinic Details
   const detailParts: string[] = [];
   if (meta.lab_name) detailParts.push(`**Center / Lab:** ${meta.lab_name}`);
   if (reportType) detailParts.push(`**Type:** ${reportType}`);
@@ -383,7 +464,6 @@ function buildStructuredPlainSummary(params: {
     detailParts.push(`File "${fileName}" read cleanly.`);
   }
 
-  // Build Section 2: Complete Test / Item Breakdown (High, Low & Normal)
   const itemLines: string[] = [];
   if (diagnosis) {
     itemLines.push(`- **Problem / Diagnosis Noted:** ${diagnosis}`);
@@ -430,8 +510,6 @@ function buildStructuredPlainSummary(params: {
     itemLines.push(`- ${rawText.trim().slice(0, 600)}`);
   }
 
-  // If Gemini already gave a multi-section summary covering items cleanly AND we have no missing rows,
-  // still ensure the 3 required numbered headings exist cleanly in 5th-grade plain language.
   const tipsText = homeCareTips.length > 0
     ? homeCareTips.join(" ")
     : "Drink plenty of clean water, rest well, eat simple home-cooked food, and show this result to a doctor at [Nearest Clinics & Hospitals](clinic:search).";
@@ -510,6 +588,9 @@ Deno.serve(async (req: Request) => {
     const explicitPatientId = body.patient_id ? String(body.patient_id).trim() : null;
     const patientId = explicitPatientId || user.id;
     const userNote = body.user_note ? String(body.user_note).trim() : "";
+    const retryReportId = body.retry_report_id ? String(body.retry_report_id).trim() : "";
+    const retryExtractionId = body.retry_extraction_id ? String(body.retry_extraction_id).trim() : "";
+    const retryLogId = body.retry_log_id ? String(body.retry_log_id).trim() : "";
     let fileBase64 = cleanBase64Input((body.file_base64 || "").toString());
 
     if (!storagePath) {
@@ -598,8 +679,9 @@ Deno.serve(async (req: Request) => {
     }
 
     const mimeType = normalizeMimeType(rawMime, fileName, storageBuf);
+    const isImageMime = mimeType.startsWith("image/");
 
-    // Prepare signed URL upfront so it can also be used for multimodal retry if needed
+    // Prepare signed URL upfront so it can be used for vision retry + chat bubble image preview
     let signedUrl = body.signed_url ? String(body.signed_url).trim() : "";
     try {
       const { data: signedData } = await supabaseClient.storage
@@ -613,7 +695,7 @@ Deno.serve(async (req: Request) => {
       signedUrl = body.file_url ? String(body.file_url).trim() : storagePath;
     }
 
-    // 3. Multimodal Vision Extraction with Gemini (`gemini-2.5-flash` / `gemini-2.0-flash`)
+    // 3. Multimodal Vision Extraction with resilient multi-model retries (`503`/`429` backoff)
     const systemPrompt = `You are CareFlow AI Vision Medical Document Reader. Read EVERY visible word, number, table row, medicine, and bill item from the uploaded medical image or PDF, and explain it in warm, plain 5th-grade English.
 
 5TH-GRADE PLAIN LANGUAGE RULES (MANDATORY):
@@ -698,7 +780,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       visionErrors.push("GEMINI_API_KEY secret is not configured in Supabase.");
       console.error("[careflow-analyze-report]", visionErrors[0]);
     } else {
-      // Pass 1: Direct inlineData with primary uploaded bytes
+      // Pass 1: Direct inlineData with 4-model fallback & exponential backoff [1.2s, 2.5s, 4s]
       const pass1 = await callGeminiVisionPass({
         apiKey: geminiApiKey,
         systemPrompt,
@@ -706,17 +788,18 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         mimeType,
         base64Data: fileBase64,
         useJsonMode: true,
+        maxBackoffRounds: 3,
       });
       visionParsed = pass1.parsed;
       visionErrors.push(...pass1.errors);
       if (visionParsed) {
-        visionModelUsed = "pass1_inline";
+        visionModelUsed = `pass1_${pass1.modelUsed || "inline"}`;
       }
 
-      // Pass 2: Log real error and retry using fresh bytes fetched from the signed Storage URL
+      // Pass 2: Signed Storage URL fetch & retry (using non-JSON prose rescue if needed)
       if (!visionParsed) {
         console.error(
-          `[careflow-analyze-report] Pass 1 vision failed (${pass1.errors.join(" | ")}). Retrying with signed Storage URL / non-strict fallback...`,
+          `[careflow-analyze-report] Pass 1 failed (${pass1.errors.length} attempt errors). Retrying with signed Storage URL bytes...`,
         );
 
         let retryBase64 = fileBase64;
@@ -733,13 +816,11 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
                 retryMime = normalizeMimeType(ct, fileName, dlBytes);
               }
             } else {
-              visionErrors.push(
-                `Signed URL fetch HTTP ${dlRes.status}`,
-              );
+              visionErrors.push(`Signed URL fetch HTTP ${dlRes.status}`);
             }
           } catch (fetchErr) {
             visionErrors.push(
-              `Signed URL fetch exception: ${fetchErr instanceof Error ? fetchErr.message : String(fetchErr)}`,
+              `Signed URL fetch error: ${fetchErr instanceof Error ? fetchErr.message : String(fetchErr)}`,
             );
           }
         }
@@ -751,18 +832,18 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
           mimeType: retryMime,
           base64Data: retryBase64,
           useJsonMode: false,
+          maxBackoffRounds: 1,
         });
         visionParsed = pass2.parsed;
         visionErrors.push(...pass2.errors);
         if (visionParsed) {
-          visionModelUsed = "pass2_signed_url_retry";
+          visionModelUsed = `pass2_${pass2.modelUsed || "signed_url"}`;
         } else if (pass2.rawText) {
-          // Rescue readable plain prose even if model returned readable non-JSON text
           visionParsed = {
             plain_summary: pass2.rawText,
             raw_text: pass2.rawText,
           };
-          visionModelUsed = "pass2_prose_rescue";
+          visionModelUsed = `pass2_prose_${pass2.modelUsed || "signed_url"}`;
         }
       }
     }
@@ -904,7 +985,6 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       }
     }
 
-    // Ensure every HIGH/LOW test metric appears in flagged_findings too
     const abnormalMetricHighlights = extractedMetrics
       .filter((m) => m.status === "HIGH" || m.status === "LOW")
       .map(
@@ -919,6 +999,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       flaggedFindings = Array.from(mergedFlags);
     }
 
+    const retryable = !visionParsed;
     let plainSummary = "";
     if (visionParsed) {
       plainSummary = buildStructuredPlainSummary({
@@ -937,12 +1018,11 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
           : "",
       });
     } else {
-      const reason = visionErrors[visionErrors.length - 1] ||
-        "Vision service temporarily unavailable";
+      // Friendly 5th-grade message with ZERO raw JSON dumps when Gemini 503/429 spikes persist
       plainSummary =
-        `1. **Document & Lab / Clinic Details:** "${fileName}" (${reportDate}) was saved safely in CareFlow Storage.\n\n` +
-        `2. **Complete Test / Item Breakdown (High, Low & Normal):** The AI vision service hit an error reading this upload (${reason}).\n\n` +
-        `3. **Simple Home Care & Next Steps:** Please try uploading again or show this file directly to a CareFlow doctor at [Nearest Clinics & Hospitals](clinic:search).`;
+        `1. **Document & Lab / Clinic Details:** "${fileName}" (${reportDate}) was saved safely in your CareFlow Storage.\n\n` +
+        `2. **Complete Test / Item Breakdown (High, Low & Normal):** Our AI reader is experiencing very high demand right now, so it could not finish reading the document yet.\n\n` +
+        `3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below in a few seconds so CareFlow AI can read it automatically, or show the saved image to a doctor at [Nearest Clinics & Hospitals](clinic:search).`;
     }
 
     // 4. STAGE 4: ATOMIC / LINKED PERSISTENCE INTO POSTGRESQL
@@ -963,13 +1043,19 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       raw_text: rawTextOut,
       plain_summary: plainSummary,
       summary: plainSummary,
-      ...(visionErrors.length > 0 && !visionParsed
-        ? { vision_errors: visionErrors }
+      retryable,
+      storage_path: storagePath,
+      mime_type: mimeType,
+      file_name: fileName,
+      file_url: signedUrl,
+      image_url: isImageMime ? signedUrl : null,
+      ...(visionErrors.length > 0 && retryable
+        ? { vision_errors: visionErrors.slice(-4) }
         : {}),
       ...(visionModelUsed ? { vision_pass: visionModelUsed } : {}),
     };
 
-    const reportInsertPayload: Record<string, unknown> = {
+    const reportWritePayload: Record<string, unknown> = {
       patient_id: patientId,
       title,
       report_type: reportType,
@@ -987,24 +1073,37 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       structured_data: structuredData,
       extracted_data: structuredData,
     };
-    if (body.clinic_id) reportInsertPayload.clinic_id = body.clinic_id;
-    if (body.doctor_id) reportInsertPayload.doctor_id = body.doctor_id;
-    if (body.appointment_id) {
-      reportInsertPayload.appointment_id = body.appointment_id;
-    }
-    if (body.consultation_id) {
-      reportInsertPayload.consultation_id = body.consultation_id;
-    }
+    if (body.clinic_id) reportWritePayload.clinic_id = body.clinic_id;
+    if (body.doctor_id) reportWritePayload.doctor_id = body.doctor_id;
+    if (body.appointment_id) reportWritePayload.appointment_id = body.appointment_id;
+    if (body.consultation_id) reportWritePayload.consultation_id = body.consultation_id;
 
-    const { data: savedReport, error: reportError } = await supabaseClient
-      .from("careflow_reports")
-      .insert(reportInsertPayload)
-      .select()
-      .maybeSingle();
+    let savedReport: Record<string, unknown> | null = null;
+    let reportError: { message?: string } | null = null;
+    if (retryReportId) {
+      const upd = await supabaseClient
+        .from("careflow_reports")
+        .update(reportWritePayload)
+        .eq("id", retryReportId)
+        .eq("patient_id", patientId)
+        .select()
+        .maybeSingle();
+      savedReport = upd.data as Record<string, unknown> | null;
+      reportError = upd.error;
+    }
+    if (!savedReport && !reportError) {
+      const ins = await supabaseClient
+        .from("careflow_reports")
+        .insert(reportWritePayload)
+        .select()
+        .maybeSingle();
+      savedReport = ins.data as Record<string, unknown> | null;
+      reportError = ins.error;
+    }
 
     if (reportError || !savedReport) {
       console.error(
-        "[careflow-analyze-report] Error inserting into careflow_reports:",
+        "[careflow-analyze-report] Error saving into careflow_reports:",
         reportError,
       );
       return jsonResponse(
@@ -1024,33 +1123,51 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       );
     }
 
-    const { data: savedExtraction, error: extractionError } =
-      await supabaseClient
+    const extractionWritePayload = {
+      patient_id: patientId,
+      report_id: savedReport.id,
+      file_name: fileName,
+      storage_path: storagePath,
+      mime_type: mimeType,
+      report_date: reportDate,
+      report_type: reportType,
+      lab_name: docMeta.lab_name || null,
+      plain_summary: plainSummary,
+      extracted_metrics: extractedMetrics,
+      flagged_findings: flaggedFindings,
+      diagnosis: diagnosis || null,
+      medicines,
+      raw_text: rawTextOut || null,
+      structured_data: structuredData,
+      extracted_data: structuredData,
+    };
+
+    let savedExtraction: Record<string, unknown> | null = null;
+    let extractionError: { message?: string } | null = null;
+    if (retryExtractionId) {
+      const updExt = await supabaseClient
         .from("careflow_report_extractions")
-        .insert({
-          patient_id: patientId,
-          report_id: savedReport.id,
-          file_name: fileName,
-          storage_path: storagePath,
-          mime_type: mimeType,
-          report_date: reportDate,
-          report_type: reportType,
-          lab_name: docMeta.lab_name || null,
-          plain_summary: plainSummary,
-          extracted_metrics: extractedMetrics,
-          flagged_findings: flaggedFindings,
-          diagnosis: diagnosis || null,
-          medicines,
-          raw_text: rawTextOut || null,
-          structured_data: structuredData,
-          extracted_data: structuredData,
-        })
+        .update(extractionWritePayload)
+        .eq("id", retryExtractionId)
+        .eq("patient_id", patientId)
         .select()
         .maybeSingle();
+      savedExtraction = updExt.data as Record<string, unknown> | null;
+      extractionError = updExt.error;
+    }
+    if (!savedExtraction && !extractionError) {
+      const insExt = await supabaseClient
+        .from("careflow_report_extractions")
+        .insert(extractionWritePayload)
+        .select()
+        .maybeSingle();
+      savedExtraction = insExt.data as Record<string, unknown> | null;
+      extractionError = insExt.error;
+    }
 
     if (extractionError || !savedExtraction) {
       console.error(
-        "[careflow-analyze-report] Error inserting into careflow_report_extractions:",
+        "[careflow-analyze-report] Error saving into careflow_report_extractions:",
         extractionError,
       );
       return jsonResponse(
@@ -1070,13 +1187,12 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       );
     }
 
-    // Cross-link careflow_reports.extraction_id -> careflow_report_extractions.id
     await supabaseClient
       .from("careflow_reports")
       .update({ extraction_id: savedExtraction.id })
       .eq("id", savedReport.id);
 
-    // Sync detected conditions AND abnormal HIGH/LOW report findings to permanent health memory
+    // Sync detected conditions & HIGH/LOW findings into permanent health memory
     const memoryEntries = new Map<
       string,
       { category: string; key: string; label: string; severity: string; notes: string }
@@ -1164,56 +1280,82 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       }
     }
 
-    // Record summary entry into Layer 2 timeline (careflow_ai_daily_logs)
-    let logId: string | null = null;
+    // Record summary & image metadata into Layer 2 timeline (careflow_ai_daily_logs)
+    let logId: string | null = retryLogId || null;
     try {
       const userBubble = userNote
         ? `Uploaded ${fileName}: ${userNote}`
         : `Uploaded medical report: ${fileName}`;
-      const { data: savedLog, error: logErr } = await supabaseClient
-        .from("careflow_ai_daily_logs")
-        .insert({
-          patient_id: patientId,
-          log_date: reportDate || todayStr,
-          raw_message: userBubble,
-          ai_reply: plainSummary,
-          structured_tags: {
-            symptoms: [],
-            severity: "",
-            triggers: [],
-            meds_mentioned: medicines.map((m) => m.name),
-            summary: plainSummary,
-            lab_name: docMeta.lab_name,
-            document_meta: docMeta,
-            diagnosis,
-            medicines,
-            extracted_metrics: extractedMetrics,
-            bill_items: billItems,
-            total_amount: docMeta.total_amount,
-            report_id: savedReport.id,
-            extraction_id: savedExtraction.id,
-          },
-        })
-        .select("id")
-        .maybeSingle();
+      const logStructuredTags = {
+        symptoms: [],
+        severity: "",
+        triggers: [],
+        meds_mentioned: medicines.map((m) => m.name),
+        summary: plainSummary,
+        lab_name: docMeta.lab_name,
+        document_meta: docMeta,
+        diagnosis,
+        medicines,
+        extracted_metrics: extractedMetrics,
+        bill_items: billItems,
+        total_amount: docMeta.total_amount,
+        report_id: savedReport.id,
+        extraction_id: savedExtraction.id,
+        storage_path: storagePath,
+        file_name: fileName,
+        mime_type: mimeType,
+        file_url: signedUrl,
+        image_url: isImageMime ? signedUrl : null,
+        retryable,
+      };
 
-      if (logErr) {
-        console.error(
-          "[careflow-analyze-report] Failed to insert timeline log:",
-          logErr,
-        );
-      } else {
-        logId = savedLog?.id ? String(savedLog.id) : null;
+      if (retryLogId) {
+        const { data: updatedLog, error: updLogErr } = await supabaseClient
+          .from("careflow_ai_daily_logs")
+          .update({
+            ai_reply: plainSummary,
+            structured_tags: logStructuredTags,
+            edited_at: new Date().toISOString(),
+          })
+          .eq("id", retryLogId)
+          .eq("patient_id", patientId)
+          .select("id")
+          .maybeSingle();
+        if (!updLogErr && updatedLog?.id) {
+          logId = String(updatedLog.id);
+        }
+      }
+
+      if (!logId) {
+        const { data: savedLog, error: logErr } = await supabaseClient
+          .from("careflow_ai_daily_logs")
+          .insert({
+            patient_id: patientId,
+            log_date: reportDate || todayStr,
+            raw_message: userBubble,
+            ai_reply: plainSummary,
+            structured_tags: logStructuredTags,
+          })
+          .select("id")
+          .maybeSingle();
+
+        if (logErr) {
+          console.error(
+            "[careflow-analyze-report] Failed to insert timeline log:",
+            logErr,
+          );
+        } else {
+          logId = savedLog?.id ? String(savedLog.id) : null;
+        }
       }
     } catch (logEx) {
       console.error("[careflow-analyze-report] Timeline log exception:", logEx);
     }
 
-    // Write immutable audit event into careflow_audit_logs
     try {
       await supabaseClient.from("careflow_audit_logs").insert({
         actor_id: user.id,
-        action: "report_uploaded",
+        action: retryReportId ? "report_reanalyzed" : "report_uploaded",
         resource_type: "careflow_reports",
         resource_id: String(savedReport.id),
         metadata: {
@@ -1228,6 +1370,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
           medicines_count: medicines.length,
           bill_items_count: billItems.length,
           vision_pass: visionModelUsed,
+          retryable,
         },
       });
     } catch (auditErr) {
@@ -1236,6 +1379,12 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
 
     return jsonResponse({
       success: true,
+      retryable,
+      storage_path: storagePath,
+      file_name: fileName,
+      mime_type: mimeType,
+      file_url: signedUrl,
+      image_url: isImageMime ? signedUrl : null,
       report: { ...savedReport, extraction_id: savedExtraction.id, file_url: signedUrl },
       extraction: {
         ...savedExtraction,
@@ -1249,13 +1398,18 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         structured_data: structuredData,
         extracted_data: structuredData,
         file_url: signedUrl,
+        image_url: isImageMime ? signedUrl : null,
+        storage_path: storagePath,
+        mime_type: mimeType,
+        retryable,
       },
       structured_data: structuredData,
       extracted_data: structuredData,
       vision_diagnostics: {
         vision_ok: Boolean(visionParsed),
         vision_pass: visionModelUsed || null,
-        errors: visionErrors,
+        retryable,
+        errors: visionErrors.slice(-6),
       },
       persistence: {
         storage_saved: true,
@@ -1263,6 +1417,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         report_id: savedReport.id,
         extraction_id: savedExtraction.id,
         log_id: logId,
+        retryable,
       },
     });
   } catch (error) {

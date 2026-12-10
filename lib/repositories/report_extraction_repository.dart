@@ -3,7 +3,10 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class ReportExtractionRepository {
-  SupabaseClient get client => Supabase.instance.client;
+  ReportExtractionRepository({this.clientOverride});
+
+  final SupabaseClient? clientOverride;
+  SupabaseClient get client => clientOverride ?? Supabase.instance.client;
 
   static const String bucketName = 'careflow-reports';
 
@@ -204,19 +207,26 @@ class ReportExtractionRepository {
 
   /// Atomically uploads report binary to `careflow-reports` (${patientId}/...),
   /// analyzes it via `careflow-analyze-report`, and verifies Stage 4 Storage
-  /// and PostgreSQL persistence before returning.
+  /// and PostgreSQL persistence before returning. Supports in-place retries via
+  /// [existingStoragePath], [retryReportId], [retryExtractionId], and [retryLogId].
   Future<Map<String, dynamic>> uploadAndAnalyzeReport({
     required String patientId,
     required String fileName,
     required Uint8List bytes,
     required String mimeType,
     String? userNote,
+    String? existingStoragePath,
+    String? retryReportId,
+    String? retryExtractionId,
+    String? retryLogId,
     String? clinicId,
     String? doctorId,
     String? appointmentId,
     String? consultationId,
   }) async {
-    if (bytes.isEmpty) {
+    final isReuseStorage =
+        existingStoragePath != null && existingStoragePath.trim().isNotEmpty;
+    if (bytes.isEmpty && !isReuseStorage) {
       throw Exception('Selected report file is empty.');
     }
 
@@ -225,18 +235,23 @@ class ReportExtractionRepository {
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final cleanFileName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     // Matches storage.objects RLS: (storage.foldername(name))[1] = auth.uid()::text
-    final storagePath = '$patientId/${timestamp}_$cleanFileName';
-    final fileSizeKb = '${(bytes.lengthInBytes / 1024).toStringAsFixed(1)} KB';
+    final storagePath =
+        isReuseStorage ? existingStoragePath.trim() : '$patientId/${timestamp}_$cleanFileName';
+    final fileSizeKb = bytes.isNotEmpty
+        ? '${(bytes.lengthInBytes / 1024).toStringAsFixed(1)} KB'
+        : '';
 
-    // 1. Upload binary to Storage (fail loudly on any Storage error)
-    await client.storage.from(bucketName).uploadBinary(
-          storagePath,
-          bytes,
-          fileOptions: FileOptions(
-            contentType: normalizedMime,
-            upsert: false,
-          ),
-        );
+    // 1. Upload binary to Storage unless retrying an already uploaded Storage object
+    if (!isReuseStorage) {
+      await client.storage.from(bucketName).uploadBinary(
+            storagePath,
+            bytes,
+            fileOptions: FileOptions(
+              contentType: normalizedMime,
+              upsert: false,
+            ),
+          );
+    }
 
     String? signedUrl;
     try {
@@ -244,7 +259,7 @@ class ReportExtractionRepository {
           await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
     } catch (_) {}
 
-    final fileBase64 = base64Encode(bytes);
+    final fileBase64 = bytes.isNotEmpty ? base64Encode(bytes) : '';
     final trimmedNote = userNote?.trim();
 
     Map<String, dynamic> buildPayload({required bool includeBase64}) => {
@@ -256,10 +271,16 @@ class ReportExtractionRepository {
           if (signedUrl != null && signedUrl.isNotEmpty) 'signed_url': signedUrl,
           if (signedUrl != null && signedUrl.isNotEmpty) 'file_url': signedUrl,
           'mime_type': normalizedMime,
-          'file_size': fileSizeKb,
-          if (includeBase64) 'file_base64': fileBase64,
+          if (fileSizeKb.isNotEmpty) 'file_size': fileSizeKb,
+          if (includeBase64 && fileBase64.isNotEmpty) 'file_base64': fileBase64,
           if (trimmedNote != null && trimmedNote.isNotEmpty)
             'user_note': trimmedNote,
+          if (retryReportId != null && retryReportId.isNotEmpty)
+            'retry_report_id': retryReportId,
+          if (retryExtractionId != null && retryExtractionId.isNotEmpty)
+            'retry_extraction_id': retryExtractionId,
+          if (retryLogId != null && retryLogId.isNotEmpty)
+            'retry_log_id': retryLogId,
           if (clinicId != null && clinicId.isNotEmpty) 'clinic_id': clinicId,
           if (doctorId != null && doctorId.isNotEmpty) 'doctor_id': doctorId,
           if (appointmentId != null && appointmentId.isNotEmpty)
@@ -271,11 +292,13 @@ class ReportExtractionRepository {
     // 2. Call Edge Function careflow-analyze-report (performs Stage 4 atomic link + extraction)
     try {
       late FunctionResponse res;
+      final canInline =
+          fileBase64.isNotEmpty && bytes.lengthInBytes <= 3500000;
       try {
         res = await client.functions.invoke(
           'careflow-analyze-report',
           headers: invokeHeaders,
-          body: buildPayload(includeBase64: bytes.lengthInBytes <= 3500000),
+          body: buildPayload(includeBase64: canInline),
         );
       } catch (firstErr) {
         // Retry without base64 body so Edge Function pulls full-res file from signed_url / Storage
@@ -321,6 +344,12 @@ class ReportExtractionRepository {
               ? Map<String, dynamic>.from(data['extraction'] as Map)
               : Map<String, dynamic>.from(data);
           extraction['persistence'] = persistence;
+          extraction['retryable'] ??= data['retryable'] == true;
+          extraction['storage_path'] ??= data['storage_path'] ?? storagePath;
+          extraction['mime_type'] ??= data['mime_type'] ?? normalizedMime;
+          extraction['file_url'] ??= data['file_url'] ?? signedUrl;
+          extraction['image_url'] ??= data['image_url'] ??
+              (normalizedMime.startsWith('image/') ? signedUrl : null);
           if (data['report'] is Map) {
             extraction['report'] = data['report'];
           }
@@ -344,15 +373,43 @@ class ReportExtractionRepository {
       debugPrint(
         '[ReportExtractionRepository] Edge Function error, verifying direct DB archive: $fnError',
       );
-      // Since Storage upload already succeeded above, persist linked DB rows directly
-      // only if PostgreSQL writes succeed; otherwise rethrow so UI never claims saved.
       final todayStr = DateTime.now().toIso8601String().split('T')[0];
       final fallbackSignedUrl = signedUrl ??
           await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
+      final isImg = normalizedMime.startsWith('image/');
       final summary =
-          '1. **What Your Upload Contains:** "$fileName" ($todayStr) was uploaded to CareFlow.\n'
-          '2. **Reading Status:** Automatic AI reading hit a network or server error ($fnError).\n'
-          '3. **Next Step:** Please check your connection and try uploading once more, or show this file at [Nearest Clinics & Hospitals](clinic:search).';
+          '1. **Document & Lab / Clinic Details:** "$fileName" ($todayStr) was saved safely in CareFlow Storage.\n\n'
+          '2. **Complete Test / Item Breakdown (High, Low & Normal):** The AI reading service is temporarily busy right now, so it could not read your report yet.\n\n'
+          '3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below in a few seconds, or show this file at [Nearest Clinics & Hospitals](clinic:search).';
+
+      if (retryReportId != null &&
+          retryReportId.isNotEmpty &&
+          retryExtractionId != null &&
+          retryExtractionId.isNotEmpty) {
+        return {
+          'id': retryExtractionId,
+          'report_id': retryReportId,
+          'file_name': fileName,
+          'storage_path': storagePath,
+          'mime_type': normalizedMime,
+          'report_date': todayStr,
+          'report_type': 'Medical Document',
+          'plain_summary': summary,
+          'signed_url': fallbackSignedUrl,
+          'file_url': fallbackSignedUrl,
+          'image_url': isImg ? fallbackSignedUrl : null,
+          'retryable': true,
+          'persistence': {
+            'storage_saved': true,
+            'db_saved': true,
+            'report_id': retryReportId,
+            'extraction_id': retryExtractionId,
+            'log_id': retryLogId,
+            'ai_fallback': true,
+            'retryable': true,
+          },
+        };
+      }
 
       final savedReport = await client
           .from('careflow_reports')
@@ -373,7 +430,7 @@ class ReportExtractionRepository {
             'storage_path': storagePath,
             'file_name': cleanFileName,
             'mime_type': normalizedMime,
-            'file_size': fileSizeKb,
+            if (fileSizeKb.isNotEmpty) 'file_size': fileSizeKb,
           })
           .select()
           .single();
@@ -403,13 +460,15 @@ class ReportExtractionRepository {
       final result = Map<String, dynamic>.from(savedExtraction);
       result['signed_url'] = fallbackSignedUrl;
       result['file_url'] = fallbackSignedUrl;
+      result['image_url'] = isImg ? fallbackSignedUrl : null;
+      result['retryable'] = true;
       result['persistence'] = {
         'storage_saved': true,
         'db_saved': true,
         'report_id': savedReport['id'],
         'extraction_id': savedExtraction['id'],
         'ai_fallback': true,
-        'error_detail': fnError.toString(),
+        'retryable': true,
       };
       return result;
     }
