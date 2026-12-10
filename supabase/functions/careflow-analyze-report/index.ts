@@ -1106,6 +1106,14 @@ function buildStructuredPlainSummary(params: {
   ].join("\n\n");
 }
 
+function isThirdPersonReportNote(userNote: string): boolean {
+  const lower = String(userNote ?? "").toLowerCase().trim();
+  if (!lower) return false;
+  return /\b(my\s+(?:sister|brother|mother|mom|mummy|amma|father|dad|papa|wife|husband|spouse|partner|daughter|son|kid|child|baby|niece|nephew|aunt|aunty|uncle|cousin|friend|roommate|colleague|neighbor|neighbour|grandmother|grandma|grandfather|grandpa|gf|bf|girlfriend|boyfriend|relative)|(?:one|a|an|that|this|the|other|another)\s+(?:girl|boy|woman|man|lady|gentleman|person|friend|kid|child|baby)|someone|somebody|for\s+(?:her|him|them))\b/i.test(
+    lower,
+  );
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { status: 200, headers: corsHeaders });
@@ -1157,6 +1165,10 @@ Deno.serve(async (req: Request) => {
     const explicitPatientId = body.patient_id ? String(body.patient_id).trim() : null;
     const patientId = explicitPatientId || user.id;
     const userNote = body.user_note ? String(body.user_note).trim() : "";
+    const personScope = isThirdPersonReportNote(userNote)
+      ? "third_person"
+      : "first_person";
+    const isThirdPerson = personScope === "third_person";
     const retryReportId = body.retry_report_id ? String(body.retry_report_id).trim() : "";
     const retryExtractionId = body.retry_extraction_id ? String(body.retry_extraction_id).trim() : "";
     const retryLogId = body.retry_log_id ? String(body.retry_log_id).trim() : "";
@@ -1631,6 +1643,9 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       file_name: fileName,
       file_url: signedUrl,
       image_url: isImageMime ? signedUrl : null,
+      person_scope: personScope,
+      is_third_person: isThirdPerson,
+      is_timeline_event: !isThirdPerson,
       ...(visionErrors.length > 0 && retryable
         ? { vision_errors: visionErrors.slice(-4) }
         : {}),
@@ -1774,55 +1789,57 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       .update({ extraction_id: savedExtraction.id })
       .eq("id", savedReport.id);
 
-    // Sync detected conditions & HIGH/LOW findings into permanent health memory
+    // Sync detected conditions & HIGH/LOW findings into permanent health memory ONLY for first-person reports
     const memoryEntries = new Map<
       string,
       { category: string; key: string; label: string; severity: string; notes: string }
     >();
-    for (const cond of healthConditions) {
-      const k = cond
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "");
-      if (k) {
-        memoryEntries.set(k, {
-          category: "condition",
-          key: k,
-          label: cond,
-          severity: "",
-          notes: `From ${reportType}${docMeta.lab_name ? ` at ${docMeta.lab_name}` : ""} (${reportDate})`,
-        });
-      }
-    }
-    if (diagnosis && diagnosis.length >= 3) {
-      const k = diagnosis
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "");
-      if (k) {
-        memoryEntries.set(k, {
-          category: "condition",
-          key: k,
-          label: diagnosis,
-          severity: "moderate",
-          notes: `From ${reportType} (${reportDate})`,
-        });
-      }
-    }
-    for (const m of extractedMetrics) {
-      if (m.status === "HIGH" || m.status === "LOW") {
-        const k = `report_${m.name
+    if (!isThirdPerson) {
+      for (const cond of healthConditions) {
+        const k = cond
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "_")
-          .replace(/^_+|_+$/g, "")}`;
-        if (k && k.length > 7) {
+          .replace(/^_+|_+$/g, "");
+        if (k) {
           memoryEntries.set(k, {
-            category: "report_finding",
+            category: "condition",
             key: k,
-            label: `${m.status} ${m.name}: ${m.value}${m.unit ? ` ${m.unit}` : ""}`,
-            severity: "moderate",
-            notes: `${m.normal_range ? `Normal: ${m.normal_range}. ` : ""}${m.simple_meaning || `Recorded on ${reportDate}`}`,
+            label: cond,
+            severity: "",
+            notes: `From ${reportType}${docMeta.lab_name ? ` at ${docMeta.lab_name}` : ""} (${reportDate})`,
           });
+        }
+      }
+      if (diagnosis && diagnosis.length >= 3) {
+        const k = diagnosis
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "");
+        if (k) {
+          memoryEntries.set(k, {
+            category: "condition",
+            key: k,
+            label: diagnosis,
+            severity: "moderate",
+            notes: `From ${reportType} (${reportDate})`,
+          });
+        }
+      }
+      for (const m of extractedMetrics) {
+        if (m.status === "HIGH" || m.status === "LOW") {
+          const k = `report_${m.name
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_+|_+$/g, "")}`;
+          if (k && k.length > 7) {
+            memoryEntries.set(k, {
+              category: "report_finding",
+              key: k,
+              label: `${m.status} ${m.name}: ${m.value}${m.unit ? ` ${m.unit}` : ""}`,
+              severity: "moderate",
+              notes: `${m.normal_range ? `Normal: ${m.normal_range}. ` : ""}${m.simple_meaning || `Recorded on ${reportDate}`}`,
+            });
+          }
         }
       }
     }
@@ -1872,8 +1889,11 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         symptoms: [],
         severity: "",
         triggers: [],
-        meds_mentioned: medicines.map((m) => m.name),
+        meds_mentioned: isThirdPerson ? [] : medicines.map((m) => m.name),
         summary: plainSummary,
+        person_scope: personScope,
+        is_third_person: isThirdPerson,
+        is_timeline_event: !isThirdPerson,
         lab_name: docMeta.lab_name,
         document_meta: docMeta,
         diagnosis,
@@ -1962,6 +1982,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
     return jsonResponse({
       success: true,
       retryable,
+      person_scope: personScope,
       storage_path: storagePath,
       file_name: fileName,
       mime_type: mimeType,

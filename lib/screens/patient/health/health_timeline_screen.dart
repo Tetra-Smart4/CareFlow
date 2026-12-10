@@ -58,7 +58,12 @@ class _HealthTimelineScreenState extends State<HealthTimelineScreen> {
       }
       for (final l in results[2]) {
         final tags = l['structured_tags'];
-        if (tags is Map && tags['is_timeline_event'] == false) continue;
+        if (tags is Map &&
+            (tags['is_timeline_event'] == false ||
+                tags['person_scope'] == 'third_person' ||
+                tags['is_third_person'] == true)) {
+          continue;
+        }
         final rawMsg = (l['raw_message'] ?? '').toString().trim();
         final aiReply = (l['ai_reply'] ?? '').toString().trim();
         if (rawMsg.isEmpty && aiReply.isEmpty) continue;

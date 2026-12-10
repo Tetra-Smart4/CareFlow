@@ -72,14 +72,18 @@ interface CareDiagram {
   tip: string;
 }
 
+type PersonScope = "first_person" | "third_person";
+
 interface HealthMemoryDraft {
   category: string;
   condition_key: string;
   condition_label: string;
   severity: string;
+  notes?: string;
 }
 
 interface UnderstandResult {
+  personScope: PersonScope;
   dateRange: ParsedDateRange;
   medicineHints: string[];
   isMedicineIntent: boolean;
@@ -89,6 +93,10 @@ interface UnderstandResult {
   isImageOrDiagramIntent: boolean;
   isFoodDietIntent: boolean;
   isConditionFollowUpIntent: boolean;
+  isPersonalHealthSummaryIntent: boolean;
+  hasFirstPersonHealthReport: boolean;
+  firstPersonSymptoms: string[];
+  firstPersonVitals: string[];
   extractedHealthMemory: HealthMemoryDraft[];
   durationHint: string | null;
   isDoctorIntent: boolean;
@@ -694,91 +702,270 @@ const COMMON_STOP_WORDS = new Set([
   "feeling",
 ]);
 
-function extractHealthMemoryDrafts(message: string): HealthMemoryDraft[] {
+function detectPersonScope(message: string): PersonScope {
+  const lower = String(message ?? "").toLowerCase().trim();
+  if (!lower) return "first_person";
+
+  const thirdPersonEntityPattern =
+    /\b(my\s+(?:sister|brother|mother|mom|mummy|amma|father|dad|papa|wife|husband|spouse|partner|daughter|son|kid|child|baby|niece|nephew|aunt|aunty|uncle|cousin|friend|roommate|colleague|neighbor|neighbour|grandmother|grandma|grandfather|grandpa|gf|bf|girlfriend|boyfriend|relative|patient)|(?:one|a|an|that|this|the|other|another)\s+(?:girl|boy|woman|man|lady|gentleman|person|friend|kid|child|baby|colleague|student)|(?:elder\s+|younger\s+)?(?:sister|brother|friend|mother|father|wife|husband|daughter|son)\s+(?:got|has|have|had|is|was|having|feels?|felt|suffers?)|someone|somebody|anyone\s+else)\b/i;
+
+  const thirdPersonPronounPattern =
+    /\b(?:he|she|they)\s+(?:got|has|have|had|is|was|are|were|feels?|felt|suffers?|complains?|took|takes|needs?|should)\b|\bfor\s+(?:her|him|them)\b|\b(?:his|her|their)\s+(?:fever|cold|cough|pain|ache|cramp|cramps|period|periods|menstruat\w*|stomach|tummy|headache|bp|blood\s+pressure|sugar|diabetes|thyroid|report|health|symptoms?|rash|bleeding|accident|vomit|vomiting|weakness|dizziness|temperature|medicine|medicines|tablet|tablets|leg|arm|chest|back|throat)\b|\b(?:what|how)\s+(?:should|can|does)\s+(?:she|he|they)\b/i;
+
+  if (
+    thirdPersonEntityPattern.test(lower) ||
+    thirdPersonPronounPattern.test(lower)
+  ) {
+    return "third_person";
+  }
+
+  return "first_person";
+}
+
+function extractFirstPersonHealthSignals(
+  message: string,
+  personScope: PersonScope,
+): {
+  drafts: HealthMemoryDraft[];
+  symptoms: string[];
+  vitals: string[];
+} {
+  if (personScope === "third_person") {
+    return { drafts: [], symptoms: [], vitals: [] };
+  }
+
   const drafts = new Map<string, HealthMemoryDraft>();
+  const symptoms = new Set<string>();
+  const vitals = new Set<string>();
   const lower = message.toLowerCase();
+
+  // Do not treat diagnostic curiosity questions ("do I have diabetes?", "if I have fever") as confirmed self-reports.
+  const isInterrogativeOrHypothetical =
+    /\b(?:do|did|could|would|should|might|can|if)\s+i\s+(?:have|got|get|be\s+having)\b|\bwhat\s+(?:do|did)\s+i\s+(?:have|got|get)\b/i.test(
+      lower,
+    );
 
   const rules: Array<{
     pattern: RegExp;
     category: string;
     key: string;
     label: string;
+    symptomTag?: string;
     severity?: string;
   }> = [
     {
-      pattern: /\b(i have|i've got|i am|suffering from|diagnosed with|having)\s+(?:type\s*[12]\s+)?(diabetes|diabetic|sugar|high blood sugar)\b|\bi am diabetic\b/i,
+      pattern: /\b(i have|i've got|i got|i am|i'm|suffering from|diagnosed with|having)\s+(?:type\s*[12]\s+)?(diabetes|diabetic|sugar|high blood sugar)\b|\bi am diabetic\b/i,
       category: "condition",
       key: "diabetes",
       label: "Diabetes (High Blood Sugar)",
     },
     {
-      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(?:a\s+)?(thyroid|hypothyroid|hyperthyroid|thyroid problem)\b/i,
+      pattern: /\b(i have|i've got|i got|diagnosed with|having|suffering from)\s+(?:a\s+)?(thyroid|hypothyroid|hyperthyroid|thyroid problem)\b/i,
       category: "condition",
       key: "thyroid_disorder",
       label: "Thyroid Disorder",
     },
     {
-      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(high bp|hypertension|high blood pressure|bp problem)\b/i,
+      pattern: /\b(i have|i've got|i got|diagnosed with|having|suffering from)\s+(high bp|hypertension|high blood pressure|bp problem)\b/i,
       category: "condition",
       key: "hypertension",
       label: "High Blood Pressure (Hypertension)",
     },
     {
-      pattern: /\b(i have|i've got|diagnosed with|having|suffering from)\s+(asthma|wheezing)\b/i,
+      pattern: /\b(i have|i've got|i got|diagnosed with|having|suffering from)\s+(asthma|wheezing)\b/i,
       category: "condition",
       key: "asthma",
       label: "Asthma",
     },
     {
-      pattern: /\b(i have|i've got|having|suffering from)\s+(pcos|pcod)\b/i,
+      pattern: /\b(i have|i've got|i got|having|suffering from)\s+(pcos|pcod)\b/i,
       category: "condition",
       key: "pcos",
       label: "PCOS",
     },
     {
-      pattern: /\b(i have|i've got|having|suffering from)\s+(migraine)\b/i,
+      pattern: /\b(i have|i've got|i got|having|suffering from)\s+(migraine)\b/i,
       category: "condition",
       key: "migraine",
       label: "Migraine",
     },
     {
-      pattern: /\b(i have|i've got|having|got|down with)\s+(?:a\s+)?(cold|common cold|runny nose)\b/i,
+      pattern: /\b(i have|i've got|i got|i am having|i'm having|got|down with)\s+(?:a\s+)?(?:bad\s+|mild\s+)?(cold|common cold|runny nose)\b/i,
       category: "symptom",
       key: "recent_cold",
       label: "Common Cold",
+      symptomTag: "Cold",
       severity: "mild",
     },
     {
-      pattern: /\b(i have|i've got|having|got|running)\s+(?:a\s+)?(fever|high temperature|chills)\b/i,
+      pattern: /\b(i have|i've got|i got|i am having|i'm having|running)\s+(?:a\s+)?(?:high\s+|mild\s+)?(fever|high temperature|chills)\b/i,
       category: "symptom",
       key: "recent_fever",
       label: "Fever",
+      symptomTag: "Fever",
       severity: "moderate",
     },
     {
-      pattern: /\b(i have|i've got|having|got)\s+(?:a\s+)?(cough|sore throat)\b/i,
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(?:a\s+)?(cough|sore throat|throat pain)\b/i,
       category: "symptom",
       key: "recent_cough",
       label: "Cough / Sore Throat",
+      symptomTag: "Cough / Sore Throat",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(?:a\s+)?(headache|head pain)\b/i,
+      category: "symptom",
+      key: "recent_headache",
+      label: "Headache",
+      symptomTag: "Headache",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(?:a\s+)?(stomach pain|tummy pain|belly pain|abdomen pain|stomach ache)\b/i,
+      category: "symptom",
+      key: "recent_stomach_pain",
+      label: "Stomach Pain",
+      symptomTag: "Stomach Pain",
+      severity: "moderate",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(acidity|heartburn|gas|indigestion)\b/i,
+      category: "symptom",
+      key: "recent_acidity",
+      label: "Acidity / Indigestion",
+      symptomTag: "Acidity",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(vomiting|nausea|loose motion|diarrhea|diarrhoea)\b/i,
+      category: "symptom",
+      key: "recent_stomach_upset",
+      label: "Vomiting / Loose Motion",
+      symptomTag: "Vomiting / Diarrhea",
+      severity: "moderate",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am feeling|i'm feeling|i feel)\s+(weak|weakness|dizzy|dizziness|tired|fatigue)\b/i,
+      category: "symptom",
+      key: "recent_weakness",
+      label: "Weakness / Dizziness",
+      symptomTag: "Weakness / Dizziness",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(?:a\s+)?(body ache|body pain|back pain|knee pain|joint pain|neck pain)\b/i,
+      category: "symptom",
+      key: "recent_body_pain",
+      label: "Body / Joint Pain",
+      symptomTag: "Body / Joint Pain",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having)\s+(?:a\s+)?(skin rash|rash|itching|hives)\b/i,
+      category: "symptom",
+      key: "recent_skin_rash",
+      label: "Skin Rash / Itching",
+      symptomTag: "Skin Rash",
+      severity: "mild",
+    },
+    {
+      pattern: /\b(i have|i've got|i got|i am having|i'm having|my)\s+(?:my\s+)?(period|periods|period cramps|menstrual cramps)\b/i,
+      category: "symptom",
+      key: "recent_periods",
+      label: "Periods / Menstrual Cramps",
+      symptomTag: "Periods / Menstrual Cramps",
       severity: "mild",
     },
   ];
 
-  for (const r of rules) {
-    if (r.pattern.test(lower)) {
-      drafts.set(r.key, {
-        category: r.category,
-        condition_key: r.key,
-        condition_label: r.label,
-        severity: r.severity || "",
-      });
+  if (!isInterrogativeOrHypothetical) {
+    for (const r of rules) {
+      if (r.pattern.test(lower)) {
+        drafts.set(r.key, {
+          category: r.category,
+          condition_key: r.key,
+          condition_label: r.label,
+          severity: r.severity || "",
+        });
+        if (r.symptomTag) {
+          symptoms.add(r.symptomTag);
+        } else if (r.category === "condition") {
+          symptoms.add(r.label);
+        }
+      }
     }
   }
 
-  const allergyMatch = lower.match(
-    /\ballergic\s+to\s+([a-z0-9][a-z0-9\s-]{1,35})/i,
+  // First-person self-reported vitals (e.g. "my bp is 140/90", "my temp is 101.4", "my sugar is 210", "my spo2 is 97")
+  const bpMatch = lower.match(
+    /\b(?:my\s+)?(?:bp|blood\s+pressure)\s*(?:is|was|:|=)?\s*(\d{2,3}\s*\/\s*\d{2,3})\b/i,
   );
-  if (allergyMatch?.[1]) {
+  if (bpMatch?.[1]) {
+    const bpVal = bpMatch[1].replace(/\s+/g, "");
+    vitals.add(`BP: ${bpVal} mmHg`);
+    symptoms.add(`BP ${bpVal}`);
+    drafts.set("vital_bp", {
+      category: "personal",
+      condition_key: "vital_bp",
+      condition_label: `Blood Pressure ${bpVal} mmHg`,
+      severity: "",
+      notes: "Self-reported BP in CareFlow AI chat",
+    });
+  }
+
+  const tempMatch = lower.match(
+    /\b(?:my\s+)?(?:temp|temperature|fever)\s*(?:is|was|:|=)?\s*(9\d(?:\.\d)?|10\d(?:\.\d)?)\s*(?:°?\s*[fc])?\b/i,
+  );
+  if (tempMatch?.[1]) {
+    const tempVal = tempMatch[1];
+    vitals.add(`Temp: ${tempVal}°F`);
+    symptoms.add(`Fever ${tempVal}°F`);
+    drafts.set("vital_temperature", {
+      category: "personal",
+      condition_key: "vital_temperature",
+      condition_label: `Temperature ${tempVal}°F`,
+      severity: "moderate",
+      notes: "Self-reported temperature in CareFlow AI chat",
+    });
+  }
+
+  const sugarMatch = lower.match(
+    /\b(?:my\s+)?(?:fasting\s+|random\s+|blood\s+)?(?:sugar|glucose)\s*(?:is|was|level\s+is|:|=)?\s*(\d{2,3})\b/i,
+  );
+  if (sugarMatch?.[1]) {
+    const sugarVal = sugarMatch[1];
+    vitals.add(`Blood Sugar: ${sugarVal} mg/dL`);
+    symptoms.add(`Blood Sugar ${sugarVal}`);
+    drafts.set("vital_blood_sugar", {
+      category: "personal",
+      condition_key: "vital_blood_sugar",
+      condition_label: `Blood Sugar ${sugarVal} mg/dL`,
+      severity: Number(sugarVal) >= 180 ? "moderate" : "",
+      notes: "Self-reported blood sugar in CareFlow AI chat",
+    });
+  }
+
+  const spo2Match = lower.match(
+    /\b(?:my\s+)?(?:spo2|oxygen(?:\s+level)?)\s*(?:is|was|:|=)?\s*(\d{2,3})\s*%?\b/i,
+  );
+  if (spo2Match?.[1]) {
+    const spo2Val = spo2Match[1];
+    vitals.add(`SpO2: ${spo2Val}%`);
+    symptoms.add(`SpO2 ${spo2Val}%`);
+    drafts.set("vital_spo2", {
+      category: "personal",
+      condition_key: "vital_spo2",
+      condition_label: `Oxygen SpO2 ${spo2Val}%`,
+      severity: Number(spo2Val) < 94 ? "severe" : "",
+      notes: "Self-reported oxygen reading in CareFlow AI chat",
+    });
+  }
+
+  const allergyMatch = lower.match(
+    /\b(?:i\s+am\s+|i'm\s+)?allergic\s+to\s+([a-z0-9][a-z0-9\s-]{1,35})/i,
+  );
+  if (allergyMatch?.[1] && !/\b(sister|brother|friend|mother|father|she|he|her|him)\b/i.test(lower)) {
     const rawAllergen = allergyMatch[1].split(/[.,;]|and /i)[0].trim();
     const key = normalizeFactKey(`allergy_${rawAllergen}`);
     if (key && rawAllergen.length >= 2) {
@@ -791,7 +978,11 @@ function extractHealthMemoryDrafts(message: string): HealthMemoryDraft[] {
     }
   }
 
-  return Array.from(drafts.values());
+  return {
+    drafts: Array.from(drafts.values()),
+    symptoms: Array.from(symptoms),
+    vitals: Array.from(vitals),
+  };
 }
 
 /**
@@ -817,6 +1008,7 @@ function stage1Understand(params: {
     now,
   } = params;
   const lower = message.toLowerCase();
+  const personScope = detectPersonScope(message);
   const dateRange = parseRequestedDateRange({
     message,
     explicitTargetDate,
@@ -869,9 +1061,17 @@ function stage1Understand(params: {
       lower,
     );
 
+  const isPersonalHealthSummaryIntent =
+    personScope === "first_person" &&
+    !isFoodDietIntent &&
+    /\b(say\s+what\s+about\s+me|tell\s+me\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile|how\s+am\s+i\s+(?:doing|today)?)\b/i.test(
+      lower,
+    );
+
   const isConditionFollowUpIntent =
     !isFoodDietIntent &&
-    /\b(condition|what\s+i\s+got|what\s+do\s+i\s+have|what\s+happened|is\s+it\s+serious|am\s+i\s+okay|am\s+i\s+ok|explain\s+(?:my\s+)?(?:condition|result|situation)|what\s+does\s+(?:this|it)\s+mean)\b/i.test(
+    !isPersonalHealthSummaryIntent &&
+    /\b(condition|what\s+happened|is\s+it\s+serious|am\s+i\s+okay|am\s+i\s+ok|explain\s+(?:my\s+)?(?:condition|result|situation)|what\s+does\s+(?:this|it)\s+mean)\b/i.test(
       lower,
     );
 
@@ -914,20 +1114,33 @@ function stage1Understand(params: {
   const durationHint = durationMatch ? durationMatch[0].trim() : null;
 
   const isCareProcedureIntent =
-    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm|take\s+care)|what\s+(?:should\s+i\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration|diabet|sugar|thyroid|cut|wound|sprain|pain|vomit|diarrhea)\b/i.test(
+    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm|take\s+care)|what\s+(?:should\s+(?:i|she|he|they)\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration|diabet|sugar|thyroid|cut|wound|sprain|pain|vomit|diarrhea)\b/i.test(
       lower,
-    ) && !hasRedFlagTerms;
+    ) &&
+    !hasRedFlagTerms &&
+    !isPersonalHealthSummaryIntent;
 
   const isDoctorIntent =
-    hasRedFlagTerms ||
-    isPregnancyTerminationIntent ||
-    /\b(doctor|clinic|hospital|specialist|book|appointment|near me|nearby|consult|visit a doctor|which doctor|certified)\b/i.test(
-      lower,
-    );
+    !isPersonalHealthSummaryIntent &&
+    (hasRedFlagTerms ||
+      isPregnancyTerminationIntent ||
+      /\b(doctor|clinic|hospital|specialist|book|appointment|near me|nearby|consult|visit a doctor|which doctor|certified)\b/i.test(
+        lower,
+      ));
 
-  const extractedHealthMemory = extractHealthMemoryDrafts(message);
+  const signals = extractFirstPersonHealthSignals(message, personScope);
+  const extractedHealthMemory = signals.drafts;
+  const firstPersonSymptoms = signals.symptoms;
+  const firstPersonVitals = signals.vitals;
+  const hasFirstPersonHealthReport =
+    personScope === "first_person" &&
+    !isPersonalHealthSummaryIntent &&
+    (extractedHealthMemory.length > 0 ||
+      firstPersonSymptoms.length > 0 ||
+      firstPersonVitals.length > 0);
 
   return {
+    personScope,
     dateRange,
     medicineHints,
     isMedicineIntent,
@@ -937,6 +1150,10 @@ function stage1Understand(params: {
     isImageOrDiagramIntent,
     isFoodDietIntent,
     isConditionFollowUpIntent,
+    isPersonalHealthSummaryIntent,
+    hasFirstPersonHealthReport,
+    firstPersonSymptoms,
+    firstPersonVitals,
     extractedHealthMemory,
     durationHint,
     isDoctorIntent,
@@ -1018,14 +1235,24 @@ async function stage2Retrieve(params: {
   understand: UnderstandResult;
 }) {
   const { supabaseClient, patientId, understand } = params;
-  const { dateRange, medicineHints, isMedicineIntent, isDoctorIntent, isCareProcedureIntent, isFoodDietIntent, isConditionFollowUpIntent, hasRedFlagTerms } =
-    understand;
+  const {
+    dateRange,
+    medicineHints,
+    isMedicineIntent,
+    isDoctorIntent,
+    isCareProcedureIntent,
+    isFoodDietIntent,
+    isConditionFollowUpIntent,
+    isPersonalHealthSummaryIntent,
+    hasRedFlagTerms,
+  } = understand;
   const shouldFetchHospitals =
     isDoctorIntent ||
     hasRedFlagTerms ||
     ((isCareProcedureIntent || isMedicineIntent) &&
       !isFoodDietIntent &&
-      !isConditionFollowUpIntent);
+      !isConditionFollowUpIntent &&
+      !isPersonalHealthSummaryIntent);
   const targetQueryDate = dateRange.targetDate;
   const rangeStart = dateRange.startDate;
   const rangeEnd = dateRange.endDate;
@@ -1595,18 +1822,106 @@ async function stage2Retrieve(params: {
     }
   }
 
+  // Enrich consultation rows with doctor_name if only doctor_id is stored
+  let enrichedConsultations = consultationsRes;
+  if (consultationsRes.length > 0) {
+    const consultDocIds = Array.from(
+      new Set(
+        consultationsRes
+          .map((c) => String(c.doctor_id ?? ""))
+          .filter(Boolean),
+      ),
+    );
+    if (consultDocIds.length > 0) {
+      const consultDocProfiles = await safeQueryRows(
+        "profiles(consultation_doctors)",
+        supabaseClient
+          .from("profiles")
+          .select("id, full_name")
+          .in("id", consultDocIds),
+      );
+      const consultDocNameMap = new Map<string, string>();
+      for (const p of consultDocProfiles) {
+        if (p.id && p.full_name) {
+          consultDocNameMap.set(String(p.id), String(p.full_name));
+        }
+      }
+      enrichedConsultations = consultationsRes.map((c) => {
+        const dName = consultDocNameMap.get(String(c.doctor_id ?? ""));
+        return dName && !c.doctor_name ? { ...c, doctor_name: dName } : c;
+      });
+    }
+  }
+
+  const isPersonalTimelineLog = (log: Record<string, unknown>): boolean => {
+    const tags =
+      log.structured_tags && typeof log.structured_tags === "object"
+        ? (log.structured_tags as Record<string, unknown>)
+        : {};
+    if (tags.is_timeline_event === false) return false;
+    if (tags.person_scope === "third_person" || tags.is_third_person === true) {
+      return false;
+    }
+    const rawMsg = String(log.raw_message ?? "").trim();
+    if (!rawMsg) return false;
+    if (detectPersonScope(rawMsg) === "third_person") return false;
+    return true;
+  };
+
+  const firstPersonLogsDesc = recentLogsRes.filter(isPersonalTimelineLog);
+  const firstPersonSymptomLogs = firstPersonLogsDesc.filter((log) => {
+    const tags =
+      log.structured_tags && typeof log.structured_tags === "object"
+        ? (log.structured_tags as Record<string, unknown>)
+        : {};
+    const rawMsg = String(log.raw_message ?? "").trim();
+    if (tags.report_id || tags.extraction_id || /^uploaded\s+/i.test(rawMsg)) {
+      return false;
+    }
+    if (
+      /\b(say\s+what\s+about\s+me|what\s+about\s+me|about\s+me|my\s+overall\s+health|overall\s+health|what\s+did\s+i\s+get|what\s+do\s+i\s+have|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile|my\s+(?:health\s+)?status)\b/i.test(
+        rawMsg,
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  const personalHealthMemory = healthMemoryRes.filter((m) => {
+    const text = `${m.condition_label ?? ""} ${m.notes ?? ""}`;
+    return !/\b(my\s+(?:sister|brother|friend|mother|father)|one\s+girl|a\s+girl|third_person)\b/i.test(
+      text,
+    );
+  });
+
+  const personalReports = mergedReports.filter((r) => {
+    const sd =
+      r.structured_data && typeof r.structured_data === "object"
+        ? (r.structured_data as Record<string, unknown>)
+        : {};
+    const ed =
+      r.extracted_data && typeof r.extracted_data === "object"
+        ? (r.extracted_data as Record<string, unknown>)
+        : {};
+    return sd.person_scope !== "third_person" && ed.person_scope !== "third_person";
+  });
+
   return {
     patientProfile,
     memories: aiMemoryRes,
-    healthMemory: healthMemoryRes,
+    healthMemory: personalHealthMemory,
     conditions: conditionsRes,
     allergies: allergiesRes,
     medicalHistory: medicalHistoryRes,
-    recentLogsDesc: recentLogsRes,
+    recentLogsDesc,
     recentLogsChrono: [...recentLogsRes].reverse(),
-    targetDateLogs: targetDateLogsRes,
-    rangeLogs: rangeLogsRes,
-    consultations: consultationsRes,
+    firstPersonLogsDesc,
+    firstPersonLogsChrono: [...firstPersonLogsDesc].reverse(),
+    firstPersonSymptomLogs,
+    targetDateLogs: targetDateLogsRes.filter(isPersonalTimelineLog),
+    rangeLogs: rangeLogsRes.filter(isPersonalTimelineLog),
+    consultations: enrichedConsultations,
     rangeConsultations: rangeConsultationsRes,
     vitals: vitalsRes,
     prescriptions: prescriptionsRes,
@@ -1616,7 +1931,7 @@ async function stage2Retrieve(params: {
     adherenceLogs: adherenceRes,
     rangeAdherenceLogs: rangeAdherenceRes,
     reportsMeta: reportsMetaRes,
-    reports: mergedReports,
+    reports: personalReports,
     rangeReports: rangeReportExtractionsRes,
     medicineMatches: medicineMatchesRes,
     recommendedDoctors: recommendedDoctors.slice(0, 5),
@@ -1630,22 +1945,39 @@ function buildConversationContents(
   logDate: string,
   effectiveCurrentTime: string,
   message: string,
+  options?: { isPersonalSummary?: boolean },
 ): Array<{ role: string; parts: Array<{ text: string }> }> {
   const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+  const isPersonalSummary = options?.isPersonalSummary === true;
 
   if (Array.isArray(sessionHistory) && sessionHistory.length > 0) {
+    let skipPairedModelTurn = false;
     for (const turn of sessionHistory.slice(-12)) {
       if (!turn || typeof turn !== "object") continue;
       const t = turn as Record<string, unknown>;
       const role = t.role === "model" ? "model" : "user";
       const text = String(t.text ?? "").trim();
       if (!text) continue;
+      if (isPersonalSummary) {
+        if (role === "user" && detectPersonScope(text) === "third_person") {
+          skipPairedModelTurn = true;
+          continue;
+        }
+        if (role === "model" && skipPairedModelTurn) {
+          skipPairedModelTurn = false;
+          continue;
+        }
+      }
+      skipPairedModelTurn = false;
       contents.push({ role, parts: [{ text }] });
     }
   } else {
     for (const log of recentLogsChrono.slice(-10)) {
       const userMsg = String(log.raw_message ?? "").trim();
       const modelReply = String(log.ai_reply ?? "").trim();
+      if (isPersonalSummary && userMsg && detectPersonScope(userMsg) === "third_person") {
+        continue;
+      }
       if (userMsg) {
         contents.push({
           role: "user",
@@ -1744,11 +2076,343 @@ function buildCareDiagramForQuery(message: string): CareDiagram {
   };
 }
 
+function buildPersonalHealthDigest(
+  retrieved: Awaited<ReturnType<typeof stage2Retrieve>>,
+  todayStr: string,
+): {
+  conditionsAndSymptoms: string;
+  labReportsAndNumbers: string;
+  medicinesAndVisits: string;
+  dailyAdvice: string;
+  hasAbnormalReportOrAlert: boolean;
+  digestJson: Record<string, unknown>;
+} {
+  // 1. Saved Conditions, Allergies, Vitals & Recent Verified First-Person Symptoms
+  const conditionLabels: string[] = [];
+  const seenCond = new Set<string>();
+  const addCond = (label: string) => {
+    const clean = label.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seenCond.has(key)) {
+      seenCond.add(key);
+      conditionLabels.push(clean);
+    }
+  };
+
+  for (const c of retrieved.conditions) {
+    if (c.is_active === false) continue;
+    const name = String(c.condition_name ?? "").trim();
+    if (name) {
+      addCond(c.severity ? `${name} (${c.severity})` : name);
+    }
+  }
+  const vitalLabels: string[] = [];
+  const recentSymptomLabels: string[] = [];
+  for (const hm of retrieved.healthMemory) {
+    const cat = String(hm.category ?? "").toLowerCase();
+    const label = String(hm.condition_label ?? "").trim();
+    const cKey = String(hm.condition_key ?? "").toLowerCase();
+    if (!label) continue;
+    if (cat === "report_finding" || cKey.startsWith("report_")) {
+      continue;
+    }
+    if (cKey.startsWith("vital_")) {
+      vitalLabels.push(label);
+    } else if (cat === "symptom" || cKey.startsWith("recent_")) {
+      recentSymptomLabels.push(label);
+    } else if (cat === "allergy") {
+      addCond(`Allergy: ${label}`);
+    } else {
+      addCond(label);
+    }
+  }
+  for (const mem of retrieved.memories) {
+    const fk = String(mem.fact_key ?? "").toLowerCase();
+    const fv = String(mem.fact_value ?? "").trim();
+    const cat = String(mem.category ?? "").toLowerCase();
+    if (!fv || fk.startsWith("report_") || fk.startsWith("vital_")) continue;
+    if (cat === "condition" || cat === "allergy") {
+      addCond(cat === "allergy" ? `Allergy: ${fv}` : fv);
+    }
+  }
+  for (const a of retrieved.allergies) {
+    const allergen = String(a.allergen_name ?? a.allergen ?? a.name ?? "").trim();
+    if (allergen) addCond(`Allergy: ${allergen}`);
+  }
+
+  for (const log of retrieved.firstPersonSymptomLogs.slice(0, 6)) {
+    const tags =
+      log.structured_tags && typeof log.structured_tags === "object"
+        ? (log.structured_tags as Record<string, unknown>)
+        : {};
+    const syms = cleanStringArray(tags.symptoms);
+    const dateTag = String(log.log_date ?? "").trim();
+    const when = dateTag === todayStr ? "today" : dateTag;
+    if (syms.length > 0) {
+      for (const s of syms) {
+        if (!recentSymptomLabels.some((x) => x.toLowerCase() === s.toLowerCase())) {
+          recentSymptomLabels.push(when ? `${s} (${when})` : s);
+        }
+      }
+    } else {
+      const msg = String(log.raw_message ?? "").trim();
+      if (msg && msg.length <= 70) {
+        recentSymptomLabels.push(when ? `${msg} (${when})` : msg);
+      }
+    }
+  }
+
+  const section1Parts: string[] = [];
+  if (conditionLabels.length > 0) {
+    section1Parts.push(`Saved conditions: **${conditionLabels.slice(0, 5).join(", ")}**`);
+  }
+  if (vitalLabels.length > 0) {
+    section1Parts.push(`Latest readings: ${vitalLabels.slice(0, 3).join(", ")}`);
+  }
+  if (recentSymptomLabels.length > 0) {
+    section1Parts.push(`Recent symptoms logged: ${recentSymptomLabels.slice(0, 5).join(", ")}`);
+  }
+  const conditionsAndSymptoms =
+    section1Parts.length > 0
+      ? `${section1Parts.join(". ")}.`
+      : "No saved long-term conditions, allergies, or recent personal symptoms are logged in your CareFlow account yet.";
+
+  // 2. Lab Reports & Key Numbers (careflow_reports + careflow_report_extractions)
+  let abnormalMetricsCount = 0;
+  const abnormalSummaryParts: string[] = [];
+  let labReportsAndNumbers =
+    "No lab reports or scans have been uploaded to your account yet.";
+
+  if (retrieved.reports.length > 0) {
+    const latest = retrieved.reports[0];
+    const extData =
+      latest.extracted_data && typeof latest.extracted_data === "object"
+        ? (latest.extracted_data as Record<string, unknown>)
+        : latest.structured_data && typeof latest.structured_data === "object"
+          ? (latest.structured_data as Record<string, unknown>)
+          : {};
+    const metrics = Array.isArray(latest.extracted_metrics)
+      ? (latest.extracted_metrics as Array<Record<string, unknown>>)
+      : Array.isArray(extData.extracted_metrics)
+        ? (extData.extracted_metrics as Array<Record<string, unknown>>)
+        : [];
+    const abnormal = metrics.filter((m) => {
+      const st = String(m.status ?? m.flag ?? "").toUpperCase();
+      return st === "HIGH" || st === "LOW";
+    });
+    abnormalMetricsCount = abnormal.length;
+
+    const reportType = String(latest.report_type ?? "Lab Report").trim();
+    const labName = String(latest.lab_name ?? "").trim();
+    const reportDate = String(latest.report_date ?? "").trim();
+    const totalReportsNote =
+      retrieved.reports.length > 1
+        ? ` (${retrieved.reports.length} reports saved total)`
+        : "";
+
+    if (metrics.length > 0) {
+      if (abnormal.length > 0) {
+        const items = abnormal.slice(0, 4).map((m) => {
+          const nm = String(m.name ?? "Test").trim();
+          const val = `${m.value ?? ""} ${m.unit ?? ""}`.trim();
+          const st = String(m.status ?? m.flag ?? "").toUpperCase();
+          const range = m.normal_range ? `, normal ${m.normal_range}` : "";
+          abnormalSummaryParts.push(`${nm} ${st.toLowerCase()} (${val})`);
+          return `**${nm}** is **${st}** (${val}${range})`;
+        });
+        const normalCount = metrics.length - abnormal.length;
+        labReportsAndNumbers =
+          `Latest **${reportType}**${labName ? ` from **${labName}**` : ""}${reportDate ? ` (${reportDate})` : ""}: ${items.join("; ")}.${normalCount > 0 ? ` All other ${normalCount} counts are normal.` : ""}${totalReportsNote}`;
+      } else {
+        labReportsAndNumbers =
+          `Latest **${reportType}**${labName ? ` from **${labName}**` : ""}${reportDate ? ` (${reportDate})` : ""}: Good news — all ${metrics.length} checked test values look normal.${totalReportsNote}`;
+      }
+    } else {
+      const diagText = String(latest.diagnosis ?? "").trim();
+      const plainSum = String(latest.plain_summary ?? "").trim();
+      labReportsAndNumbers =
+        `Latest **${reportType}**${labName ? ` from **${labName}**` : ""}${reportDate ? ` (${reportDate})` : ""}: ${diagText || (plainSum ? plainSum.slice(0, 180) : "Saved in your medical records.")}${totalReportsNote}`;
+    }
+  }
+
+  // 3. Active Medicines, Scheduled Doses & Doctor Visits
+  const activeMedStrings: string[] = [];
+  const seenMeds = new Set<string>();
+  const addMedLine = (name: string, dosage: string, timing: string) => {
+    const cleanName = name.trim();
+    if (!cleanName) return;
+    const key = cleanName.toLowerCase();
+    if (seenMeds.has(key)) return;
+    seenMeds.add(key);
+    const extra = [dosage.trim(), timing.trim()].filter(Boolean).join(", ");
+    activeMedStrings.push(
+      `[${cleanName}](medicine:${encodeURIComponent(cleanName)})${extra ? ` (${extra})` : ""}`,
+    );
+  };
+
+  for (const rx of retrieved.prescriptions) {
+    const st = String(rx.status ?? "active").toLowerCase();
+    if (st && st !== "active" && st !== "scheduled") continue;
+    const topName = String(rx.medicine_name ?? "").trim();
+    const topDose = String(rx.dosage ?? "").trim();
+    const topTiming = String(
+      rx.timing_label ?? rx.frequency ?? rx.duration ?? "",
+    ).trim();
+    if (topName) {
+      addMedLine(topName, topDose, topTiming);
+    }
+    if (Array.isArray(rx.medicines)) {
+      for (const item of rx.medicines) {
+        if (!item || typeof item !== "object") continue;
+        const mObj = item as Record<string, unknown>;
+        addMedLine(
+          String(mObj.medicine_name ?? mObj.name ?? ""),
+          String(mObj.dosage ?? ""),
+          String(mObj.timing ?? mObj.frequency ?? mObj.duration ?? ""),
+        );
+      }
+    }
+  }
+
+  let takenDoses = 0;
+  let missedDoses = 0;
+  let pendingDoses = 0;
+  for (const d of retrieved.scheduledDoses) {
+    const st = String(d.status ?? "").toLowerCase();
+    if (st === "taken") takenDoses++;
+    else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
+    else pendingDoses++;
+  }
+  for (const a of retrieved.adherenceLogs) {
+    const st = String(a.status ?? "").toLowerCase();
+    if (retrieved.scheduledDoses.length === 0) {
+      if (st === "taken") takenDoses++;
+      else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
+    }
+  }
+
+  const visitParts: string[] = [];
+  if (retrieved.consultations.length > 0) {
+    const latestVisit = retrieved.consultations[0];
+    const visitDate = String(
+      latestVisit.consultation_date ?? latestVisit.created_at ?? "",
+    ).slice(0, 10);
+    const docRaw = String(latestVisit.doctor_name ?? "").trim();
+    const docLabel = docRaw
+      ? (docRaw.toLowerCase().startsWith("dr.") ? docRaw : `Dr. ${docRaw}`)
+      : "a CareFlow doctor";
+    const diag = String(
+      latestVisit.diagnosis ?? latestVisit.chief_complaint ?? "Consultation",
+    ).trim();
+    visitParts.push(
+      `Last visit with **${docLabel}**${visitDate ? ` (${visitDate})` : ""} for ${diag}`,
+    );
+  }
+  if (retrieved.vitals.length > 0) {
+    const v = retrieved.vitals[0];
+    const vBits = [
+      v.bp ? `BP ${v.bp}` : "",
+      v.temperature ? `Temp ${v.temperature}` : "",
+      v.pulse ? `Pulse ${v.pulse}` : "",
+      v.spo2 ? `SpO2 ${v.spo2}%` : "",
+    ].filter(Boolean);
+    if (vBits.length > 0) visitParts.push(`Clinic vitals: ${vBits.join(", ")}`);
+  }
+
+  const section3Parts: string[] = [];
+  if (activeMedStrings.length > 0) {
+    section3Parts.push(`Active medicines: ${activeMedStrings.slice(0, 6).join(", ")}`);
+  }
+  if (takenDoses > 0 || missedDoses > 0 || pendingDoses > 0) {
+    section3Parts.push(
+      `Dose tracker: ${takenDoses} taken, ${pendingDoses} pending${missedDoses > 0 ? `, ${missedDoses} missed` : ""}`,
+    );
+  }
+  if (visitParts.length > 0) {
+    section3Parts.push(visitParts.join("; "));
+  }
+  const medicinesAndVisits =
+    section3Parts.length > 0
+      ? `${section3Parts.join(". ")}.`
+      : "No active prescribed medicines or doctor consultation visits are saved in your account yet.";
+
+  // 4. Tailored Simple Daily Advice For You
+  const combinedHaystack = [
+    ...conditionLabels,
+    ...recentSymptomLabels,
+    ...abnormalSummaryParts,
+    labReportsAndNumbers,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const tips: string[] = [];
+  if (/platelet.*low|low.*platelet/i.test(combinedHaystack)) {
+    tips.push("Eat fresh papaya, pomegranate, kiwi, and dal soup to help platelets recover smoothly, and avoid painkillers unless a doctor prescribes them.");
+  }
+  if (/hemoglobin.*high|high.*hemoglobin/i.test(combinedHaystack)) {
+    tips.push("Drink 8 to 10 glasses of plain water daily and eat light juicy foods like cucumber and watermelon.");
+  } else if (/hemoglobin.*low|anemia/i.test(combinedHaystack)) {
+    tips.push("Include spinach, beetroot, dates, lentils (dal), and lemon with meals to support red blood cells.");
+  }
+  if (/diabet|sugar|glucose/i.test(combinedHaystack)) {
+    tips.push("Keep meals balanced with green vegetables, dal, and whole wheat roti, and skip sugary drinks and sweets.");
+  }
+  if (/thyroid|tsh/i.test(combinedHaystack)) {
+    tips.push("Take morning thyroid medicine on an empty stomach with water and wait 30–45 minutes before tea or breakfast.");
+  }
+  if (/bp|hypertension|blood pressure/i.test(combinedHaystack)) {
+    tips.push("Keep salt light in home meals, walk 20–30 minutes daily, and monitor your blood pressure calmly.");
+  }
+  if (/cold|cough|fever|throat/i.test(combinedHaystack)) {
+    tips.push("Sip warm water or homemade soup, rest well, and do salt-water gargles if your throat feels sore.");
+  }
+  if (tips.length === 0) {
+    tips.push("Drink clean water throughout the day, eat balanced home-cooked meals with fresh vegetables and fruit, and sleep 7–8 hours.");
+  }
+  if (activeMedStrings.length > 0) {
+    tips.push("Take your scheduled medicines on time using the Medicine Reminders screen.");
+  }
+
+  const hasAbnormalOrAlert =
+    abnormalMetricsCount > 0 || missedDoses > 0 || retrieved.followups.length > 0;
+  if (hasAbnormalOrAlert) {
+    tips.push(
+      "Share your flagged lab numbers with a doctor for a routine checkup at [Nearest Clinics & Hospitals](clinic:search).",
+    );
+  }
+
+  return {
+    conditionsAndSymptoms,
+    labReportsAndNumbers,
+    medicinesAndVisits,
+    dailyAdvice: tips.slice(0, 3).join(" "),
+    hasAbnormalReportOrAlert: hasAbnormalOrAlert,
+    digestJson: {
+      conditions_and_symptoms: conditionsAndSymptoms,
+      lab_reports_and_numbers: labReportsAndNumbers,
+      medicines_and_visits: medicinesAndVisits,
+      daily_advice: tips.slice(0, 3).join(" "),
+      has_abnormal_report_or_alert: hasAbnormalOrAlert,
+      counts: {
+        conditions: conditionLabels.length,
+        recent_first_person_symptoms: recentSymptomLabels.length,
+        reports: retrieved.reports.length,
+        abnormal_metrics: abnormalMetricsCount,
+        active_medicines: activeMedStrings.length,
+        consultations: retrieved.consultations.length,
+      },
+    },
+  };
+}
+
 function buildFallbackResponse(params: {
   message: string;
   logDate: string;
   understand: UnderstandResult;
   retrieved: Awaited<ReturnType<typeof stage2Retrieve>>;
+  digest: ReturnType<typeof buildPersonalHealthDigest>;
 }): {
   mode: string;
   response: string;
@@ -1756,11 +2420,28 @@ function buildFallbackResponse(params: {
   structuredTags: StructuredTags;
   careDiagram?: CareDiagram;
 } {
-  const { message, logDate, understand, retrieved } = params;
+  const { message, logDate, understand, retrieved, digest } = params;
   const lower = message.toLowerCase().trim();
-  const { dateRange, hasRedFlagTerms } = understand;
-  const isDiabetic = hasKnownCondition(retrieved, /\b(diabet|sugar|glucose)\b/);
-  const hasThyroid = hasKnownCondition(retrieved, /\b(thyroid|tsh|hypothyroid|hyperthyroid)\b/);
+  const { dateRange, hasRedFlagTerms, personScope } = understand;
+  const isThirdPerson = personScope === "third_person";
+  const isDiabetic =
+    !isThirdPerson && hasKnownCondition(retrieved, /\b(diabet|sugar|glucose)\b/);
+  const hasThyroid =
+    !isThirdPerson &&
+    hasKnownCondition(retrieved, /\b(thyroid|tsh|hypothyroid|hyperthyroid)\b/);
+
+  if (understand.isPersonalHealthSummaryIntent) {
+    return {
+      mode: "history_recall",
+      response:
+        `1. **Your Saved Conditions & Recent Symptoms:** ${digest.conditionsAndSymptoms}\n\n` +
+        `2. **Your Lab Reports & Key Numbers:** ${digest.labReportsAndNumbers}\n\n` +
+        `3. **Your Active Medicines & Doctor Visits:** ${digest.medicinesAndVisits}\n\n` +
+        `4. **Simple Daily Advice For You:** ${digest.dailyAdvice}`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+    };
+  }
 
   if (understand.isImageOrDiagramIntent) {
     const diagram = buildCareDiagramForQuery(message);
@@ -1827,19 +2508,21 @@ function buildFallbackResponse(params: {
       ? `Nearest Hospital: **${nearest.name}**${nearest.city ? `, ${nearest.city}` : ""}${phonePart}. Use the Call buttons above or tap [Nearest Clinics & Hospitals](clinic:search).`
       : "Use the **Call 108** / **Call 112** buttons above or tap [Nearest Clinics & Hospitals](clinic:search).";
     return {
-      mode: "health_update",
+      mode: isThirdPerson ? "care_procedure" : "health_update",
       response:
         `1. **What To Do First:** This sounds like an emergency—call an ambulance (**108** or **112**) right now.\n` +
         `2. **Simple First Aid Steps:**\n${steps.join("\n")}\n` +
         `3. **Nearest Hospitals & Direct Contact:** ${clinicTip}`,
-      shouldLogToTimeline: true,
-      structuredTags: {
-        symptoms: [message.slice(0, 80)],
-        severity: "severe",
-        triggers: [],
-        meds_mentioned: [],
-        summary: `Emergency help requested: ${message.slice(0, 120)}`,
-      },
+      shouldLogToTimeline: !isThirdPerson,
+      structuredTags: isThirdPerson
+        ? emptyStructuredTags()
+        : {
+            symptoms: [message.slice(0, 80)],
+            severity: "severe",
+            triggers: [],
+            meds_mentioned: [],
+            summary: `Emergency help requested: ${message.slice(0, 120)}`,
+          },
     };
   }
 
@@ -1859,7 +2542,7 @@ function buildFallbackResponse(params: {
         `1. **What It Is Used For:** ${medLink} (${med.generic_name} ${med.strength}) — ${med.overview}${uses ? ` Common uses: ${uses}.` : ""}\n` +
         `2. **How to Take Safely:** ${precautions || "Follow exact doctor dosing and meal timing; do not exceed recommended daily dose."}\n` +
         `3. **Common Side Effects:** ${sideEffects || "Mild stomach upset or drowsiness can happen in some people."}\n` +
-        `4. **Clinic Checkup:** Check your allergies${isDiabetic ? " and sugar control" : ""}; tap ${medLink} to view nearest clinics or pharmacies.`,
+        `4. **Clinic Checkup:** Check any known allergies${isDiabetic ? " and sugar control" : ""}; tap ${medLink} to view nearest clinics or pharmacies.`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1872,9 +2555,11 @@ function buildFallbackResponse(params: {
     !understand.isConditionFollowUpIntent &&
     !/\b(report|consultation|last\s+visit|missed|skipped|allerg)\b/.test(lower)
   ) {
-    const allergyNotes = retrieved.allergies
-      .map((a) => String(a.allergen ?? a.name ?? "").trim())
-      .filter(Boolean);
+    const allergyNotes = isThirdPerson
+      ? []
+      : retrieved.allergies
+          .map((a) => String(a.allergen ?? a.name ?? "").trim())
+          .filter(Boolean);
     const safetySuffix = allergyNotes.length > 0
       ? ` Stay away from ${allergyNotes.join(", ")} (your saved allergy).`
       : "";
@@ -1889,159 +2574,270 @@ function buildFallbackResponse(params: {
       ? `${topClinic.name}${topClinic.city ? ` (${topClinic.city})` : ""}${topClinic.phone ? ` — Call: ${topClinic.phone}` : ""}. Tap [Nearest Clinics & Hospitals](clinic:search) to call or get directions.`
       : "Tap [Nearest Clinics & Hospitals](clinic:search) to call a nearby clinic or check directions.";
 
-    if (/\b(period|periods|menstruat|cramp|cramps|mensuration|pms|sanitary|pad)\b/.test(lower)) {
+    const buildPersonalTags = (
+      syms: string[],
+      severity: string,
+      summary: string,
+    ): { log: boolean; mode: string; tags: StructuredTags } => {
+      if (isThirdPerson) {
+        return {
+          log: false,
+          mode: "care_procedure",
+          tags: emptyStructuredTags(),
+        };
+      }
+      const isSelfReported =
+        understand.hasFirstPersonHealthReport ||
+        /\b(i have|i've got|i got|i am having|i'm having|running)\b/.test(lower);
+      if (!isSelfReported) {
+        return {
+          log: false,
+          mode: "care_procedure",
+          tags: emptyStructuredTags(),
+        };
+      }
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Having your period can bring tummy cramps, back ache, or tired feelings—this is common and manageable at home.${diabetesNote}\n` +
-          `2. **Simple Care & Comfort Steps:**\n- Use a clean sanitary pad or cup and change it every **4 to 6 hours** to stay fresh and prevent infection.\n- Place a **warm water bag** or warm towel gently on your lower tummy for 15 minutes to ease cramps.\n- Drink warm water or ginger tea, eat iron-rich home foods like **dates, jaggery, spinach, and dal**, and rest well.${safetySuffix}\n` +
-          `3. **When To Ask a Doctor:** Visit a clinic at [Nearest Clinics & Hospitals](clinic:Gynecology) only if bleeding is very heavy (soaking a pad every hour), makes you feel faint, or pain feels unbearable.`,
-        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
-        structuredTags: /\b(i have|got|having)\b/.test(lower)
-          ? {
-              symptoms: ["Periods / Menstrual Cramps"],
-              severity: "mild",
-              triggers: [],
-              meds_mentioned: [],
-              summary: "Patient asked for period comfort care",
-            }
-          : emptyStructuredTags(),
+        log: true,
+        mode: "health_update",
+        tags: {
+          symptoms:
+            understand.firstPersonSymptoms.length > 0
+              ? understand.firstPersonSymptoms
+              : syms,
+          severity,
+          triggers: [],
+          meds_mentioned: [],
+          summary,
+        },
+      };
+    };
+
+    if (/\b(period|periods|menstruat|cramp|cramps|mensuration|pms|sanitary|pad)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Periods / Menstrual Cramps"],
+        "mild",
+        "Logged period symptoms and care",
+      );
+      return {
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Period cramps, lower tummy pain, or tired feelings are very common—keep her comfortable and calm at home.\n` +
+            `2. **Simple Care & Comfort Steps:**\n- Make sure she uses a clean sanitary pad or cup and changes it every **4 to 6 hours**.\n- Place a **warm water bag** gently on her lower tummy for 15 minutes to ease cramps.\n- Give warm water, ginger tea, and iron-rich home foods like **dates, jaggery, spinach, and dal**, and let her rest well.\n` +
+            `3. **When To Ask a Doctor:** Visit a clinic at [Nearest Clinics & Hospitals](clinic:Gynecology) if bleeding is very heavy (soaking a pad every hour), she feels faint, or pain is unbearable.`
+          : `1. **What To Do First:** Having your period can bring tummy cramps, back ache, or tired feelings—this is common and manageable at home.${diabetesNote}\n` +
+            `2. **Simple Care & Comfort Steps:**\n- Use a clean sanitary pad or cup and change it every **4 to 6 hours** to stay fresh and prevent infection.\n- Place a **warm water bag** or warm towel gently on your lower tummy for 15 minutes to ease cramps.\n- Drink warm water or ginger tea, eat iron-rich home foods like **dates, jaggery, spinach, and dal**, and rest well.${safetySuffix}\n` +
+            `3. **When To Ask a Doctor:** Visit a clinic at [Nearest Clinics & Hospitals](clinic:Gynecology) only if bleeding is very heavy (soaking a pad every hour), makes you feel faint, or pain feels unbearable.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(cold|cough|sore throat|runny nose|congestion)\b/.test(lower)) {
+      const meta = buildPersonalTags(["Cold"], "mild", "Logged cold symptoms");
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** You likely have a mild cold or throat infection. Rest well and keep your throat warm and wet.${diabetesNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Sip warm water or clear soup often.\n- Gargle with warm salt water 2 or 3 times a day.\n- Breathe warm steam to open a blocked nose.\n- Ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.${safetySuffix}\n` +
-          `3. **Simple Next Step:** Rest at home and contact ${hospitalContactText} if fever or breathing trouble starts.`,
-        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
-        structuredTags: /\b(i have|got|having)\b/.test(lower)
-          ? {
-              symptoms: ["Cold"],
-              severity: "mild",
-              triggers: [],
-              meds_mentioned: [],
-              summary: "Patient reported cold symptoms",
-            }
-          : emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** This sounds like a mild cold or throat infection—help them rest and stay warm.\n` +
+            `2. **Simple First Aid Steps:**\n- Offer warm water or clear homemade soup in small sips.\n- Warm salt-water gargles 2 or 3 times a day help soothe a sore throat.\n- Warm steam can help open a blocked nose.\n- Ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) before giving medicines.\n` +
+            `3. **Simple Next Step:** Let them rest at home and contact ${hospitalContactText} if high fever or trouble breathing starts.`
+          : `1. **What To Do First:** You likely have a mild cold or throat infection. Rest well and keep your throat warm and wet.${diabetesNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Sip warm water or clear soup often.\n- Gargle with warm salt water 2 or 3 times a day.\n- Breathe warm steam to open a blocked nose.\n- Ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.${safetySuffix}\n` +
+            `3. **Simple Next Step:** Rest at home and contact ${hospitalContactText} if fever or breathing trouble starts.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(fever|temperature|chills)\b/.test(lower)) {
+      const meta = buildPersonalTags(["Fever"], "moderate", "Logged fever symptoms");
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Rest in a cool room and drink plenty of water so your body does not dry out.${diabetesNote}${thyroidNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Place a cool wet cloth on your forehead.\n- Drink clean water or sugar-free [ORS](medicine:ORS) in small sips.\n- Ask a doctor or chemist about [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) if you have no allergies.\n- Do not wear heavy blankets.${safetySuffix}\n` +
-          `3. **Simple Next Step:** Visit a clinic if fever lasts over 2 days. Closest option: ${hospitalContactText}`,
-        shouldLogToTimeline: /\b(i have|got|having|running)\b/.test(lower),
-        structuredTags: /\b(i have|got|having|running)\b/.test(lower)
-          ? {
-              symptoms: ["Fever"],
-              severity: "moderate",
-              triggers: [],
-              meds_mentioned: [],
-              summary: "Patient reported fever symptoms",
-            }
-          : emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Help them rest in a cool, airy room and sip clean water often so they do not dry out.\n` +
+            `2. **Simple First Aid Steps:**\n- Place a cool damp cloth on the forehead.\n- Give small sips of clean water or [ORS](medicine:ORS).\n- Ask a clinic doctor or pharmacist about safe weight/age dosing of [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol).\n- Keep clothes light—do not cover with heavy blankets.\n` +
+            `3. **Simple Next Step:** See a doctor if fever lasts over 2 days. Closest option: ${hospitalContactText}`
+          : `1. **What To Do First:** Rest in a cool room and drink plenty of water so your body does not dry out.${diabetesNote}${thyroidNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Place a cool wet cloth on your forehead.\n- Drink clean water or sugar-free [ORS](medicine:ORS) in small sips.\n- Ask a doctor or chemist about [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) if you have no allergies.\n- Do not wear heavy blankets.${safetySuffix}\n` +
+            `3. **Simple Next Step:** Visit a clinic if fever lasts over 2 days. Closest option: ${hospitalContactText}`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(headache|head pain|migraine)\b/.test(lower)) {
+      const meta = buildPersonalTags(["Headache"], "mild", "Logged headache symptoms");
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Sit or lie down in a quiet, dim room and drink a full glass of plain water—many headaches happen when the body is tired or dry.${diabetesNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Place a cool damp cloth across your forehead and rest your eyes.\n- Eat a light snack or meal if you have been hungry for hours.\n- Avoid bright phone screens and loud noise for 30 minutes.${safetySuffix}\n` +
-          `3. **Simple Next Step:** Ask a doctor about safe relief like [Paracetamol](medicine:Paracetamol) or visit [Nearest Clinics & Hospitals](clinic:search) if headache is sudden, severe, or comes with blurred vision.`,
-        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Have them sit or lie down in a quiet, dim room and drink a full glass of plain water.\n` +
+            `2. **Simple First Aid Steps:**\n- Place a cool damp cloth across the forehead and rest their eyes.\n- Offer a light meal or snack if they skipped food.\n- Keep away from bright phone screens and loud noise for 30 minutes.\n` +
+            `3. **Simple Next Step:** Ask a doctor about safe relief like [Paracetamol](medicine:Paracetamol) or visit [Nearest Clinics & Hospitals](clinic:search) if headache is severe or comes with blurred vision.`
+          : `1. **What To Do First:** Sit or lie down in a quiet, dim room and drink a full glass of plain water—many headaches happen when the body is tired or dry.${diabetesNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Place a cool damp cloth across your forehead and rest your eyes.\n- Eat a light snack or meal if you have been hungry for hours.\n- Avoid bright phone screens and loud noise for 30 minutes.${safetySuffix}\n` +
+            `3. **Simple Next Step:** Ask a doctor about safe relief like [Paracetamol](medicine:Paracetamol) or visit [Nearest Clinics & Hospitals](clinic:search) if headache is sudden, severe, or comes with blurred vision.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(vomit|vomiting|nausea|loose motion|diarrhea|diarrhoea)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Vomiting / Diarrhea"],
+        "moderate",
+        "Logged vomiting / loose motion symptoms",
+      );
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Keeping water and salts inside your body is the top priority right now.${diabetesNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Take small, slow sips of [ORS](medicine:ORS) or coconut water every few minutes instead of big gulps.\n- Eat very soft, plain food when hungry: dal khichdi, curd rice, banana, or toast.\n- Skip milk, spicy food, street food, and fried snacks today.${safetySuffix}\n` +
-          `3. **When To See a Doctor:** Go to [Nearest Clinics & Hospitals](clinic:search) if vomiting lasts over 24 hours or you feel very dizzy.`,
-        shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Keeping water and body salts steady is the most important step right now.\n` +
+            `2. **Simple First Aid Steps:**\n- Give small, slow sips of [ORS](medicine:ORS) or coconut water every few minutes.\n- Offer soft plain home food later: dal khichdi, curd rice, banana, or toast.\n- Skip milk, spicy food, street food, and fried snacks today.\n` +
+            `3. **When To See a Doctor:** Go to [Nearest Clinics & Hospitals](clinic:search) if vomiting lasts over 24 hours or they feel dizzy.`
+          : `1. **What To Do First:** Keeping water and salts inside your body is the top priority right now.${diabetesNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Take small, slow sips of [ORS](medicine:ORS) or coconut water every few minutes instead of big gulps.\n- Eat very soft, plain food when hungry: dal khichdi, curd rice, banana, or toast.\n- Skip milk, spicy food, street food, and fried snacks today.${safetySuffix}\n` +
+            `3. **When To See a Doctor:** Go to [Nearest Clinics & Hospitals](clinic:search) if vomiting lasts over 24 hours or you feel very dizzy.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(weakness|weak|tired|fatigue|dizzy|dizziness|low energy)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Weakness / Dizziness"],
+        "mild",
+        "Logged weakness / dizziness symptoms",
+      );
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Sit down safely, drink clean water, and eat a nourishing home-cooked meal—feeling weak often happens from dehydration, low iron, or skipped meals.${diabetesNote}${thyroidNote}\n` +
-          `2. **Simple Care Steps:**\n- Drink water, buttermilk, or fresh coconut water slowly.\n- Eat healthy strength foods like dal, eggs or paneer, greens, banana, and dates.\n- Sleep well tonight and avoid heavy lifting today.${safetySuffix}\n` +
-          `3. **Simple Next Step:** If dizziness or weakness keeps coming back, get a simple blood check via [Nearest Clinics & Hospitals](clinic:search).`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Have them sit down safely, drink clean water, and eat a warm home-cooked meal.\n` +
+            `2. **Simple Care Steps:**\n- Offer plain water, buttermilk, or fresh coconut water slowly.\n- Give strength foods like dal, eggs or paneer, greens, banana, and dates.\n- Let them rest well today.\n` +
+            `3. **Simple Next Step:** If dizziness keeps returning, arrange a blood test checkup at [Nearest Clinics & Hospitals](clinic:search).`
+          : `1. **What To Do First:** Sit down safely, drink clean water, and eat a nourishing home-cooked meal—feeling weak often happens from dehydration, low iron, or skipped meals.${diabetesNote}${thyroidNote}\n` +
+            `2. **Simple Care Steps:**\n- Drink water, buttermilk, or fresh coconut water slowly.\n- Eat healthy strength foods like dal, eggs or paneer, greens, banana, and dates.\n- Sleep well tonight and avoid heavy lifting today.${safetySuffix}\n` +
+            `3. **Simple Next Step:** If dizziness or weakness keeps coming back, get a simple blood check via [Nearest Clinics & Hospitals](clinic:search).`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(rash|itch|itching|allergy|hives|skin|redness|pimple|boil)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Skin Rash"],
+        "mild",
+        "Logged skin rash / itching symptoms",
+      );
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Wash the skin gently with cool clean water and stop any new soap, lotion, or cream.${diabetesNote}\n` +
-          `2. **Simple Care Steps:**\n- Pat dry softly with a clean cotton towel and wear loose cotton clothes.\n- Avoid scratching so the skin does not get infected.\n- Ask a clinic or chemist about mild soothing relief like [Cetirizine](medicine:Cetirizine) if itching keeps bothering you.${safetySuffix}\n` +
-          `3. **Simple Next Step:** See a clinic doctor at [Nearest Clinics & Hospitals](clinic:Dermatology) if the rash spreads fast or blisters form.`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Wash the skin gently with cool clean water and stop any new soap, lotion, or cream.\n` +
+            `2. **Simple Care Steps:**\n- Pat dry softly with a clean cotton towel and wear loose cotton clothes.\n- Avoid scratching so the skin does not get infected.\n- Ask a clinic doctor about mild soothing relief like [Cetirizine](medicine:Cetirizine).\n` +
+            `3. **Simple Next Step:** Visit a skin doctor at [Nearest Clinics & Hospitals](clinic:Dermatology) if the rash spreads fast or blisters form.`
+          : `1. **What To Do First:** Wash the skin gently with cool clean water and stop any new soap, lotion, or cream.${diabetesNote}\n` +
+            `2. **Simple Care Steps:**\n- Pat dry softly with a clean cotton towel and wear loose cotton clothes.\n- Avoid scratching so the skin does not get infected.\n- Ask a clinic or chemist about mild soothing relief like [Cetirizine](medicine:Cetirizine) if itching keeps bothering you.${safetySuffix}\n` +
+            `3. **Simple Next Step:** See a clinic doctor at [Nearest Clinics & Hospitals](clinic:Dermatology) if the rash spreads fast or blisters form.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(back pain|knee pain|joint pain|body ache|muscle pain|neck pain|sprain|pain)\b/.test(lower) && !/\b(stomach|tummy|belly|abdomen|chest)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Body / Joint Pain"],
+        "mild",
+        "Logged body / joint pain",
+      );
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Rest the sore area and avoid heavy bending or lifting today.${diabetesNote}\n` +
-          `2. **Simple Care Steps:**\n- Apply an ice pack wrapped in cloth if swollen (new injury), or a warm towel if muscles just feel stiff.\n- Drink water and keep comfortable posture while sitting.\n- Gentle walking or mild stretching helps once sharp pain calms down.${safetySuffix}\n` +
-          `3. **Simple Next Step:** Visit [Nearest Clinics & Hospitals](clinic:Orthopedics) if swelling, numbness, or pain lasts over 3 days.`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Have them rest the sore area and avoid heavy bending or lifting today.\n` +
+            `2. **Simple Care Steps:**\n- Use a cloth-wrapped ice pack if newly swollen, or a warm towel if muscles feel stiff.\n- Encourage water and comfortable sitting posture.\n- Gentle walking helps once sharp pain calms down.\n` +
+            `3. **Simple Next Step:** Visit [Nearest Clinics & Hospitals](clinic:Orthopedics) if swelling, numbness, or pain lasts over 3 days.`
+          : `1. **What To Do First:** Rest the sore area and avoid heavy bending or lifting today.${diabetesNote}\n` +
+            `2. **Simple Care Steps:**\n- Apply an ice pack wrapped in cloth if swollen (new injury), or a warm towel if muscles just feel stiff.\n- Drink water and keep comfortable posture while sitting.\n- Gentle walking or mild stretching helps once sharp pain calms down.${safetySuffix}\n` +
+            `3. **Simple Next Step:** Visit [Nearest Clinics & Hospitals](clinic:Orthopedics) if swelling, numbness, or pain lasts over 3 days.`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
-    if (/\b(diabet|sugar|thyroid)\b/.test(lower)) {
+    if (
+      understand.firstPersonVitals.length > 0 &&
+      !isThirdPerson
+    ) {
+      const meta = buildPersonalTags(
+        understand.firstPersonSymptoms,
+        "mild",
+        `Logged personal reading: ${understand.firstPersonVitals.join(", ")}`,
+      );
       return {
-        mode: "care_procedure",
+        mode: "health_update",
         response:
-          `1. **What To Do First:** I saved your ${/\bthyroid\b/.test(lower) ? "thyroid" : "diabetes / blood sugar"} info in your CareFlow profile so every reply stays safe for you.\n` +
-          `2. **Simple Care Steps:** Take your daily tablets on time, eat regular home meals with vegetables, and drink plain water.\n` +
-          `3. **Simple Next Step:** For checkups, contact ${hospitalContactText}`,
-        shouldLogToTimeline: /\b(i have|i am|diagnosed)\b/.test(lower),
-        structuredTags: emptyStructuredTags(),
+          `1. **Reading Noted:** I saved your reading (**${understand.firstPersonVitals.join(", ")}**) into your CareFlow health profile.\n` +
+          `2. **Simple Daily Care Steps:**\n- Sit calmly for 5 minutes and drink a glass of plain water.\n- Keep eating balanced home-cooked meals and take your prescribed daily medicines on time.${safetySuffix}\n` +
+          `3. **Simple Next Step:** Track your next reading later today and show these numbers to your doctor at [Nearest Clinics & Hospitals](clinic:search) if readings stay high or make you feel dizzy.`,
+        shouldLogToTimeline: true,
+        structuredTags: meta.tags,
+      };
+    }
+
+    if (/\b(diabet|sugar|thyroid|bp|blood pressure|hypertension)\b/.test(lower)) {
+      const topicLabel = /\bthyroid\b/.test(lower)
+        ? "thyroid"
+        : /\b(bp|blood pressure|hypertension)\b/.test(lower)
+          ? "blood pressure"
+          : "diabetes / blood sugar";
+      const meta = buildPersonalTags(
+        [topicLabel === "thyroid" ? "Thyroid" : topicLabel === "blood pressure" ? "Blood Pressure" : "Diabetes / Blood Sugar"],
+        "mild",
+        `Saved ${topicLabel} update`,
+      );
+      return {
+        mode: isThirdPerson ? "general_question" : meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** For ${topicLabel} care, taking prescribed tablets on time and eating steady home meals makes the biggest daily difference.\n` +
+            `2. **Simple Care Steps:** Serve balanced meals with green vegetables, dal, and whole grains, drink plain water, and avoid skipped meals or extra sugar/salt.\n` +
+            `3. **Simple Next Step:** For checkups or dose changes, contact ${hospitalContactText}`
+          : `1. **What To Do First:** I saved your ${topicLabel} info in your CareFlow profile so every reply stays safe for you.\n` +
+            `2. **Simple Care Steps:** Take your daily tablets on time, eat regular home meals with vegetables, and drink plain water.\n` +
+            `3. **Simple Next Step:** For checkups, contact ${hospitalContactText}`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (/\b(acidity|heartburn|gas|indigestion|stomach|tummy|belly|abdomen)\b/.test(lower)) {
+      const meta = buildPersonalTags(
+        ["Stomach / Acidity"],
+        "mild",
+        "Logged stomach / acidity symptoms",
+      );
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Sit up straight and sip warm or plain water slowly to calm your stomach.${diabetesNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Eat light plain food like rice, banana, curd, or toast.\n- Stay upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.${safetySuffix}\n- Ask a clinic doctor about [Pantoprazole](medicine:Pantoprazole) if burning continues.\n` +
-          `3. **Simple Next Step:** If stomach pain becomes sharp or comes with fever, visit ${hospitalContactText}`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Have them sit up straight and sip warm or plain water slowly to calm the stomach.\n` +
+            `2. **Simple First Aid Steps:**\n- Give light plain food like rice, banana, curd, or toast.\n- Keep them sitting upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.\n- Ask a doctor about [Pantoprazole](medicine:Pantoprazole) if burning continues.\n` +
+            `3. **Simple Next Step:** If stomach pain becomes sharp or comes with fever, visit ${hospitalContactText}`
+          : `1. **What To Do First:** Sit up straight and sip warm or plain water slowly to calm your stomach.${diabetesNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Eat light plain food like rice, banana, curd, or toast.\n- Stay upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.${safetySuffix}\n- Ask a clinic doctor about [Pantoprazole](medicine:Pantoprazole) if burning continues.\n` +
+            `3. **Simple Next Step:** If stomach pain becomes sharp or comes with fever, visit ${hospitalContactText}`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
 
     if (understand.isCareProcedureIntent) {
+      const meta = buildPersonalTags([], "mild", "Logged personal health care update");
       return {
-        mode: "care_procedure",
-        response:
-          `1. **What To Do First:** Slow down, rest today, and keep your body hydrated with clean water.${diabetesNote}\n` +
-          `2. **Simple First Aid Steps:**\n- Rest in a comfortable place.\n- Eat simple home-cooked food.\n- Keep away from anything that gives you allergies.${safetySuffix}\n` +
-          `3. **Simple Next Step:** See a doctor if pain or sickness gets worse: ${hospitalContactText}`,
-        shouldLogToTimeline: false,
-        structuredTags: emptyStructuredTags(),
+        mode: meta.mode,
+        response: isThirdPerson
+          ? `1. **What To Do First:** Help them slow down, rest today, and keep sipping clean water.\n` +
+            `2. **Simple First Aid Steps:**\n- Rest in a calm, comfortable room.\n- Offer simple light home-cooked food.\n- Watch if fever, strong pain, or dizziness starts.\n` +
+            `3. **Simple Next Step:** See a doctor if discomfort gets worse: ${hospitalContactText}`
+          : `1. **What To Do First:** Slow down, rest today, and keep your body hydrated with clean water.${diabetesNote}\n` +
+            `2. **Simple First Aid Steps:**\n- Rest in a comfortable place.\n- Eat simple home-cooked food.\n- Keep away from anything that gives you allergies.${safetySuffix}\n` +
+            `3. **Simple Next Step:** See a doctor if pain or sickness gets worse: ${hospitalContactText}`,
+        shouldLogToTimeline: meta.log,
+        structuredTags: meta.tags,
       };
     }
   }
@@ -2553,6 +3349,7 @@ Deno.serve(async (req: Request) => {
       patientId,
       understand,
     });
+    const personalDigest = buildPersonalHealthDigest(retrieved, todayStr);
 
     // STAGE 3: RESPOND
     const systemPrompt = `You are CareFlow AI, a calm, clear health assistant connected to the patient's verified SQL health records.
@@ -2561,6 +3358,20 @@ PIPELINE CONTRACT (UNDERSTAND -> RETRIEVE -> RESPOND -> UPDATE & SAVE):
 - Current Date: ${todayStr}
 - Current Timestamp: ${effectiveCurrentTime}
 - Active Date Filter: ${understand.dateRange.label || explicitTargetDate || "None"}
+- Detected Person Scope: ${understand.personScope}
+- Personal Health Summary Intent: ${understand.isPersonalHealthSummaryIntent}
+
+FIRST-PERSON-ONLY MEMORY & TIMELINE RULE (CRITICAL):
+- When Detected Person Scope is "third_person" (asking about sister, brother, friend, mother, father, one girl, a girl, someone, he/she, for her/him):
+  * Answer kindly and helpfully in plain 5th-grade language for that other person.
+  * You MUST set "log_to_timeline": false, "symptoms": [], "triggers": [], "mentioned_medications": [], "memory_updates": []!
+  * NEVER save anything about another person into the signed-in patient's health memory or symptom timeline.
+  * Do NOT apply the signed-in user's own conditions/allergies to the third person unless requested.
+- When Detected Person Scope is "first_person" and the user shares personal symptoms, chronic conditions, allergies, or vitals:
+  * Extract them cleanly into "symptoms" and "memory_updates" and set "log_to_timeline": true with "mode": "health_update".
+
+VERIFIED PERSONAL HEALTH DIGEST (VERIFIED FIRST-PERSON DATABASE RECORDS ONLY):
+${JSON.stringify(personalDigest.digestJson)}
 
 LAYER 1 (IDENTITY & PERMANENT HEALTH MEMORY):
 - Profile: ${JSON.stringify(retrieved.patientProfile)}
@@ -2570,8 +3381,8 @@ LAYER 1 (IDENTITY & PERMANENT HEALTH MEMORY):
 - Patient Allergies: ${JSON.stringify(retrieved.allergies)}
 - Medical History Questionnaire: ${JSON.stringify(retrieved.medicalHistory)}
 
-LAYER 2 (TIMELINE & CLINICAL RECORDS):
-- Recent Daily Logs: ${JSON.stringify(retrieved.recentLogsChrono)}
+LAYER 2 (TIMELINE & CLINICAL RECORDS - VERIFIED FIRST-PERSON ONLY):
+- Recent First-Person Daily Logs: ${JSON.stringify(retrieved.firstPersonLogsChrono)}
 - Target Date Logs: ${JSON.stringify(retrieved.targetDateLogs)}
 - Date-Range Logs: ${JSON.stringify(retrieved.rangeLogs)}
 - Doctor Consultations: ${JSON.stringify(retrieved.consultations)}
@@ -2601,6 +3412,12 @@ NEARBY APPROVED DOCTORS & CLINICS:
 - Whenever you mention any helpful OTC medicine (e.g. Dolo 650, Paracetamol, Cetirizine, ORS, Pantoprazole, Ibuprofen), wrap it as \`[Medicine Name](medicine:URL_ENCODED_NAME)\`.
 - Whenever recommending hospital/clinic care, include \`[Nearest Clinics & Hospitals](clinic:search)\` or \`[Certified Gynecology Clinics](clinic:Gynecology)\` AND mention the closest hospital's name & phone number if available in NEARBY APPROVED HOSPITALS & CLINICS.
 - For ANY symptom, injury, health question, or emergency, structure "response" cleanly with **bold headings** in this exact order:
+  * Personal Health Summary ("say what about me", "what is my overall health", "what did I get today", "my status", "my summary", "my profile", "what do I have"):
+    Use ONLY verified first-person database records from VERIFIED PERSONAL HEALTH DIGEST and Layers 1–3 (completely IGNORE any earlier third-person sister/friend/mother turns in chat history!) and format strictly in these 4 numbered sections:
+    1. **Your Saved Conditions & Recent Symptoms:** Summarize only verified first-person conditions and recent symptoms.
+    2. **Your Lab Reports & Key Numbers:** Summarize findings from their latest uploaded lab report in plain 5th-grade words.
+    3. **Your Active Medicines & Doctor Visits:** List active prescribed medicines, dose tracking, or recent consultations saved in their account.
+    4. **Simple Daily Advice For You:** Tailored everyday diet/care tips based on their saved health profile (do NOT include [Nearest Clinics & Hospitals](clinic:search) unless an abnormal lab result warrants a checkup).
   * Normal Symptom / Injury / Health Question ("care_procedure", "health_update", "general_question"):
     1. **What To Do First:** 1–2 short sentences saying what is happening and what to do right away.
     2. **Simple First Aid Steps:** 3–4 short, easy numbered/bullet steps.
@@ -2617,7 +3434,7 @@ NEARBY APPROVED DOCTORS & CLINICS:
     1. **Foods & Drinks To Take:** Tailor specific everyday Indian/home foods based on the patient's saved report values (e.g. water & citrus for high hemoglobin, papaya/pomegranate/dal for low platelets, warm soup for cold/infection, low-sugar greens for diabetes) or saved conditions.
     2. **Foods & Habits To Avoid:** Simple list of things to skip.
     3. **Why This Helps:** 1–2 short everyday sentences explaining why—and NEVER include [Nearest Clinics & Hospitals](clinic:search) or hospital listings for food/diet answers!
-  * Condition / Meaning Follow-Ups ("what I got", "my condition", "is it serious"):
+  * Condition / Meaning Follow-Ups ("my condition", "is it serious"):
     1. **Your Current Condition in Simple Words:** Explain what their saved report/health memory shows in 3–4 plain everyday sentences WITHOUT dumping a giant lab table.
     2. **Simple Next Step:** Everyday home care + include [Nearest Clinics & Hospitals](clinic:search) ONLY if there are abnormal findings or urgent warning signs.
   * Report & History Recall ("report_upload", "history_recall") — when explaining uploaded reports or answering "what report says":
@@ -2630,7 +3447,7 @@ VISUAL CARE DIAGRAM GENERATION:
 
 SAFETY & PERSISTENCE RULES:
 - Never mention or suggest telemedicine, video consultations, or online video calls.
-- ONLY set "log_to_timeline": true when mode is "health_update" or "report_upload".
+- ONLY set "log_to_timeline": true when mode is "health_update" or "report_upload" AND Detected Person Scope is "first_person".
 - NEVER write "Saved to database" yourself; the client shows the Stage 4 persistence badge.
 - Do NOT append legal disclaimers at the end of "response" (the UI shows the permanent footer disclaimer).
 - Output ONLY valid JSON matching:
@@ -2660,10 +3477,13 @@ SAFETY & PERSISTENCE RULES:
 
     const conversationContents = buildConversationContents(
       body.history,
-      retrieved.recentLogsChrono,
+      understand.isPersonalHealthSummaryIntent
+        ? retrieved.firstPersonLogsChrono
+        : retrieved.recentLogsChrono,
       logDate,
       effectiveCurrentTime,
       message,
+      { isPersonalSummary: understand.isPersonalHealthSummaryIntent },
     );
 
     const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
@@ -2834,6 +3654,7 @@ SAFETY & PERSISTENCE RULES:
         logDate,
         understand,
         retrieved,
+        digest: personalDigest,
       });
       mode = fb.mode;
       reply = fb.response;
@@ -2845,6 +3666,39 @@ SAFETY & PERSISTENCE RULES:
         retrieved.recommendedDoctors.length > 0;
       includeMedicineCards =
         mode === "medicine_query" && retrieved.medicineMatches.length > 0;
+    }
+
+    // Hard enforce Strict First-Person-Only Health Timeline & Memory Rule
+    if (understand.personScope === "third_person") {
+      shouldLogToTimeline = false;
+      if (mode === "health_update") {
+        mode = "care_procedure";
+      }
+      structuredTags = emptyStructuredTags();
+      memoryUpdates = [];
+    } else if (
+      understand.hasFirstPersonHealthReport &&
+      !understand.isPersonalHealthSummaryIntent
+    ) {
+      if (
+        structuredTags.symptoms.length === 0 &&
+        understand.firstPersonSymptoms.length > 0
+      ) {
+        structuredTags.symptoms = [...understand.firstPersonSymptoms];
+      }
+      if (!structuredTags.severity) {
+        const draftSev = understand.extractedHealthMemory.find(
+          (d) => d.severity,
+        )?.severity;
+        structuredTags.severity = draftSev || "mild";
+      }
+      if (!structuredTags.summary) {
+        structuredTags.summary = `Personal health update: ${structuredTags.symptoms.join(", ") || message.slice(0, 80)}`;
+      }
+      shouldLogToTimeline = true;
+      if (mode === "care_procedure" || mode === "general_question") {
+        mode = "health_update";
+      }
     }
 
     // Ensure educational diagram card + optional AI image generation when diagram/image requested
@@ -2921,26 +3775,29 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
-    // STAGE 4: UPDATE & SAVE (PERMANENT HEALTH MEMORY + CHAT HISTORY)
+    // STAGE 4: UPDATE & SAVE (STRICT FIRST-PERSON-ONLY HEALTH MEMORY + CHAT HISTORY)
     const mergedHealthMemories = new Map<
       string,
-      { category: string; key: string; label: string; severity: string }
+      { category: string; key: string; label: string; severity: string; notes?: string }
     >();
-    for (const d of understand.extractedHealthMemory) {
-      mergedHealthMemories.set(d.condition_key, {
-        category: d.category,
-        key: d.condition_key,
-        label: d.condition_label,
-        severity: d.severity,
-      });
-    }
-    for (const m of memoryUpdates) {
-      mergedHealthMemories.set(m.fact_key, {
-        category: m.category,
-        key: m.fact_key,
-        label: m.fact_value,
-        severity: "",
-      });
+    if (understand.personScope === "first_person") {
+      for (const d of understand.extractedHealthMemory) {
+        mergedHealthMemories.set(d.condition_key, {
+          category: d.category,
+          key: d.condition_key,
+          label: d.condition_label,
+          severity: d.severity,
+          notes: d.notes,
+        });
+      }
+      for (const m of memoryUpdates) {
+        mergedHealthMemories.set(m.fact_key, {
+          category: m.category,
+          key: m.fact_key,
+          label: m.fact_value,
+          severity: "",
+        });
+      }
     }
 
     let savedMemories: Array<Record<string, unknown>> = [];
@@ -2970,6 +3827,7 @@ SAFETY & PERSISTENCE RULES:
         condition_label: m.label,
         severity: m.severity || null,
         source: "chat",
+        notes: m.notes || null,
         is_active: true,
         last_updated_at: nowTimestamp,
       }));
@@ -3116,6 +3974,7 @@ SAFETY & PERSISTENCE RULES:
       understand.isDoctorIntent ||
       (!understand.isFoodDietIntent &&
         !understand.isConditionFollowUpIntent &&
+        !understand.isPersonalHealthSummaryIntent &&
         /clinic:/i.test(reply));
     const nearbyHospitalsPayload =
       shouldShowClinicCardInChat && Array.isArray(retrieved.nearbyClinics)
@@ -3138,9 +3997,15 @@ SAFETY & PERSISTENCE RULES:
     // HealthTimelineScreen checks structured_tags.is_timeline_event !== false to show only clinical/health logs.
     const enrichedStructuredTags: Record<string, unknown> = {
       ...structuredTags,
+      person_scope: understand.personScope,
+      is_third_person: understand.personScope === "third_person",
       is_timeline_event: shouldLogToTimeline,
       mode,
       is_emergency: understand.hasRedFlagTerms,
+      ...(understand.personScope === "first_person" &&
+      understand.firstPersonVitals.length > 0
+        ? { vitals: understand.firstPersonVitals }
+        : {}),
       ...(emergencyInfoPayload ? { emergency_info: emergencyInfoPayload } : {}),
       ...(nearbyHospitalsPayload.length > 0
         ? { nearby_hospitals: nearbyHospitalsPayload }
@@ -3213,12 +4078,14 @@ SAFETY & PERSISTENCE RULES:
     return jsonResponse({
       // Standardized v2 response fields
       mode,
+      person_scope: understand.personScope,
       response: reply,
       log_to_timeline: shouldLogToTimeline,
       symptoms: structuredTags.symptoms,
       severity: structuredTags.severity,
       triggers: structuredTags.triggers,
       mentioned_medications: structuredTags.meds_mentioned,
+      vitals: understand.personScope === "first_person" ? understand.firstPersonVitals : [],
       health_summary: structuredTags.summary,
       memory_updates: Array.from(mergedHealthMemories.values()).map((m) => ({
         category: m.category,

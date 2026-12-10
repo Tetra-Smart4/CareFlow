@@ -343,6 +343,39 @@ class _AiChatScreenState extends State<AiChatScreen> {
     return history;
   }
 
+  static final RegExp _thirdPersonEntityRegex = RegExp(
+    r'\b(my\s+(?:sister|brother|mother|mom|mummy|amma|father|dad|papa|wife|husband|spouse|partner|daughter|son|kid|child|baby|niece|nephew|aunt|aunty|uncle|cousin|friend|roommate|colleague|neighbor|neighbour|grandmother|grandma|grandfather|grandpa|gf|bf|girlfriend|boyfriend|relative|patient)|(?:one|a|an|that|this|the|other|another)\s+(?:girl|boy|woman|man|lady|gentleman|person|friend|kid|child|baby|colleague|student)|(?:elder\s+|younger\s+)?(?:sister|brother|friend|mother|father|wife|husband|daughter|son)\s+(?:got|has|have|had|is|was|having|feels?|felt|suffers?)|someone|somebody|anyone\s+else)\b',
+    caseSensitive: false,
+  );
+
+  static final RegExp _thirdPersonPronounRegex = RegExp(
+    r'\b(?:he|she|they)\s+(?:got|has|have|had|is|was|are|were|feels?|felt|suffers?|complains?|took|takes|needs?|should)\b|\bfor\s+(?:her|him|them)\b|\b(?:his|her|their)\s+(?:fever|cold|cough|pain|ache|cramp|cramps|period|periods|menstruat\w*|stomach|tummy|headache|bp|blood\s+pressure|sugar|diabetes|thyroid|report|health|symptoms?|rash|bleeding|accident|vomit|vomiting|weakness|dizziness|temperature|medicine|medicines|tablet|tablets|leg|arm|chest|back|throat)\b|\b(?:what|how)\s+(?:should|can|does)\s+(?:she|he|they)\b',
+    caseSensitive: false,
+  );
+
+  bool _isThirdPersonMessage({
+    required String rawMessage,
+    String? explicitPersonScope,
+    Map<String, dynamic>? structuredTags,
+  }) {
+    final normScope = (explicitPersonScope ??
+            structuredTags?['person_scope'] ??
+            '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    if (normScope == 'third_person' || structuredTags?['is_third_person'] == true) {
+      return true;
+    }
+    if (normScope == 'first_person') {
+      return false;
+    }
+    final text = rawMessage.trim();
+    if (text.isEmpty) return false;
+    return _thirdPersonEntityRegex.hasMatch(text) ||
+        _thirdPersonPronounRegex.hasMatch(text);
+  }
+
   Map<String, dynamic> _mapResultToLog({
     required String rawMessage,
     required Map<String, dynamic> result,
@@ -387,6 +420,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final tagsMap = result['structured_tags'] is Map
         ? Map<String, dynamic>.from(result['structured_tags'] as Map)
         : null;
+    final rawScope = (result['person_scope'] ?? tagsMap?['person_scope'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final isThirdPerson = _isThirdPersonMessage(
+      rawMessage: rawMessage,
+      explicitPersonScope: rawScope,
+      structuredTags: tagsMap,
+    );
+    final resolvedPersonScope =
+        rawScope.isNotEmpty ? rawScope : (isThirdPerson ? 'third_person' : 'first_person');
     final isEmergency =
         result['is_emergency'] == true || tagsMap?['is_emergency'] == true;
     final emergencyInfo = result['emergency_info'] is Map
@@ -409,10 +453,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
       'ai_reply': replyText,
       'is_edited': isEdited,
       'intent': result['mode'] ?? result['intent'],
-      'should_log_to_timeline':
-          result['log_to_timeline'] ?? result['should_log_to_timeline'],
+      'person_scope': resolvedPersonScope,
+      'should_log_to_timeline': isThirdPerson
+          ? false
+          : (result['log_to_timeline'] ?? result['should_log_to_timeline']),
       'structured_tags': result['structured_tags'],
-      'saved_memories': savedMemories,
+      'saved_memories':
+          isThirdPerson ? const <Map<String, dynamic>>[] : savedMemories,
       'persistence': persistence,
       'recommended_doctors': recDoctors,
       'medicine_info': medInfo,
@@ -1294,6 +1341,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   '')
               .toString()
               .trim();
+      final resolvedPersonScope = (extraction['person_scope'] ??
+              extractedData['person_scope'] ??
+              (_isThirdPersonMessage(rawMessage: userNote)
+                  ? 'third_person'
+                  : 'first_person'))
+          .toString()
+          .trim()
+          .toLowerCase();
+      final isThirdPersonReport = resolvedPersonScope == 'third_person';
 
       final lines = <String>[
         '**$type${labName.isNotEmpty ? ' • $labName' : ''}${date.isNotEmpty ? ' ($date)' : ''}**',
@@ -1326,7 +1382,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
               'file_name': displayFileName,
               'mime_type': resolvedMime,
               'retryable': isRetryable,
+              'person_scope': resolvedPersonScope,
               'structured_tags': {
+                'person_scope': resolvedPersonScope,
+                'is_third_person': isThirdPersonReport,
+                'is_timeline_event': !isThirdPersonReport,
                 'diagnosis': diagnosis,
                 'lab_name': labName,
                 'document_meta': documentMeta,
@@ -1809,6 +1869,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
             structuredTags?['retryable'] == true ||
             persistence?['retryable'] == true ||
             persistence?['ai_fallback'] == true;
+        final isThirdPerson = _isThirdPersonMessage(
+          rawMessage: rawMessage,
+          explicitPersonScope: log['person_scope']?.toString(),
+          structuredTags: structuredTags,
+        );
         final timeLabel = _formatTimestamp(log['created_at']);
 
         return Column(
@@ -2196,7 +2261,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             ),
                           if (structuredTags != null) ...[
                             _buildReportExtractionCard(structuredTags),
-                            _buildStructuredTags(structuredTags),
+                            if (!isThirdPerson)
+                              _buildStructuredTags(structuredTags),
                           ],
                           if (isRetryableReport) ...[
                             const SizedBox(height: 10),
@@ -2225,6 +2291,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           if (persistence != null)
                             _buildPersistenceBadge(
                               persistence,
+                              suppressHealthTimelineBadge: isThirdPerson,
                               onRetry: rawMessage.isNotEmpty
                                   ? () => _sendMessage(rawMessage)
                                   : null,
@@ -2235,7 +2302,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     if (medInfo.isNotEmpty) _buildMedicineCards(medInfo),
                     if (recDoctors.isNotEmpty)
                       _buildRecommendedDoctorCards(recDoctors),
-                    if (savedMemories.isNotEmpty)
+                    if (savedMemories.isNotEmpty && !isThirdPerson)
                       _buildSavedMemoriesBadges(savedMemories),
                     if (timeLabel.isNotEmpty)
                       Padding(
@@ -2358,12 +2425,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 color: AppColors.primaryBlue,
               ),
               SizedBox(width: 5),
-              Text(
-                'Logged Health Details',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.primaryBlue,
+              Expanded(
+                child: Text(
+                  'Logged Health Details',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.primaryBlue,
+                  ),
                 ),
               ),
             ],
@@ -2482,6 +2551,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _buildPersistenceBadge(
     Map<String, dynamic> persistence, {
+    bool suppressHealthTimelineBadge = false,
     VoidCallback? onRetry,
   }) {
     final storageSaved = persistence['storage_saved'] == true;
@@ -2534,6 +2604,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
     }
 
     if (!storageSaved && !logSaved && memoryCount == 0) {
+      return const SizedBox.shrink();
+    }
+
+    if (suppressHealthTimelineBadge && !storageSaved) {
       return const SizedBox.shrink();
     }
 
@@ -2889,12 +2963,16 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   children: [
                     Icon(Icons.graphic_eq_rounded, size: 15, color: AppColors.error),
                     SizedBox(width: 6),
-                    Text(
-                      'Listening... Speak now (tap mic to stop)',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.error,
+                    Flexible(
+                      child: Text(
+                        'Listening... Speak now (tap mic to stop)',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.error,
+                        ),
                       ),
                     ),
                   ],

@@ -359,5 +359,88 @@ void main() {
       expect(offlineRes['error_status'], equals(0));
       expect(offlineRes['reply'].toString(), contains('Connection issue:'));
     });
+
+    test('preserves person_scope third_person isolation and personal health summary payloads', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        final rawBody = await utf8.decoder.bind(req).join();
+        final decoded = jsonDecode(rawBody) as Map<String, dynamic>;
+        final msg = decoded['message']?.toString().toLowerCase() ?? '';
+        req.response.headers.contentType = ContentType.json;
+        req.response.statusCode = 200;
+
+        if (msg.contains('sister')) {
+          req.response.write(jsonEncode({
+            'mode': 'care_procedure',
+            'person_scope': 'third_person',
+            'response': '1. **What To Do First:** Help her rest and stay warm.',
+            'log_to_timeline': false,
+            'symptoms': <String>[],
+            'saved_memories': <Map<String, dynamic>>[],
+            'persistence': {
+              'db_saved': true,
+              'chat_saved': true,
+              'memory_saved': true,
+              'log_saved': false,
+              'memory_count': 0,
+            },
+          }));
+        } else {
+          req.response.write(jsonEncode({
+            'mode': 'history_recall',
+            'person_scope': 'first_person',
+            'response':
+                '1. **Your Saved Conditions & Recent Symptoms:** Diabetes.\n'
+                '2. **Your Lab Reports & Key Numbers:** Platelets low.\n'
+                '3. **Your Active Medicines & Doctor Visits:** Metformin 500 mg.\n'
+                '4. **Simple Daily Advice For You:** Drink clean water daily.',
+            'log_to_timeline': false,
+            'persistence': {'db_saved': true, 'chat_saved': true},
+          }));
+        }
+        await req.response.close();
+      });
+
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final service = AiHealthService(
+        repository: AiDailyLogRepository(client: client),
+      );
+
+      final thirdPersonRes = await service.sendMessage(
+        message: 'my sister got fever what should she do',
+      );
+      expect(thirdPersonRes['person_scope'], equals('third_person'));
+      expect(thirdPersonRes['should_log_to_timeline'], isFalse);
+      expect(thirdPersonRes['saved_memories'], isEmpty);
+      expect(thirdPersonRes['persistence']['log_saved'], isFalse);
+      expect(thirdPersonRes['persistence']['memory_count'], equals(0));
+
+      final summaryRes = await service.sendMessage(message: 'say what about me');
+      expect(summaryRes['person_scope'], equals('first_person'));
+      expect(
+        summaryRes['reply'].toString(),
+        contains('Your Saved Conditions & Recent Symptoms'),
+      );
+      expect(
+        summaryRes['reply'].toString(),
+        contains('Your Lab Reports & Key Numbers'),
+      );
+      expect(
+        summaryRes['reply'].toString(),
+        contains('Your Active Medicines & Doctor Visits'),
+      );
+      expect(
+        summaryRes['reply'].toString(),
+        contains('Simple Daily Advice For You'),
+      );
+    });
   });
 }

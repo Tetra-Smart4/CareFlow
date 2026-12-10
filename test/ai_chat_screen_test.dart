@@ -885,6 +885,91 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Enforces first-person-only Logged Health Details & Verified badges and renders 4-section Say What About Me summary on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+            ),
+            size,
+          );
+
+          // 1. Third-person query ("my sister got...") must answer helpfully in 5th-grade words
+          // and MUST hide Logged Health Details / Verified & Saved badges even if tags appear.
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'my sister got periods and stomach pain',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('clean sanitary pad'), findsOneWidget);
+          expect(find.text('Logged Health Details'), findsNothing);
+          expect(find.text('Verified & Saved to Health Timeline'), findsNothing);
+          expect(find.textContaining('Saved to health profile:'), findsNothing);
+          expect(tester.takeException(), isNull);
+
+          // 2. First-person health report ("I have cold and fever today") saves permanently
+          // and displays Logged Health Details + Verified & Saved to Health Timeline.
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'I have cold and fever today',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          await tester.drag(find.byType(ListView).first, const Offset(0, -500));
+          await tester.pumpAndSettle();
+
+          expect(find.text('Logged Health Details'), findsOneWidget);
+          expect(find.text('Verified & Saved to Health Timeline'), findsOneWidget);
+          expect(find.textContaining('Saved to health profile:'), findsWidgets);
+          expect(tester.takeException(), isNull);
+
+          // 3. Holistic personal summary ("say what about me") synthesizes all 4 sections
+          // using verified first-person DB records (excluding sister query).
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'say what about me',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          await tester.drag(find.byType(ListView).first, const Offset(0, -700));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.textContaining('Your Saved Conditions & Recent Symptoms:'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Your Lab Reports & Key Numbers:'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Your Active Medicines & Doctor Visits:'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Simple Daily Advice For You:'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(find.textContaining('Metformin'), findsWidgets);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 
@@ -939,6 +1024,101 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
         },
       };
     }
+    if (lower.contains('about me') ||
+        lower.contains('overall health') ||
+        lower.contains('what did i get')) {
+      return {
+        'mode': 'history_recall',
+        'person_scope': 'first_person',
+        'reply':
+            '1. **Your Saved Conditions & Recent Symptoms:** Saved conditions: **Diabetes**. Recent symptoms logged: Common Cold (today).\n\n'
+            '2. **Your Lab Reports & Key Numbers:** Latest **Blood Test** from **City Diagnostics** (2026-12-10): **Hemoglobin** is **HIGH** (17.2 g/dL); **Platelets** is **LOW** (1,32,000). All other 13 counts are normal.\n\n'
+            '3. **Your Active Medicines & Doctor Visits:** Active medicines: [Metformin](medicine:Metformin) (500 mg). Last visit with **Dr. Venkat** for Viral Fever.\n\n'
+            '4. **Simple Daily Advice For You:** Drink 8 to 10 glasses of water daily, eat papaya and greens, and share your lab values at [Nearest Clinics & Hospitals](clinic:search).',
+        'log_to_timeline': false,
+        'persistence': {'db_saved': true, 'chat_saved': true},
+        'saved_log': {
+          'id': 'log-summary-1',
+          'created_at': '2026-12-10T11:15:00Z',
+        },
+      };
+    }
+
+    if (lower.contains('sister') ||
+        lower.contains('one girl') ||
+        lower.contains('my friend')) {
+      return {
+        'mode': 'care_procedure',
+        'person_scope': 'third_person',
+        'reply':
+            '1. **What To Do First:** Period cramps are common—help her stay comfortable and warm.\n\n'
+            '2. **Simple Care & Comfort Steps:**\n- Make sure she uses a clean sanitary pad or cup and changes it every 4 to 6 hours.\n- Place a warm water bag gently on her lower tummy.\n\n'
+            '3. **When To Ask a Doctor:** Visit a clinic only if bleeding is very heavy or pain feels unbearable.',
+        'is_emergency': false,
+        'log_to_timeline': false,
+        // Intentionally supply leaked fields to assert AiChatScreen suppresses badges for third_person
+        'structured_tags': {
+          'person_scope': 'third_person',
+          'is_timeline_event': false,
+          'symptoms': ['Periods'],
+          'severity': 'mild',
+        },
+        'saved_memories': [
+          {
+            'category': 'symptom',
+            'fact_key': 'recent_periods',
+            'fact_value': 'Periods',
+          },
+        ],
+        'persistence': {
+          'db_saved': true,
+          'chat_saved': true,
+          'log_saved': true,
+          'memory_count': 1,
+        },
+        'saved_log': {
+          'id': 'log-third-1',
+          'created_at': '2026-12-10T11:08:00Z',
+        },
+      };
+    }
+
+    if (lower.contains('cold and fever')) {
+      return {
+        'mode': 'health_update',
+        'person_scope': 'first_person',
+        'reply':
+            '1. **What To Do First:** Rest in a cool room and sip warm water.\n\n'
+            '2. **Simple First Aid Steps:**\n- Gargle with warm salt water.\n- Ask a doctor about [Dolo 650](medicine:Dolo%20650).\n\n'
+            '3. **Nearest Hospitals & Direct Contact:** Visit a clinic if fever lasts over 2 days.',
+        'is_emergency': false,
+        'log_to_timeline': true,
+        'structured_tags': {
+          'person_scope': 'first_person',
+          'is_timeline_event': true,
+          'symptoms': ['Cold', 'Fever'],
+          'severity': 'moderate',
+        },
+        'saved_memories': [
+          {
+            'category': 'symptom',
+            'fact_key': 'recent_cold',
+            'fact_value': 'Common Cold',
+          },
+        ],
+        'persistence': {
+          'db_saved': true,
+          'chat_saved': true,
+          'log_saved': true,
+          'memory_count': 1,
+        },
+        'saved_log': {
+          'id': 'log-first-1',
+          'created_at': '2026-12-10T11:10:00Z',
+        },
+      };
+    }
+
     if (lower.contains('period') ||
         lower.contains('menstruat') ||
         lower.contains('cramp')) {
