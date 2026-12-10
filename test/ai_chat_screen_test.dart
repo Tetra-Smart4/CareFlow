@@ -409,6 +409,7 @@ void main() {
             find.byKey(const Key('ai_chat_input_field')),
             'My brother had a road accident and is bleeding',
           );
+          await tester.pump();
           await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
           await tester.pumpAndSettle();
 
@@ -422,10 +423,18 @@ void main() {
             findsOneWidget,
           );
 
+          await tester.ensureVisible(
+            find.byKey(const Key('emergency_call_108_btn')),
+          );
+          await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('emergency_call_108_btn')));
           await tester.pumpAndSettle();
           expect(launchedUris.last.toString(), 'tel:108');
 
+          await tester.ensureVisible(
+            find.byKey(const Key('emergency_call_112_btn')),
+          );
+          await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('emergency_call_112_btn')));
           await tester.pumpAndSettle();
           expect(launchedUris.last.toString(), 'tel:112');
@@ -485,6 +494,7 @@ void main() {
             find.byKey(const Key('ai_chat_input_field')),
             'Severe chest pain emergency',
           );
+          await tester.pump();
           await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
           await tester.pumpAndSettle();
 
@@ -512,6 +522,7 @@ void main() {
             find.byKey(const Key('ai_chat_input_field')),
             'I have throat pain',
           );
+          await tester.pump();
           await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
           await tester.pumpAndSettle();
 
@@ -535,6 +546,115 @@ void main() {
           await tester.pumpAndSettle();
           expect(launchedUris.last.toString(), contains('google.com/maps'));
 
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
+      'Renders full Lab Details, High/Low/Normal metrics with plain meanings, Medicines & Bill items from multimodal vision upload on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              initialStagedAttachmentForTesting: const {
+                'file_name': 'apollo_cbc_bill.png',
+                'mime_type': 'image/png',
+              },
+              uploadReportForTesting: () async => const {
+                'file_name': 'apollo_cbc_bill.png',
+                'report_type': 'Blood Test',
+                'report_date': '2026-12-10',
+                'lab_name': 'Apollo Diagnostics',
+                'diagnosis': 'Mild low red blood cells (Anemia) and high blood sugar',
+                'plain_summary':
+                    '1. **Document & Lab / Clinic Details:** Center / Lab: Apollo Diagnostics • Date: 2026-12-10 • Patient: Ravi Kumar\n\n'
+                    '2. **Complete Test / Item Breakdown (High, Low & Normal):**\n'
+                    '- **Hemoglobin:** 9.8 g/dL — **LOW** (Normal range: 13.0 - 17.0) — Your blood carries slightly less oxygen, which can make you feel tired.\n'
+                    '- **Fasting Blood Sugar:** 168 mg/dL — **HIGH** (Normal range: 70 - 100) — Blood sugar is higher than normal.\n'
+                    '- **Platelets:** 240 x10^3/uL — **Normal** (Normal range: 150 - 450) — Platelets that help stop bleeding look healthy.\n\n'
+                    '3. **Simple Home Care & Next Steps:** Drink clean water and show this report to [Nearest Clinics & Hospitals](clinic:search).',
+                'document_meta': {
+                  'lab_name': 'Apollo Diagnostics',
+                  'report_date': '2026-12-10',
+                  'lab_number': 'LAB-8821',
+                  'patient_name': 'Ravi Kumar',
+                  'referred_by': 'Dr. Venkat',
+                  'bill_no': 'INV-902',
+                  'total_amount': '₹1,450',
+                },
+                'extracted_metrics': [
+                  {
+                    'name': 'Hemoglobin',
+                    'value': '9.8',
+                    'unit': 'g/dL',
+                    'normal_range': '13.0 - 17.0',
+                    'status': 'LOW',
+                    'simple_meaning': 'Your blood carries slightly less oxygen.',
+                  },
+                  {
+                    'name': 'Fasting Blood Sugar',
+                    'value': '168',
+                    'unit': 'mg/dL',
+                    'normal_range': '70 - 100',
+                    'status': 'HIGH',
+                    'simple_meaning': 'Blood sugar is higher than normal.',
+                  },
+                  {
+                    'name': 'Platelets',
+                    'value': '240',
+                    'unit': 'x10^3/uL',
+                    'normal_range': '150 - 450',
+                    'status': 'Normal',
+                    'simple_meaning': 'Clotting cells look healthy.',
+                  },
+                ],
+                'medicines': [
+                  {
+                    'name': 'Metformin',
+                    'dosage': '500 mg',
+                    'timing': 'After Food',
+                    'duration': '30 Days',
+                    'simple_purpose': 'Helps keep blood sugar steady.',
+                  },
+                ],
+                'bill_items': [
+                  {
+                    'description': 'CBC & Fasting Sugar Panel',
+                    'amount': '₹1,450',
+                  },
+                ],
+                'total_amount': '₹1,450',
+                'persistence': {
+                  'storage_saved': true,
+                  'db_saved': true,
+                  'log_id': 'log-vision-1',
+                },
+              },
+            ),
+            size,
+          );
+
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
+          expect(find.textContaining('Document & Clinic Details'), findsOneWidget);
+          expect(find.textContaining('Apollo Diagnostics'), findsWidgets);
+          expect(find.textContaining('LAB-8821'), findsOneWidget);
+          expect(find.textContaining('Ravi Kumar'), findsWidgets);
+          expect(find.textContaining('Dr. Venkat'), findsOneWidget);
+          expect(find.textContaining('Hemoglobin'), findsWidgets);
+          expect(find.textContaining('Fasting Blood Sugar'), findsWidgets);
+          expect(find.textContaining('Platelets'), findsWidgets);
+          expect(find.textContaining('Ref: 13.0 - 17.0'), findsOneWidget);
+          expect(find.textContaining('Metformin (500 mg • After Food • 30 Days)'), findsOneWidget);
+          expect(find.textContaining('₹1,450'), findsWidgets);
           expect(tester.takeException(), isNull);
         }
       },

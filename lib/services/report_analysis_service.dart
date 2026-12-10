@@ -4,6 +4,17 @@ import '../repositories/report_extraction_repository.dart';
 class ReportAnalysisService {
   final ReportExtractionRepository _repository = ReportExtractionRepository();
 
+  static String normalizeMimeType(
+    String rawMimeType,
+    String fileName,
+    Uint8List bytes,
+  ) =>
+      ReportExtractionRepository.normalizeReportMimeType(
+        rawMimeType,
+        fileName,
+        bytes,
+      );
+
   /// Loads unified medical reports (merged `careflow_reports` and
   /// `careflow_report_extractions` with fresh signed URLs) for [patientId].
   Future<List<Map<String, dynamic>>> loadPatientReports({
@@ -18,6 +29,7 @@ class ReportAnalysisService {
     required String fileName,
     required Uint8List bytes,
     required String mimeType,
+    String? userNote,
     String? clinicId,
     String? doctorId,
     String? appointmentId,
@@ -28,6 +40,7 @@ class ReportAnalysisService {
         fileName: fileName,
         bytes: bytes,
         mimeType: mimeType,
+        userNote: userNote,
         clinicId: clinicId,
         doctorId: doctorId,
         appointmentId: appointmentId,

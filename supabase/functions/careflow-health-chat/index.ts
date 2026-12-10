@@ -1,7 +1,10 @@
 import { createClient } from "supabase";
 
-const PRIMARY_GEMINI_MODEL = "gemini-flash-latest";
-const FALLBACK_GEMINI_MODEL = "gemini-2.0-flash";
+const CHAT_GEMINI_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
+  "gemini-flash-latest",
+];
 
 const VALID_MODES = new Set([
   "general_question",
@@ -237,59 +240,115 @@ function normalizeMemoryUpdates(raw: unknown): MemoryUpdate[] {
   return Array.from(deduped.values());
 }
 
+function extractGeminiText(geminiData: Record<string, unknown>): string {
+  const candidates = Array.isArray(geminiData?.candidates)
+    ? geminiData.candidates
+    : [];
+  const firstCandidate =
+    candidates[0] && typeof candidates[0] === "object"
+      ? (candidates[0] as Record<string, unknown>)
+      : null;
+  const content =
+    firstCandidate?.content && typeof firstCandidate.content === "object"
+      ? (firstCandidate.content as Record<string, unknown>)
+      : null;
+  const parts = Array.isArray(content?.parts) ? content.parts : [];
+
+  const nonThoughtTexts = parts
+    .filter(
+      (p: unknown) =>
+        p &&
+        typeof p === "object" &&
+        (p as Record<string, unknown>).thought !== true &&
+        typeof (p as Record<string, unknown>).text === "string",
+    )
+    .map((p: unknown) => String((p as Record<string, unknown>).text));
+
+  if (nonThoughtTexts.length > 0) {
+    return nonThoughtTexts.join("\n").trim();
+  }
+
+  const anyTextPart = parts.find(
+    (p: unknown) =>
+      p &&
+      typeof p === "object" &&
+      typeof (p as Record<string, unknown>).text === "string",
+  ) as Record<string, unknown> | undefined;
+
+  return anyTextPart?.text ? String(anyTextPart.text).trim() : "";
+}
+
 /**
- * Calls Gemini generateContent with `gemini-flash-latest` first and falls back
- * to `gemini-2.0-flash` whenever the primary model returns a non-200 status.
+ * Calls Gemini generateContent with `gemini-2.5-flash` first and falls back
+ * through `gemini-2.0-flash` and `gemini-flash-latest`.
  */
 async function callGeminiWithFallback(
   apiKey: string,
   payload: Record<string, unknown>,
 ): Promise<Response | null> {
-  const callModel = async (model: string): Promise<Response> => {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-    return await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  };
+  let lastRes: Response | null = null;
 
-  let primaryRes: Response | null = null;
-  try {
-    primaryRes = await callModel(PRIMARY_GEMINI_MODEL);
-    if (primaryRes.status === 200) {
-      return primaryRes;
+  for (const model of CHAT_GEMINI_MODELS) {
+    const baseGenConfig =
+      payload.generationConfig && typeof payload.generationConfig === "object"
+        ? (payload.generationConfig as Record<string, unknown>)
+        : {};
+    const attemptPayloads: Array<Record<string, unknown>> =
+      model.startsWith("gemini-2.5") || model === "gemini-flash-latest"
+        ? [
+            {
+              ...payload,
+              generationConfig: {
+                ...baseGenConfig,
+                maxOutputTokens: 4096,
+                thinkingConfig: { thinkingBudget: 0 },
+              },
+            },
+            {
+              ...payload,
+              generationConfig: {
+                ...baseGenConfig,
+                maxOutputTokens: 4096,
+              },
+            },
+          ]
+        : [payload];
+
+    for (const attemptPayload of attemptPayloads) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(attemptPayload),
+        });
+        lastRes = res;
+        if (res.status === 200) {
+          return res;
+        }
+        const errBody = await res.text().catch(() => "");
+        console.error(
+          `[careflow-health-chat] Gemini (${model}) returned HTTP ${res.status}:`,
+          errBody,
+        );
+        if (
+          res.status === 400 &&
+          errBody.toLowerCase().includes("thinkingconfig")
+        ) {
+          continue;
+        }
+        break;
+      } catch (err) {
+        console.error(
+          `[careflow-health-chat] Gemini (${model}) request error:`,
+          err,
+        );
+        break;
+      }
     }
-    const errBody = await primaryRes.text().catch(() => "");
-    console.error(
-      `[careflow-health-chat] Gemini primary (${PRIMARY_GEMINI_MODEL}) returned HTTP ${primaryRes.status}:`,
-      errBody,
-    );
-  } catch (err) {
-    console.error(
-      `[careflow-health-chat] Gemini primary (${PRIMARY_GEMINI_MODEL}) request error:`,
-      err,
-    );
   }
 
-  try {
-    const fallbackRes = await callModel(FALLBACK_GEMINI_MODEL);
-    if (fallbackRes.status === 200) {
-      return fallbackRes;
-    }
-    const fallbackErrBody = await fallbackRes.text().catch(() => "");
-    console.error(
-      `[careflow-health-chat] Gemini fallback (${FALLBACK_GEMINI_MODEL}) returned HTTP ${fallbackRes.status}:`,
-      fallbackErrBody,
-    );
-    return fallbackRes;
-  } catch (fallbackErr) {
-    console.error(
-      `[careflow-health-chat] Gemini fallback (${FALLBACK_GEMINI_MODEL}) request error:`,
-      fallbackErr,
-    );
-    return primaryRes;
-  }
+  return lastRes;
 }
 
 function isGreetingOrThanks(lower: string): boolean {
@@ -1077,25 +1136,25 @@ async function stage2Retrieve(params: {
         )
       : Promise.resolve([]),
 
-    // LAYER 3: Linked Reports & Extractions (up to 25 newest first)
+    // LAYER 3: Linked Reports & Extractions (up to 25 newest first, full structured JSON)
     safeQueryRows(
       "careflow_reports",
       supabaseClient
         .from("careflow_reports")
         .select(
-          "id, title, report_type, report_date, storage_path, mime_type, extraction_id, consultation_id, created_at",
+          "id, title, report_type, report_date, lab_name, description, summary, diagnosis, medicines, extracted_data, structured_data, storage_path, file_url, mime_type, extraction_id, consultation_id, created_at",
         )
         .eq("patient_id", patientId)
         .order("report_date", { ascending: false })
         .limit(25),
     ),
-    // Report extractions include structured diagnosis, medicines & normal ranges
+    // Report extractions include structured lab details, metrics, diagnosis, medicines & raw_text
     safeQueryRows(
       "careflow_report_extractions",
       supabaseClient
         .from("careflow_report_extractions")
         .select(
-          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, created_at",
+          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
         )
         .eq("patient_id", patientId)
         .order("report_date", { ascending: false })
@@ -1107,7 +1166,7 @@ async function stage2Retrieve(params: {
           supabaseClient
             .from("careflow_report_extractions")
             .select(
-              "id, report_id, file_name, storage_path, mime_type, report_date, report_type, plain_summary, extracted_metrics, flagged_findings, created_at",
+              "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
             )
             .eq("patient_id", patientId)
             .gte("report_date", rangeStart)
@@ -1880,16 +1939,82 @@ function buildFallbackResponse(params: {
     };
   }
 
-  if (lower.includes("report") && retrieved.reports.length > 0) {
+  if (
+    /\b(report|lab|blood|cbc|thyroid|prescription|bill|receipt|upload|scan)\b/.test(
+      lower,
+    ) &&
+    retrieved.reports.length > 0
+  ) {
     const latest = retrieved.reports[0];
-    const prev = retrieved.reports.length > 1 ? retrieved.reports[1] : null;
+    const extData =
+      latest.extracted_data && typeof latest.extracted_data === "object"
+        ? (latest.extracted_data as Record<string, unknown>)
+        : latest.structured_data && typeof latest.structured_data === "object"
+          ? (latest.structured_data as Record<string, unknown>)
+          : {};
+    const docMeta =
+      extData.document_meta && typeof extData.document_meta === "object"
+        ? (extData.document_meta as Record<string, unknown>)
+        : {};
+    const labName = String(latest.lab_name ?? docMeta.lab_name ?? "").trim();
+    const docLine = [
+      labName ? `**Lab / Clinic:** ${labName}` : "",
+      latest.report_type ? `**Type:** ${latest.report_type}` : "",
+      latest.report_date ? `**Date:** ${latest.report_date}` : "",
+      docMeta.patient_name ? `**Patient:** ${docMeta.patient_name}` : "",
+      docMeta.referred_by ? `**Referred By:** ${docMeta.referred_by}` : "",
+    ]
+      .filter(Boolean)
+      .join(" • ") || `File "${latest.file_name}" (${latest.report_date})`;
+
+    const metrics = Array.isArray(latest.extracted_metrics)
+      ? (latest.extracted_metrics as Array<Record<string, unknown>>)
+      : [];
+    const meds = Array.isArray(latest.medicines)
+      ? (latest.medicines as Array<Record<string, unknown>>)
+      : [];
+    const billItems = Array.isArray(extData.bill_items)
+      ? (extData.bill_items as Array<Record<string, unknown>>)
+      : [];
+
+    const breakdownLines: string[] = [];
+    if (latest.diagnosis) {
+      breakdownLines.push(`- **Problem / Diagnosis Noted:** ${latest.diagnosis}`);
+    }
+    for (const m of metrics) {
+      const mName = String(m.name ?? "Test");
+      const mVal = `${m.value ?? "-"} ${m.unit ?? ""}`.trim();
+      const mFlag = String(m.status ?? "Normal");
+      const mRef = m.normal_range ? ` (Normal: ${m.normal_range})` : "";
+      const mMean = m.simple_meaning ? ` — ${m.simple_meaning}` : "";
+      breakdownLines.push(`- **${mName}:** ${mVal} — **${mFlag}**${mRef}${mMean}`);
+    }
+    for (const med of meds) {
+      const mn = String(med.name ?? "").trim();
+      if (!mn) continue;
+      const dInfo = [med.dosage, med.timing, med.duration].filter(Boolean).join(", ");
+      const purp = med.simple_purpose ? ` — ${med.simple_purpose}` : "";
+      breakdownLines.push(
+        `- [${mn}](medicine:${encodeURIComponent(mn)})${dInfo ? ` (${dInfo})` : ""}${purp}`,
+      );
+    }
+    for (const b of billItems) {
+      breakdownLines.push(`- **${b.description ?? "Charge"}:** ${b.amount ?? ""}`);
+    }
+    if (extData.total_amount) {
+      breakdownLines.push(`- **Total Paid:** ${extData.total_amount}`);
+    }
+
+    const breakdownText = breakdownLines.length > 0
+      ? breakdownLines.join("\n")
+      : String(latest.plain_summary ?? "").trim();
+
     return {
       mode: "history_recall",
       response:
-        `1. Main finding: Latest report "${latest.file_name}" (${latest.report_type}, ${latest.report_date}).\n` +
-        `2. What it means in simple words: ${String(latest.plain_summary ?? "").replace(/\n+/g, " ").trim()}\n` +
-        `3. Comparison with past records: ${prev ? `Previous report on ${prev.report_date} (${prev.report_type}) is also saved in your records.` : "No older report available for comparison yet."}\n` +
-        `4. Next step to discuss with your doctor: Review flagged values with your clinic doctor during your next visit.`,
+        `1. **Document & Lab / Clinic Details:** ${docLine}\n\n` +
+        `2. **Complete Test / Item Breakdown (High, Low & Normal):**\n${breakdownText}\n\n` +
+        `3. **Simple Home Care & Next Steps:** Drink clean water, eat nourishing home food, and share this report with a doctor at [Nearest Clinics & Hospitals](clinic:search).`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -2115,10 +2240,10 @@ NEARBY APPROVED DOCTORS & CLINICS:
     1. **What It Helps With:** Simple 1–2 line answer using plain words.
     2. **How To Use Safely:** Clear dosing & allergy precautions.
     3. **Nearest Hospitals & Direct Contact:** Where to ask a pharmacist/doctor + [Nearest Clinics & Hospitals](clinic:search).
-  * Report & History Recall ("report_upload", "history_recall"):
-    1. **What It Shows:** Plain-English main result.
-    2. **Simple Numbers & Meaning:** Numbers and normal ranges explained simply.
-    3. **What To Do Next:** Clear next step + [Nearest Clinics & Hospitals](clinic:search).
+  * Report & History Recall ("report_upload", "history_recall") — when explaining any uploaded lab report, prescription, medicine slip, bill, or answering "what report says":
+    1. **Document & Lab / Clinic Details:** Lab/Hospital/Clinic name, date, patient name, and referring clinic/doctor.
+    2. **Complete Test / Item Breakdown (High, Low & Normal):** List EVERY High, Low, and Normal test row (exact number, normal range, and 1-sentence 5th-grade meaning for the body) OR every medicine (wrapped as [Med](medicine:Med) with dosage/timing/duration/purpose) OR every bill item and total paid.
+    3. **Simple Home Care & Next Steps:** Practical everyday tips (water, rest, food) + clickable [Nearest Clinics & Hospitals](clinic:search).
 
 VISUAL CARE DIAGRAM GENERATION:
 - Whenever the user asks for an educational diagram, chart, illustration, visual guide, or picture (or when helpful for recovery steps), populate "care_diagram" cleanly with 3-4 short steps using one of these icon names: "water", "thermometer", "steam", "medicine", "plate", "food", "activity", "clock", "clinic", "chart", "wellness". Otherwise set "care_diagram": null.
@@ -2201,9 +2326,8 @@ SAFETY & PERSISTENCE RULES:
       });
 
       if (geminiRes && geminiRes.status === 200) {
-        const geminiData = await geminiRes.json();
-        const candidateText =
-          geminiData?.candidates?.[0]?.content?.parts?.[0]?.text;
+        const geminiData = (await geminiRes.json()) as Record<string, unknown>;
+        const candidateText = extractGeminiText(geminiData);
 
         if (candidateText) {
           try {

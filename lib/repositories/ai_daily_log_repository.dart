@@ -368,12 +368,12 @@ class AiDailyLogRepository {
   }
 
   /// Best-effort client caretaker notification during CareFlow AI emergency events.
-  Future<Map<String, dynamic>?> notifyEmergencyContactIfConfigured({
+  Future<Map<String, dynamic>> notifyEmergencyContactIfConfigured({
     required String emergencyMessage,
   }) async {
     try {
       final user = client.auth.currentUser;
-      if (user == null) return null;
+      if (user == null) return const {'notified': false};
 
       List<Map<String, dynamic>> contacts = [];
       try {
@@ -396,7 +396,7 @@ class AiDailyLogRepository {
         } catch (_) {}
       }
 
-      if (contacts.isEmpty) return null;
+      if (contacts.isEmpty) return const {'notified': false};
       final primary = contacts.first;
       final caretakerName = (primary['name'] ?? 'Emergency Contact').toString().trim();
       final caretakerPhone = (primary['phone'] ?? '').toString().trim();
@@ -431,12 +431,13 @@ class AiDailyLogRepository {
       }
 
       return {
+        'notified': notified,
+        'caretaker_notified': notified,
         'caretaker_name': caretakerName,
         'caretaker_phone': caretakerPhone,
-        'caretaker_notified': notified,
       };
     } catch (_) {
-      return null;
+      return const {'notified': false};
     }
   }
 }

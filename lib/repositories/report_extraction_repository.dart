@@ -62,6 +62,10 @@ class ReportExtractionRepository {
         row['mime_type'] ??= linkedMeta['mime_type'];
         row['file_size'] ??= linkedMeta['file_size'];
         row['file_url'] ??= linkedMeta['file_url'];
+        row['lab_name'] ??= linkedMeta['lab_name'];
+        row['summary'] ??= linkedMeta['summary'];
+        row['extracted_data'] ??= linkedMeta['extracted_data'];
+        row['structured_data'] ??= linkedMeta['structured_data'];
       }
       if (reportId.isNotEmpty) seenReportIds.add(reportId);
       if (storagePath.isNotEmpty) seenPaths.add(storagePath);
@@ -96,7 +100,12 @@ class ReportExtractionRepository {
         'file_size': m['file_size'],
         'report_date': m['report_date'],
         'report_type': m['report_type'] ?? 'Medical Report',
-        'plain_summary': m['description'] ?? '',
+        'lab_name': m['lab_name'],
+        'plain_summary': m['summary'] ?? m['description'] ?? '',
+        'extracted_data': m['extracted_data'] ?? m['structured_data'] ?? const <String, dynamic>{},
+        'structured_data': m['structured_data'] ?? m['extracted_data'] ?? const <String, dynamic>{},
+        'diagnosis': m['diagnosis'],
+        'medicines': m['medicines'] ?? const <Map<String, dynamic>>[],
         'extracted_metrics': const <Map<String, dynamic>>[],
         'flagged_findings': const <String>[],
         'created_at': m['created_at'],
@@ -136,6 +145,63 @@ class ReportExtractionRepository {
     return {'Authorization': 'Bearer ${session.accessToken}'};
   }
 
+  /// Normalizes MIME types for Gemini Vision (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`).
+  static String normalizeReportMimeType(
+    String rawMimeType,
+    String fileName,
+    Uint8List bytes,
+  ) {
+    if (bytes.length >= 4) {
+      if (bytes[0] == 0x89 &&
+          bytes[1] == 0x50 &&
+          bytes[2] == 0x4E &&
+          bytes[3] == 0x47) {
+        return 'image/png';
+      }
+      if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+        return 'image/jpeg';
+      }
+      if (bytes[0] == 0x25 &&
+          bytes[1] == 0x50 &&
+          bytes[2] == 0x44 &&
+          bytes[3] == 0x46) {
+        return 'application/pdf';
+      }
+      if (bytes.length >= 12 &&
+          bytes[0] == 0x52 &&
+          bytes[1] == 0x49 &&
+          bytes[2] == 0x46 &&
+          bytes[3] == 0x46 &&
+          bytes[8] == 0x57 &&
+          bytes[9] == 0x45 &&
+          bytes[10] == 0x42 &&
+          bytes[11] == 0x50) {
+        return 'image/webp';
+      }
+    }
+
+    final lower = rawMimeType.trim().toLowerCase();
+    if (lower == 'image/jpg' || lower == 'image/pjpeg') return 'image/jpeg';
+    if (lower == 'image/x-png') return 'image/png';
+    if (lower == 'image/jpeg' ||
+        lower == 'image/png' ||
+        lower == 'image/webp' ||
+        lower == 'image/heic' ||
+        lower == 'image/heif' ||
+        lower == 'application/pdf') {
+      return lower;
+    }
+
+    final ext = fileName.contains('.')
+        ? fileName.split('.').last.toLowerCase()
+        : '';
+    if (ext == 'png') return 'image/png';
+    if (ext == 'webp') return 'image/webp';
+    if (ext == 'pdf') return 'application/pdf';
+    if (ext == 'jpg' || ext == 'jpeg') return 'image/jpeg';
+    return 'application/pdf';
+  }
+
   /// Atomically uploads report binary to `careflow-reports` (${patientId}/...),
   /// analyzes it via `careflow-analyze-report`, and verifies Stage 4 Storage
   /// and PostgreSQL persistence before returning.
@@ -144,6 +210,7 @@ class ReportExtractionRepository {
     required String fileName,
     required Uint8List bytes,
     required String mimeType,
+    String? userNote,
     String? clinicId,
     String? doctorId,
     String? appointmentId,
@@ -153,6 +220,7 @@ class ReportExtractionRepository {
       throw Exception('Selected report file is empty.');
     }
 
+    final normalizedMime = normalizeReportMimeType(mimeType, fileName, bytes);
     final invokeHeaders = await _authHeaders();
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final cleanFileName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
@@ -165,34 +233,70 @@ class ReportExtractionRepository {
           storagePath,
           bytes,
           fileOptions: FileOptions(
-            contentType: mimeType,
+            contentType: normalizedMime,
             upsert: false,
           ),
         );
 
-    final fileBase64 = base64Encode(bytes);
-
-    // 2. Call Edge Function careflow-analyze-report (performs Stage 4 atomic link + extraction)
+    String? signedUrl;
     try {
-      final res = await client.functions.invoke(
-        'careflow-analyze-report',
-        headers: invokeHeaders,
-        body: {
+      signedUrl =
+          await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
+    } catch (_) {}
+
+    final fileBase64 = base64Encode(bytes);
+    final trimmedNote = userNote?.trim();
+
+    Map<String, dynamic> buildPayload({required bool includeBase64}) => {
           'patient_id': patientId,
           'file_name': fileName,
           'title': fileName,
           'storage_path': storagePath,
-          'mime_type': mimeType,
+          'file_path': storagePath,
+          if (signedUrl != null && signedUrl.isNotEmpty) 'signed_url': signedUrl,
+          if (signedUrl != null && signedUrl.isNotEmpty) 'file_url': signedUrl,
+          'mime_type': normalizedMime,
           'file_size': fileSizeKb,
-          'file_base64': fileBase64,
+          if (includeBase64) 'file_base64': fileBase64,
+          if (trimmedNote != null && trimmedNote.isNotEmpty)
+            'user_note': trimmedNote,
           if (clinicId != null && clinicId.isNotEmpty) 'clinic_id': clinicId,
           if (doctorId != null && doctorId.isNotEmpty) 'doctor_id': doctorId,
           if (appointmentId != null && appointmentId.isNotEmpty)
             'appointment_id': appointmentId,
           if (consultationId != null && consultationId.isNotEmpty)
             'consultation_id': consultationId,
-        },
-      );
+        };
+
+    // 2. Call Edge Function careflow-analyze-report (performs Stage 4 atomic link + extraction)
+    try {
+      late FunctionResponse res;
+      try {
+        res = await client.functions.invoke(
+          'careflow-analyze-report',
+          headers: invokeHeaders,
+          body: buildPayload(includeBase64: bytes.lengthInBytes <= 3500000),
+        );
+      } catch (firstErr) {
+        // Retry without base64 body so Edge Function pulls full-res file from signed_url / Storage
+        if (bytes.lengthInBytes > 1200000) {
+          res = await client.functions.invoke(
+            'careflow-analyze-report',
+            headers: invokeHeaders,
+            body: buildPayload(includeBase64: false),
+          );
+        } else {
+          rethrow;
+        }
+      }
+
+      if (res.status == 413 && bytes.lengthInBytes > 1000000) {
+        res = await client.functions.invoke(
+          'careflow-analyze-report',
+          headers: invokeHeaders,
+          body: buildPayload(includeBase64: false),
+        );
+      }
 
       Map<String, dynamic>? data;
       if (res.data is Map) {
@@ -220,6 +324,10 @@ class ReportExtractionRepository {
           if (data['report'] is Map) {
             extraction['report'] = data['report'];
           }
+          if (data['structured_data'] is Map) {
+            extraction['structured_data'] ??= data['structured_data'];
+            extraction['extracted_data'] ??= data['structured_data'];
+          }
           return extraction;
         }
         throw Exception(
@@ -239,11 +347,12 @@ class ReportExtractionRepository {
       // Since Storage upload already succeeded above, persist linked DB rows directly
       // only if PostgreSQL writes succeed; otherwise rethrow so UI never claims saved.
       final todayStr = DateTime.now().toIso8601String().split('T')[0];
-      final signedUrl = await client.storage
-          .from(bucketName)
-          .createSignedUrl(storagePath, 3600);
+      final fallbackSignedUrl = signedUrl ??
+          await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
       final summary =
-          'Uploaded "$fileName" ($todayStr) was archived in Storage. Automated AI metric extraction was unavailable right now.';
+          '1. **What Your Upload Contains:** "$fileName" ($todayStr) was uploaded to CareFlow.\n'
+          '2. **Reading Status:** Automatic AI reading hit a network or server error ($fnError).\n'
+          '3. **Next Step:** Please check your connection and try uploading once more, or show this file at [Nearest Clinics & Hospitals](clinic:search).';
 
       final savedReport = await client
           .from('careflow_reports')
@@ -259,10 +368,11 @@ class ReportExtractionRepository {
             'report_type': 'Medical Document',
             'report_date': todayStr,
             'description': summary,
-            'file_url': signedUrl,
+            'summary': summary,
+            'file_url': fallbackSignedUrl,
             'storage_path': storagePath,
             'file_name': cleanFileName,
-            'mime_type': mimeType,
+            'mime_type': normalizedMime,
             'file_size': fileSizeKb,
           })
           .select()
@@ -275,7 +385,7 @@ class ReportExtractionRepository {
             'report_id': savedReport['id'],
             'file_name': fileName,
             'storage_path': storagePath,
-            'mime_type': mimeType,
+            'mime_type': normalizedMime,
             'report_date': todayStr,
             'report_type': 'Medical Document',
             'plain_summary': summary,
@@ -291,13 +401,15 @@ class ReportExtractionRepository {
           .eq('id', savedReport['id']);
 
       final result = Map<String, dynamic>.from(savedExtraction);
-      result['signed_url'] = signedUrl;
+      result['signed_url'] = fallbackSignedUrl;
+      result['file_url'] = fallbackSignedUrl;
       result['persistence'] = {
         'storage_saved': true,
         'db_saved': true,
         'report_id': savedReport['id'],
         'extraction_id': savedExtraction['id'],
         'ai_fallback': true,
+        'error_detail': fnError.toString(),
       };
       return result;
     }

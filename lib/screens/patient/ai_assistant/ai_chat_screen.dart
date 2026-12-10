@@ -466,14 +466,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
           final alertRes = await _service.notifyEmergencyContactIfConfigured(
             emergencyMessage: userText,
           );
-          if (alertRes['notified'] == true) {
+          if (alertRes['notified'] == true ||
+              alertRes['caretaker_notified'] == true) {
             emergencyInfo['caretaker_notified'] = true;
-            if (alertRes['caretaker_name'] != null) {
-              emergencyInfo['caretaker_name'] = alertRes['caretaker_name'];
-            }
-            if (alertRes['caretaker_phone'] != null) {
-              emergencyInfo['caretaker_phone'] = alertRes['caretaker_phone'];
-            }
+          }
+          if (alertRes['caretaker_name'] != null &&
+              alertRes['caretaker_name'].toString().isNotEmpty) {
+            emergencyInfo['caretaker_name'] = alertRes['caretaker_name'];
+          }
+          if (alertRes['caretaker_phone'] != null &&
+              alertRes['caretaker_phone'].toString().isNotEmpty) {
+            emergencyInfo['caretaker_phone'] = alertRes['caretaker_phone'];
           }
         } catch (_) {}
       }
@@ -859,7 +862,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
       );
       if (file == null) return;
 
-      final bytes = await file.readAsBytes();
+      var bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        try {
+          bytes = await file.xFile.readAsBytes();
+        } catch (_) {}
+      }
       if (bytes.isEmpty) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -873,13 +881,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
           (file.name.contains('.')
               ? file.name.split('.').last.toLowerCase()
               : 'pdf');
-      final mimeType = rawExt == 'pdf'
-          ? 'application/pdf'
-          : rawExt == 'png'
-              ? 'image/png'
-              : rawExt == 'webp'
-                  ? 'image/webp'
-                  : 'image/jpeg';
+      final guessMime = (file.xFile.mimeType ?? '').trim().isNotEmpty
+          ? file.xFile.mimeType!
+          : (rawExt == 'pdf'
+              ? 'application/pdf'
+              : rawExt == 'png'
+                  ? 'image/png'
+                  : rawExt == 'webp'
+                      ? 'image/webp'
+                      : 'image/jpeg');
+      final mimeType = ReportAnalysisService.normalizeMimeType(
+        guessMime,
+        file.name,
+        bytes,
+      );
 
       if (mounted) {
         setState(() {
@@ -980,6 +995,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           fileName: displayFileName,
           bytes: bytes,
           mimeType: mimeType,
+          userNote: userNote,
         );
       }
 
@@ -996,35 +1012,89 @@ class _AiChatScreenState extends State<AiChatScreen> {
         );
       }
 
+      final rawStructured =
+          extraction['extracted_data'] ?? extraction['structured_data'];
+      final extractedData = rawStructured is Map
+          ? Map<String, dynamic>.from(rawStructured)
+          : <String, dynamic>{};
+
       final summary = (extraction['plain_summary'] ??
+              extractedData['summary'] ??
               'Your file "$displayFileName" was analyzed and saved.')
           .toString()
           .trim();
-      final type = (extraction['report_type'] ?? 'Medical Report').toString();
-      final date = (extraction['report_date'] ?? '').toString().trim();
-      final diagnosis = (extraction['diagnosis'] ?? '').toString().trim();
-      final metrics = extraction['extracted_metrics'] is List
-          ? (extraction['extracted_metrics'] as List)
+      final type = (extraction['report_type'] ??
+              extractedData['report_type'] ??
+              'Medical Report')
+          .toString();
+      final date =
+          (extraction['report_date'] ?? extractedData['report_date'] ?? '')
+              .toString()
+              .trim();
+      final diagnosis =
+          (extraction['diagnosis'] ?? extractedData['diagnosis'] ?? '')
+              .toString()
+              .trim();
+      final labName =
+          (extraction['lab_name'] ?? extractedData['lab_name'] ?? '')
+              .toString()
+              .trim();
+      final rawMetrics =
+          extraction['extracted_metrics'] ?? extractedData['extracted_metrics'];
+      final metrics = rawMetrics is List
+          ? rawMetrics
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList()
           : <Map<String, dynamic>>[];
-      final medicines = extraction['medicines'] is List
-          ? (extraction['medicines'] as List)
+      final rawMedicines =
+          extraction['medicines'] ?? extractedData['medicines'];
+      final medicines = rawMedicines is List
+          ? rawMedicines
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))
               .toList()
           : <Map<String, dynamic>>[];
-      final flagged = _cleanList(extraction['flagged_findings']);
+      final rawBillItems =
+          extraction['bill_items'] ?? extractedData['bill_items'];
+      final billItems = rawBillItems is List
+          ? rawBillItems
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
+          : <Map<String, dynamic>>[];
+      final totalAmount =
+          (extraction['total_amount'] ?? extractedData['total_amount'] ?? '')
+              .toString()
+              .trim();
+      final rawDocMeta =
+          extraction['document_meta'] ?? extractedData['document_meta'];
+      final documentMeta = rawDocMeta is Map
+          ? Map<String, dynamic>.from(rawDocMeta)
+          : <String, dynamic>{};
+      if (labName.isNotEmpty) {
+        documentMeta['lab_name'] ??= labName;
+      }
+      if (date.isNotEmpty) {
+        documentMeta['report_date'] ??= date;
+      }
+      if (totalAmount.isNotEmpty) {
+        documentMeta['total_amount'] ??= totalAmount;
+      }
+
+      final flagged = _cleanList(
+        extraction['flagged_findings'] ?? extractedData['flagged_findings'],
+      );
 
       final lines = <String>[
-        '**$type${date.isNotEmpty ? ' ($date)' : ''}**',
+        '**$type${labName.isNotEmpty ? ' • $labName' : ''}${date.isNotEmpty ? ' ($date)' : ''}**',
         summary,
       ];
-      if (diagnosis.isNotEmpty) {
+      if (diagnosis.isNotEmpty &&
+          !summary.toLowerCase().contains(diagnosis.toLowerCase())) {
         lines.add('**Diagnosis Noted:** $diagnosis');
       }
-      if (flagged.isNotEmpty) {
+      if (flagged.isNotEmpty && metrics.isEmpty) {
         lines.add('**Key Highlights:** ${flagged.join(' • ')}');
       }
 
@@ -1037,12 +1107,16 @@ class _AiChatScreenState extends State<AiChatScreen> {
           if (lastIdx != -1) {
             _logs[lastIdx] = {
               'id': ?logId,
-              'raw_message': 'Uploaded medical report: $displayFileName',
+              'raw_message': bubbleMessage,
               'ai_reply': lines.join('\n\n'),
               'structured_tags': {
                 'diagnosis': diagnosis,
+                'lab_name': labName,
+                'document_meta': documentMeta,
                 'medicines': medicines,
                 'extracted_metrics': metrics,
+                'bill_items': billItems,
+                'total_amount': totalAmount,
               },
               'saved_memories': const <Map<String, dynamic>>[],
               'persistence': persistence,
@@ -1778,6 +1852,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
   }
 
   Widget _buildReportExtractionCard(Map<String, dynamic> tags) {
+    final docMeta = tags['document_meta'] is Map
+        ? Map<String, dynamic>.from(tags['document_meta'] as Map)
+        : <String, dynamic>{};
     final metrics = tags['extracted_metrics'] is List
         ? (tags['extracted_metrics'] as List)
             .whereType<Map>()
@@ -1790,9 +1867,38 @@ class _AiChatScreenState extends State<AiChatScreen> {
             .map((e) => Map<String, dynamic>.from(e))
             .toList()
         : <Map<String, dynamic>>[];
-    if (metrics.isEmpty && medicines.isEmpty) {
+    final billItems = tags['bill_items'] is List
+        ? (tags['bill_items'] as List)
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+    final totalAmount =
+        (tags['total_amount'] ?? docMeta['total_amount'] ?? '').toString().trim();
+    final labName =
+        (tags['lab_name'] ?? docMeta['lab_name'] ?? '').toString().trim();
+
+    if (metrics.isEmpty &&
+        medicines.isEmpty &&
+        billItems.isEmpty &&
+        totalAmount.isEmpty &&
+        labName.isEmpty) {
       return const SizedBox.shrink();
     }
+
+    final metaDetails = <String>[
+      if (labName.isNotEmpty) labName,
+      if ((docMeta['report_date'] ?? '').toString().trim().isNotEmpty)
+        'Date: ${docMeta['report_date']}',
+      if ((docMeta['lab_number'] ?? '').toString().trim().isNotEmpty)
+        'No: ${docMeta['lab_number']}',
+      if ((docMeta['bill_no'] ?? '').toString().trim().isNotEmpty)
+        'Bill No: ${docMeta['bill_no']}',
+      if ((docMeta['patient_name'] ?? '').toString().trim().isNotEmpty)
+        'Patient: ${docMeta['patient_name']}',
+      if ((docMeta['referred_by'] ?? '').toString().trim().isNotEmpty)
+        'Ref By: ${docMeta['referred_by']}',
+    ];
 
     return Container(
       key: const Key('report_structured_card'),
@@ -1806,6 +1912,27 @@ class _AiChatScreenState extends State<AiChatScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (metaDetails.isNotEmpty) ...[
+            const Text(
+              'Document & Clinic Details',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              metaDetails.join(' • '),
+              style: const TextStyle(
+                fontSize: 11,
+                color: AppColors.textSecondary,
+                height: 1.35,
+              ),
+            ),
+            if (metrics.isNotEmpty || medicines.isNotEmpty || billItems.isNotEmpty)
+              const SizedBox(height: 8),
+          ],
           if (metrics.isNotEmpty) ...[
             const Text(
               'Extracted Lab Values & Normal Ranges',
@@ -1816,50 +1943,86 @@ class _AiChatScreenState extends State<AiChatScreen> {
               ),
             ),
             const SizedBox(height: 6),
-            for (final m in metrics.take(6))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Row(
-                  children: [
-                    Expanded(
-                      flex: 3,
-                      child: Text(
-                        (m['name'] ?? 'Test').toString(),
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
+            for (final m in metrics) ...[
+              Builder(
+                builder: (context) {
+                  final rawFlag = (m['status'] ?? m['flag'] ?? 'Normal')
+                      .toString()
+                      .trim();
+                  final lowerFlag = rawFlag.toLowerCase();
+                  final isAbnormal = lowerFlag == 'high' || lowerFlag == 'low';
+                  final rangeText =
+                      (m['normal_range'] ?? m['reference_range'] ?? '')
+                          .toString()
+                          .trim();
+                  final meaning =
+                      (m['simple_meaning'] ?? '').toString().trim();
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(
+                              flex: 3,
+                              child: Text(
+                                (m['name'] ?? m['test_name'] ?? 'Test')
+                                    .toString(),
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Expanded(
+                              flex: 2,
+                              child: Text(
+                                '${m['value'] ?? m['result'] ?? '-'} ${m['unit'] ?? ''} ($rawFlag)'
+                                    .trim(),
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: isAbnormal
+                                      ? AppColors.error
+                                      : const Color(0xFF15803D),
+                                ),
+                              ),
+                            ),
+                            if (rangeText.isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              Expanded(
+                                flex: 3,
+                                child: Text(
+                                  'Ref: $rangeText',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                      ),
-                    ),
-                    Expanded(
-                      flex: 2,
-                      child: Text(
-                        '${m['value'] ?? '-'} ${m['unit'] ?? ''}'.trim(),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          color: (m['status']?.toString().toLowerCase() ==
-                                      'high' ||
-                                  m['status']?.toString().toLowerCase() == 'low')
-                              ? AppColors.error
-                              : const Color(0xFF15803D),
-                        ),
-                      ),
-                    ),
-                    if ((m['normal_range'] ?? '').toString().trim().isNotEmpty)
-                      Expanded(
-                        flex: 3,
-                        child: Text(
-                          'Ref: ${m['normal_range']}',
-                          style: const TextStyle(
-                            fontSize: 10.5,
-                            color: AppColors.textSecondary,
+                        if (meaning.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1.5),
+                            child: Text(
+                              meaning,
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
-                  ],
-                ),
+                      ],
+                    ),
+                  );
+                },
               ),
+            ],
           ],
           if (medicines.isNotEmpty) ...[
             if (metrics.isNotEmpty) const SizedBox(height: 6),
@@ -1877,7 +2040,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
               runSpacing: 6,
               children: medicines.map((m) {
                 final medName = (m['name'] ?? 'Medicine').toString();
-                final dose = (m['dosage'] ?? '').toString();
+                final dose = (m['dosage'] ?? '').toString().trim();
+                final timing = (m['timing'] ?? '').toString().trim();
+                final duration = (m['duration'] ?? '').toString().trim();
+                final details = [dose, timing, duration]
+                    .where((s) => s.isNotEmpty)
+                    .join(' • ');
                 return ActionChip(
                   avatar: const Icon(
                     Icons.medication_rounded,
@@ -1885,7 +2053,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     color: Color(0xFF047857),
                   ),
                   label: Text(
-                    dose.isNotEmpty ? '$medName ($dose)' : medName,
+                    details.isNotEmpty ? '$medName ($details)' : medName,
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -1899,6 +2067,66 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 );
               }).toList(),
             ),
+          ],
+          if (billItems.isNotEmpty || totalAmount.isNotEmpty) ...[
+            if (metrics.isNotEmpty || medicines.isNotEmpty)
+              const SizedBox(height: 8),
+            const Text(
+              'Bill & Receipt Charges',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 4),
+            for (final item in billItems)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        (item['description'] ?? item['name'] ?? 'Charge')
+                            .toString(),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    Text(
+                      (item['amount'] ?? '').toString(),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (totalAmount.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Total Paid',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      totalAmount,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.primaryBlue,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
           ],
         ],
       ),
