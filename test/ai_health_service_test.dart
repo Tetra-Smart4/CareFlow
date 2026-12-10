@@ -254,5 +254,61 @@ void main() {
       const already = 'Take [Dolo 650](medicine:Dolo%20650) safely.';
       expect(enrichMedicineMarkdownLinks(already), equals(already));
     });
+
+    test('sendMessage preserves emergency_info and nearby_hospitals cleanly', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        await utf8.decoder.bind(req).join();
+        req.response.headers.contentType = ContentType.json;
+        req.response.statusCode = 200;
+        req.response.write(jsonEncode({
+          'mode': 'emergency',
+          'response': '1. **What To Do First:** Call 108 now.',
+          'is_emergency': true,
+          'emergency_info': {
+            'ambulance_number': '108',
+            'helpline_number': '112',
+            'first_aid_steps': ['1. Keep still.', '2. Press clean cloth on bleeding.'],
+            'caretaker_notified': true,
+            'caretaker_name': 'Amma',
+          },
+          'nearby_hospitals': [
+            {
+              'id': 'h-1',
+              'name': 'City Hospital',
+              'phone': '+919876543210',
+              'distance_km': 1.1,
+            },
+          ],
+          'log_to_timeline': false,
+          'persistence': {'db_saved': true, 'chat_saved': true},
+        }));
+        await req.response.close();
+      });
+
+      final client = SupabaseClient(
+        'http://127.0.0.1:${server.port}',
+        'sb_publishable_test_key',
+        accessToken: () async => 'user_jwt_token_123',
+      );
+      addTearDown(client.dispose);
+
+      final service = AiHealthService(
+        repository: AiDailyLogRepository(client: client),
+      );
+
+      final res = await service.sendMessage(message: 'road accident emergency');
+      expect(res['is_emergency'], isTrue);
+      expect(res['emergency_info']['ambulance_number'], '108');
+      expect(res['nearby_hospitals'], hasLength(1));
+      expect(res['nearby_hospitals'][0]['phone'], '+919876543210');
+
+      final fallbackNotify = await service.notifyEmergencyContactIfConfigured(
+        emergencyMessage: 'road accident emergency',
+      );
+      expect(fallbackNotify['notified'], isFalse);
+    });
   });
 }

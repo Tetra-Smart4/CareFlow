@@ -324,7 +324,7 @@ class AiDailyLogRepository {
     }
   }
 
-  /// Loads approved clinics & hospitals for clickable medicine/clinic deep links.
+  /// Loads approved clinics & hospitals for clickable medicine/clinic/emergency links.
   Future<List<Map<String, dynamic>>> fetchNearbyClinics({
     String? specialtyHint,
     int limit = 25,
@@ -333,11 +333,15 @@ class AiDailyLogRepository {
       final res = await client
           .from('clinics')
           .select(
-            'id, name, address, city, state, pincode, phone, clinic_type, latitude, longitude, rating, status',
+            'id, name, address, city, state, pincode, phone, clinic_type, latitude, longitude, rating, status, is_approved',
           )
-          .eq('status', 'approved')
+          .or('status.eq.approved,is_approved.eq.true')
           .limit(limit);
-      final list = List<Map<String, dynamic>>.from(res);
+      final list = List<Map<String, dynamic>>.from(res).where((c) {
+        final st = (c['status'] ?? '').toString().toLowerCase();
+        if (st == 'rejected' || st == 'suspended') return false;
+        return st == 'approved' || c['is_approved'] == true;
+      }).toList();
       if (specialtyHint != null && specialtyHint.trim().isNotEmpty) {
         final hint = specialtyHint.trim().toLowerCase();
         list.sort((a, b) {
@@ -360,6 +364,79 @@ class AiDailyLogRepository {
     } catch (e) {
       _logError('[AiDailyLogRepository] fetchNearbyClinics failed: $e');
       return [];
+    }
+  }
+
+  /// Best-effort client caretaker notification during CareFlow AI emergency events.
+  Future<Map<String, dynamic>?> notifyEmergencyContactIfConfigured({
+    required String emergencyMessage,
+  }) async {
+    try {
+      final user = client.auth.currentUser;
+      if (user == null) return null;
+
+      List<Map<String, dynamic>> contacts = [];
+      try {
+        final rows = await client
+            .from('emergency_contacts')
+            .select()
+            .eq('patient_id', user.id)
+            .limit(3);
+        contacts = List<Map<String, dynamic>>.from(rows);
+      } catch (_) {}
+
+      if (contacts.isEmpty) {
+        try {
+          final rows = await client
+              .from('careflow_emergency_contacts')
+              .select()
+              .eq('patient_id', user.id)
+              .limit(3);
+          contacts = List<Map<String, dynamic>>.from(rows);
+        } catch (_) {}
+      }
+
+      if (contacts.isEmpty) return null;
+      final primary = contacts.first;
+      final caretakerName = (primary['name'] ?? 'Emergency Contact').toString().trim();
+      final caretakerPhone = (primary['phone'] ?? '').toString().trim();
+
+      String patientName = 'CareFlow Patient';
+      try {
+        final prof = await client
+            .from('profiles')
+            .select('full_name')
+            .eq('id', user.id)
+            .maybeSingle();
+        if (prof?['full_name'] != null &&
+            prof!['full_name'].toString().trim().isNotEmpty) {
+          patientName = prof['full_name'].toString().trim();
+        }
+      } catch (_) {}
+
+      var notified = false;
+      for (final c in contacts) {
+        final uid = c['caretaker_user_id']?.toString().trim();
+        if (uid != null && uid.isNotEmpty) {
+          await client.from('careflow_notifications').insert({
+            'user_id': uid,
+            'title': 'Emergency Alert',
+            'body':
+                'Emergency Alert: $patientName reported an urgent situation ("${emergencyMessage.trim()}") in CareFlow AI. Please check on them right away.',
+            'type': 'emergency_alert',
+            'is_read': false,
+          });
+          notified = true;
+        }
+      }
+
+      return {
+        'caretaker_name': caretakerName,
+        'caretaker_phone': caretakerPhone,
+        'caretaker_notified': notified,
+      };
+    } catch (_) {
+      return null;
     }
   }
 }

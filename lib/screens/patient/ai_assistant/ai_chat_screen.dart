@@ -376,6 +376,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
         : null;
 
     final resolvedId = savedLog?['id'] ?? fallbackId;
+    final tagsMap = result['structured_tags'] is Map
+        ? Map<String, dynamic>.from(result['structured_tags'] as Map)
+        : null;
+    final isEmergency =
+        result['is_emergency'] == true || tagsMap?['is_emergency'] == true;
+    final emergencyInfo = result['emergency_info'] is Map
+        ? Map<String, dynamic>.from(result['emergency_info'] as Map)
+        : (tagsMap?['emergency_info'] is Map
+            ? Map<String, dynamic>.from(tagsMap!['emergency_info'] as Map)
+            : null);
+    final rawHospitals =
+        result['nearby_hospitals'] ?? tagsMap?['nearby_hospitals'];
+    final nearbyHospitals = rawHospitals is List
+        ? rawHospitals
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
 
     return {
       'id': ?resolvedId,
@@ -393,12 +411,88 @@ class _AiChatScreenState extends State<AiChatScreen> {
       'care_diagram': ?careDiagram,
       if (generatedImageUrl != null && generatedImageUrl.isNotEmpty)
         'generated_image_url': generatedImageUrl,
+      if (isEmergency) 'is_emergency': true,
+      'emergency_info': ?emergencyInfo,
+      if (nearbyHospitals.isNotEmpty) 'nearby_hospitals': nearbyHospitals,
       'log_date': result['log_date'],
       'created_at':
           savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
       'is_error':
           result['is_error'] == true || persistence['db_saved'] == false,
     };
+  }
+
+  Future<Map<String, dynamic>> _enrichResultWithEmergencyAndHospitals(
+    String userText,
+    Map<String, dynamic> rawResult,
+  ) async {
+    final result = Map<String, dynamic>.from(rawResult);
+    final tags = result['structured_tags'] is Map
+        ? Map<String, dynamic>.from(result['structured_tags'] as Map)
+        : <String, dynamic>{};
+
+    final isEmergency = result['is_emergency'] == true ||
+        tags['is_emergency'] == true ||
+        CareFlowAiEmergencyHelper.isEmergencyText(userText);
+
+    final rawNearby = result['nearby_hospitals'] ?? tags['nearby_hospitals'];
+    var nearby = rawNearby is List
+        ? rawNearby
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList()
+        : <Map<String, dynamic>>[];
+
+    final rawInfo = result['emergency_info'] ?? tags['emergency_info'];
+    final emergencyInfo = rawInfo is Map
+        ? Map<String, dynamic>.from(rawInfo)
+        : <String, dynamic>{};
+
+    if (isEmergency) {
+      if (nearby.isEmpty) {
+        try {
+          if (widget.nearbyClinicsLoaderForTesting != null) {
+            nearby = await widget.nearbyClinicsLoaderForTesting!('emergency');
+          } else {
+            nearby = await _service.fetchNearbyClinics(
+              specialtyHint: 'emergency',
+            );
+          }
+        } catch (_) {}
+      }
+
+      if (emergencyInfo['caretaker_notified'] != true) {
+        try {
+          final alertRes = await _service.notifyEmergencyContactIfConfigured(
+            emergencyMessage: userText,
+          );
+          if (alertRes['notified'] == true) {
+            emergencyInfo['caretaker_notified'] = true;
+            if (alertRes['caretaker_name'] != null) {
+              emergencyInfo['caretaker_name'] = alertRes['caretaker_name'];
+            }
+            if (alertRes['caretaker_phone'] != null) {
+              emergencyInfo['caretaker_phone'] = alertRes['caretaker_phone'];
+            }
+          }
+        } catch (_) {}
+      }
+
+      final rawSteps = emergencyInfo['first_aid_steps'];
+      if (rawSteps is! List || rawSteps.isEmpty) {
+        emergencyInfo['first_aid_steps'] =
+            CareFlowAiEmergencyHelper.firstAidStepsForEmergency(userText);
+      }
+      emergencyInfo['ambulance_number'] ??= '108';
+      emergencyInfo['helpline_number'] ??= '112';
+      result['is_emergency'] = true;
+      result['emergency_info'] = emergencyInfo;
+    }
+
+    if (nearby.isNotEmpty) {
+      result['nearby_hospitals'] = nearby;
+    }
+    return result;
   }
 
   Future<void> _sendMessage([String? presetMessage]) async {
@@ -423,12 +517,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _scrollToBottom();
 
     final locationCtx = await _tryGetLocationContext();
-    final result = await _service.sendMessage(
+    final rawResult = await _service.sendMessage(
       message: text,
       targetDate: _selectedDateStr,
       history: history,
       location: locationCtx,
     );
+    final result = await _enrichResultWithEmergencyAndHospitals(text, rawResult);
 
     if (mounted) {
       setState(() {
@@ -474,7 +569,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
     });
 
     final locationCtx = await _tryGetLocationContext();
-    final result = (logId != null && logId.isNotEmpty)
+    final rawResult = (logId != null && logId.isNotEmpty)
         ? await _service.editAndRegenerateMessage(
             logId: logId,
             updatedMessage: edited,
@@ -488,6 +583,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
             history: history,
             location: locationCtx,
           );
+    final result = await _enrichResultWithEmergencyAndHospitals(edited, rawResult);
 
     if (!mounted) return;
     setState(() {
@@ -1354,6 +1450,32 @@ class _AiChatScreenState extends State<AiChatScreen> {
         final generatedImageUrl = (log['generated_image_url'] ??
                 structuredTags?['generated_image_url'])
             ?.toString();
+        final emergencyInfo = log['emergency_info'] is Map
+            ? Map<String, dynamic>.from(log['emergency_info'] as Map)
+            : (structuredTags?['emergency_info'] is Map
+                ? Map<String, dynamic>.from(
+                    structuredTags!['emergency_info'] as Map)
+                : null);
+        final rawNearbyHospitals =
+            log['nearby_hospitals'] ?? structuredTags?['nearby_hospitals'];
+        final nearbyHospitals = rawNearbyHospitals is List
+            ? rawNearbyHospitals
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
+            : <Map<String, dynamic>>[];
+        final isEmergency = log['is_emergency'] == true ||
+            structuredTags?['is_emergency'] == true ||
+            CareFlowAiEmergencyHelper.isEmergencyText(rawMessage);
+        final emergencySteps = emergencyInfo?['first_aid_steps'] is List &&
+                (emergencyInfo!['first_aid_steps'] as List).isNotEmpty
+            ? (emergencyInfo['first_aid_steps'] as List)
+                .map((e) => e.toString())
+                .toList()
+            : (isEmergency
+                ? CareFlowAiEmergencyHelper.firstAidStepsForEmergency(
+                    rawMessage)
+                : const <String>[]);
         final timeLabel = _formatTimestamp(log['created_at']);
 
         return Column(
@@ -1567,6 +1689,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             ],
                           ),
                           const SizedBox(height: 10),
+                          if (isEmergency) ...[
+                            CareFlowEmergencyActionCard(
+                              firstAidSteps: emergencySteps,
+                              nearestHospitals: nearbyHospitals,
+                              caretakerNotified:
+                                  emergencyInfo?['caretaker_notified'] == true,
+                              caretakerName:
+                                  emergencyInfo?['caretaker_name']?.toString(),
+                              caretakerPhone:
+                                  emergencyInfo?['caretaker_phone']?.toString(),
+                              launchUrlCallback: widget.launchUrlForTesting,
+                            ),
+                            const SizedBox(height: 10),
+                          ],
                           CareFlowFormattedMessageBody(
                             text: aiReply,
                             onMedicineTap: (medName) =>
@@ -1574,6 +1710,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             onClinicTap: (query) =>
                                 _openNearestClinicsSheet(clinicQuery: query),
                           ),
+                          if (!isEmergency && nearbyHospitals.isNotEmpty)
+                            CareFlowNearestHospitalsCard(
+                              hospitals: nearbyHospitals,
+                              launchUrlCallback: widget.launchUrlForTesting,
+                            ),
                           if (careDiagram != null ||
                               (generatedImageUrl != null &&
                                   generatedImageUrl.isNotEmpty))
@@ -2168,11 +2309,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     if (dist != null)
                       Text(
-                        '$dist km away  ',
+                        '$dist km away',
                         style: const TextStyle(
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
@@ -2187,7 +2331,26 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           color: AppColors.primaryBlue,
                         ),
                       ),
-                    const Spacer(),
+                    if ((d['clinic_phone'] ?? '').toString().trim().isNotEmpty)
+                      OutlinedButton.icon(
+                        onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                          d['clinic_phone'].toString(),
+                          context: context,
+                          launchUrlCallback: widget.launchUrlForTesting,
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          minimumSize: Size.zero,
+                        ),
+                        icon: const Icon(Icons.call_rounded, size: 14),
+                        label: Text(
+                          'Call ${d['clinic_phone']}',
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
                     FilledButton(
                       onPressed: () {
                         Navigator.pushNamed(

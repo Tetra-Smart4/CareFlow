@@ -729,7 +729,7 @@ function stage1Understand(params: {
   }
 
   const hasRedFlagTerms =
-    /\b(chest pain|shortness of breath|difficulty breathing|can't breathe|fainted|unconscious|stroke|paralysis|severe bleeding|suicidal|anaphylaxis|swelling of throat)\b/i.test(
+    /\b(accident|road\s+accident|car\s+crash|bike\s+crash|heavy\s+bleeding|severe\s+bleeding|bleeding|chest\s+pain|heart\s+attack|shortness\s+of\s+breath|difficulty\s+breathing|can'?t\s+breathe|not\s+breathing|stopped\s+breathing|choking|fainted|unconscious|stroke|paralysis|seizure|fits|snake\s+bite|poison|burn|burns|severe\s+burn|broken\s+bone|fracture|head\s+injury|suicidal|anaphylaxis|swelling\s+of\s+throat|emergency|ambulance)\b/i.test(
       lower,
     );
 
@@ -739,7 +739,7 @@ function stage1Understand(params: {
   const durationHint = durationMatch ? durationMatch[0].trim() : null;
 
   const isCareProcedureIntent =
-    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm|take\s+care)|what\s+(?:should\s+i\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration|diabet|sugar|thyroid)\b/i.test(
+    /\b(how\s+to\s+(?:cure|treat|recover|manage|relieve|stop|reduce|calm|take\s+care)|what\s+(?:should\s+i\s+do|procedure|steps|to\s+do|remedy|remedies)|home\s+(?:care|remedy|remedies|treatment)|recover\s+from|get\s+rid\s+of|cold|cough|sore\s+throat|fever|acidity|indigestion|headache|body\s+ache|dehydration|diabet|sugar|thyroid|cut|wound|sprain|pain|vomit|diarrhea)\b/i.test(
       lower,
     ) && !hasRedFlagTerms;
 
@@ -771,6 +771,65 @@ function stage1Understand(params: {
   };
 }
 
+function extractFeeSafe(row: Record<string, unknown>): number | null {
+  const status = String(row.proposal_status ?? "").trim().toLowerCase();
+  if (status && status !== "approved") {
+    const raw = row.approved_fee;
+    return typeof raw === "number" ? raw : null;
+  }
+  for (const k of ["approved_fee", "consultation_fee", "fee", "amount", "proposed_fee"]) {
+    const val = row[k];
+    if (typeof val === "number") return val;
+    if (val != null) {
+      const n = Number(val);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
+function buildEmergencyFirstAidSteps(message: string): string[] {
+  const lower = message.toLowerCase();
+  if (/\b(accident|road accident|crash|bleeding|wound|cut|fracture|broken bone|head injury)\b/i.test(lower)) {
+    return [
+      "1. Keep the hurt person still and move them out of traffic only if it is safe.",
+      "2. Press a clean cloth firmly on any bleeding cut to help stop blood flow.",
+      "3. Do not give food or water if the person is dizzy, vomiting, or cannot wake up.",
+      "4. Call Ambulance 108 or 112 right now and wait with them until help arrives.",
+    ];
+  }
+  if (/\b(chest pain|heart attack|breathing|breathe|choking|stroke|paralysis)\b/i.test(lower)) {
+    return [
+      "1. Help the person sit or lie down comfortably and loosen tight clothes around the neck.",
+      "2. Do not make them walk or climb stairs.",
+      "3. Keep fresh air around them and stay calm until help reaches.",
+      "4. Call Ambulance 108 or 112 right now.",
+    ];
+  }
+  if (/\b(burn|burns)\b/i.test(lower)) {
+    return [
+      "1. Hold the burned skin under cool (not ice-cold) running water for 10 to 20 minutes.",
+      "2. Gently remove tight rings or watches before swelling starts.",
+      "3. Cover loosely with a clean cloth—do NOT put butter, oil, or toothpaste on burns.",
+      "4. Call Ambulance 108 or go to the nearest hospital right away.",
+    ];
+  }
+  if (/\b(snake|bite|poison)\b/i.test(lower)) {
+    return [
+      "1. Keep the person calm and keep the bitten arm or leg completely still.",
+      "2. Keep the bitten area lower than the heart while waiting for help.",
+      "3. Do NOT cut the skin, suck the bite, or tie a tight rope around it.",
+      "4. Call Ambulance 108 or 112 and take them to the nearest hospital right away.",
+    ];
+  }
+  return [
+    "1. Call Ambulance 108 or Emergency Helpline 112 right now.",
+    "2. Keep the person safe, still, and breathing comfortably.",
+    "3. Do not give food or drinks if they feel faint or sleepy.",
+    "4. Contact a family member or go to the nearest hospital immediately.",
+  ];
+}
+
 /**
  * STAGE 2: RETRIEVE
  * Executes parallel SQL retrieval across Layers 1, 2, 3, internal verified
@@ -782,8 +841,10 @@ async function stage2Retrieve(params: {
   understand: UnderstandResult;
 }) {
   const { supabaseClient, patientId, understand } = params;
-  const { dateRange, medicineHints, isMedicineIntent, isDoctorIntent } =
+  const { dateRange, medicineHints, isMedicineIntent, isDoctorIntent, isCareProcedureIntent, hasRedFlagTerms } =
     understand;
+  const shouldFetchHospitals =
+    isDoctorIntent || isCareProcedureIntent || isMedicineIntent || hasRedFlagTerms;
   const targetQueryDate = dateRange.targetDate;
   const rangeStart = dateRange.startDate;
   const rangeEnd = dateRange.endDate;
@@ -1072,20 +1133,20 @@ async function stage2Retrieve(params: {
         )
       : Promise.resolve([]),
 
-    // NEARBY DOCTOR & CLINIC DISCOVERY (only when doctor/specialty/red-flag intent)
-    isDoctorIntent
+    // NEARBY HOSPITAL & DOCTOR DISCOVERY
+    shouldFetchHospitals
       ? safeQueryRows(
           "clinics",
           supabaseClient
             .from("clinics")
             .select(
-              "id, name, address, city, state, pincode, phone, clinic_type, status, latitude, longitude, rating, review_count",
+              "id, name, address, city, state, pincode, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count",
             )
-            .eq("status", "approved")
+            .or("status.eq.approved,is_approved.eq.true")
             .limit(40),
         )
       : Promise.resolve([]),
-    isDoctorIntent
+    shouldFetchHospitals
       ? safeQueryRows(
           "clinic_doctors",
           supabaseClient
@@ -1094,32 +1155,29 @@ async function stage2Retrieve(params: {
               "clinic_id, doctor_id, active, status, is_available, consultation_fee",
             )
             .eq("active", true)
-            .eq("status", "active")
+            .in("status", ["active", "approved"])
             .limit(80),
         )
       : Promise.resolve([]),
-    isDoctorIntent
+    shouldFetchHospitals
       ? safeQueryRows(
           "doctors",
           supabaseClient
             .from("doctors")
-            .select(
-              "id, doctor_id, specialization, qualification, experience, consultation_fee, is_available, rating, review_count",
-            )
+            .select("*")
             .limit(80),
         )
       : Promise.resolve([]),
-    isDoctorIntent
+    shouldFetchHospitals
       ? safeQueryRows(
           "careflow_doctor_clinic_fees",
           supabaseClient
             .from("careflow_doctor_clinic_fees")
-            .select("clinic_id, doctor_id, approved_fee, proposal_status")
-            .eq("proposal_status", "approved")
+            .select("*")
             .limit(80),
         )
       : Promise.resolve([]),
-    isDoctorIntent
+    shouldFetchHospitals
       ? safeQueryRows(
           "careflow_doctor_availability",
           supabaseClient
@@ -1132,7 +1190,7 @@ async function stage2Retrieve(params: {
 
   // Fetch doctor profile names if doctor matches are relevant
   let doctorProfiles: Array<Record<string, unknown>> = [];
-  if (isDoctorIntent && clinicDoctorsRes.length > 0) {
+  if (shouldFetchHospitals && clinicDoctorsRes.length > 0) {
     const docIds = Array.from(
       new Set(
         clinicDoctorsRes
@@ -1177,8 +1235,9 @@ async function stage2Retrieve(params: {
   }
   const feeByPair = new Map<string, number>();
   for (const f of clinicFeesRes) {
-    if (typeof f.approved_fee === "number") {
-      feeByPair.set(`${f.clinic_id}:${f.doctor_id}`, f.approved_fee);
+    const val = extractFeeSafe(f);
+    if (val !== null && f.clinic_id && f.doctor_id) {
+      feeByPair.set(`${f.clinic_id}:${f.doctor_id}`, val);
     }
   }
   const availDaysByPair = new Map<string, number[]>();
@@ -1248,6 +1307,9 @@ async function stage2Retrieve(params: {
       clinic_name: clinic.name ?? "CareFlow Clinic",
       clinic_city: clinicCity,
       clinic_address: clinic.address ?? "",
+      clinic_phone: String(clinic.phone ?? "").trim(),
+      clinic_latitude: cLat,
+      clinic_longitude: cLng,
       approved_fee: fee,
       rating: ratingVal,
       review_count: docRow.review_count ?? clinic.review_count ?? 0,
@@ -1257,6 +1319,45 @@ async function stage2Retrieve(params: {
       is_available: assoc.is_available !== false && docRow.is_available !== false,
     });
   }
+
+  const nearbyClinics: Array<Record<string, unknown>> = approvedClinicsRes
+    .filter((c) => c.status === "approved" || c.is_approved === true)
+    .map((clinic) => {
+      const cLat = typeof clinic.latitude === "number" ? clinic.latitude : null;
+      const cLng = typeof clinic.longitude === "number" ? clinic.longitude : null;
+      const distanceKm =
+        understand.patientLat !== null &&
+        understand.patientLng !== null &&
+        cLat !== null &&
+        cLng !== null
+          ? haversineKm(understand.patientLat, understand.patientLng, cLat, cLng)
+          : null;
+      const cCity = String(clinic.city ?? "");
+      const cityMatches =
+        effectiveCity.length > 0 && cCity.toLowerCase().includes(effectiveCity);
+      return {
+        id: String(clinic.id ?? ""),
+        name: String(clinic.name ?? "Approved Clinic"),
+        clinic_type: String(clinic.clinic_type ?? "Hospital / Clinic"),
+        phone: String(clinic.phone ?? "").trim(),
+        address: String(clinic.address ?? ""),
+        city: cCity,
+        latitude: cLat,
+        longitude: cLng,
+        rating: typeof clinic.rating === "number" ? clinic.rating : 0,
+        distance_km: distanceKm,
+        city_match: cityMatches,
+      };
+    })
+    .sort((a, b) => {
+      const dA = typeof a.distance_km === "number" ? a.distance_km : 999999;
+      const dB = typeof b.distance_km === "number" ? b.distance_km : 999999;
+      if (dA !== dB) return dA - dB;
+      if (a.city_match !== b.city_match) return a.city_match ? -1 : 1;
+      const rB = typeof b.rating === "number" ? b.rating : 0;
+      const rA = typeof a.rating === "number" ? a.rating : 0;
+      return rB - rA;
+    });
 
   recommendedDoctors.sort((a, b) => {
     const specMatchA =
@@ -1315,6 +1416,7 @@ async function stage2Retrieve(params: {
     rangeReports: rangeReportExtractionsRes,
     medicineMatches: medicineMatchesRes,
     recommendedDoctors: recommendedDoctors.slice(0, 5),
+    nearbyClinics: nearbyClinics.slice(0, 4),
   };
 }
 
@@ -1514,23 +1616,25 @@ function buildFallbackResponse(params: {
   }
 
   if (hasRedFlagTerms) {
-    const docTip = retrieved.recommendedDoctors.length > 0
-      ? `Nearby option: ${retrieved.recommendedDoctors[0].doctor_name} at ${retrieved.recommendedDoctors[0].clinic_name}.`
-      : "Tap [Nearest Clinics & Hospitals](clinic:search) to locate the closest emergency center.";
+    const steps = buildEmergencyFirstAidSteps(message);
+    const nearest = retrieved.nearbyClinics?.[0];
+    const phonePart = nearest && nearest.phone ? ` (Phone: ${nearest.phone})` : "";
+    const clinicTip = nearest
+      ? `Nearest Hospital: **${nearest.name}**${nearest.city ? `, ${nearest.city}` : ""}${phonePart}. Use the Call buttons above or tap [Nearest Clinics & Hospitals](clinic:search).`
+      : "Use the **Call 108** / **Call 112** buttons above or tap [Nearest Clinics & Hospitals](clinic:search).";
     return {
       mode: "health_update",
       response:
-        `1. **Urgent Alert:** These symptoms need fast in-person medical evaluation.\n` +
-        `2. **Immediate Action:** Visit the nearest emergency hospital or clinic right away.\n` +
-        `3. **Nearest CareFlow Option:** ${docTip}\n` +
-        `4. **Safety Reminder:** Do not drive yourself if you feel dizzy, faint, or short of breath.`,
+        `1. **What To Do First:** This sounds like an emergency—call an ambulance (**108** or **112**) right now.\n` +
+        `2. **Simple First Aid Steps:**\n${steps.join("\n")}\n` +
+        `3. **Nearest Hospitals & Direct Contact:** ${clinicTip}`,
       shouldLogToTimeline: true,
       structuredTags: {
         symptoms: [message.slice(0, 80)],
         severity: "severe",
         triggers: [],
         meds_mentioned: [],
-        summary: `Urgent red-flag symptom reported: ${message.slice(0, 120)}`,
+        summary: `Emergency help requested: ${message.slice(0, 120)}`,
       },
     };
   }
@@ -1568,23 +1672,26 @@ function buildFallbackResponse(params: {
       .map((a) => String(a.allergen ?? a.name ?? "").trim())
       .filter(Boolean);
     const safetySuffix = allergyNotes.length > 0
-      ? ` Avoid saved allergies: ${allergyNotes.join(", ")}.`
+      ? ` Stay away from ${allergyNotes.join(", ")} (your saved allergy).`
       : "";
     const diabetesNote = isDiabetic
-      ? " **Diabetes Note:** Monitor blood sugar more often while unwell and choose sugar-free liquids/tablets rather than sugary cough syrups."
+      ? " Because you have diabetes, check your blood sugar more often and pick sugar-free drinks and medicines."
       : "";
     const thyroidNote = hasThyroid
-      ? " **Thyroid Note:** Keep your usual morning thyroid tablet timing steady unless your doctor advises otherwise."
+      ? " Keep taking your morning thyroid tablet on time."
       : "";
+    const topClinic = retrieved.nearbyClinics?.[0];
+    const hospitalContactText = topClinic
+      ? `${topClinic.name}${topClinic.city ? ` (${topClinic.city})` : ""}${topClinic.phone ? ` — Call: ${topClinic.phone}` : ""}. Tap [Nearest Clinics & Hospitals](clinic:search) to call or get directions.`
+      : "Tap [Nearest Clinics & Hospitals](clinic:search) to call a nearby clinic or open Google Maps.";
 
     if (/\b(cold|cough|sore throat|runny nose|congestion)\b/.test(lower)) {
       return {
         mode: "care_procedure",
         response:
-          `1. **Rest & Fluids:** Rest well and drink warm water, clear soup, or herbal tea through the day.${diabetesNote}\n` +
-          `2. **Home Relief & Safe OTC Options:** Do warm salt-water gargles 2–3 times daily, breathe warm steam, and ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.\n` +
-          `3. **What to Avoid:** Skip very cold drinks, smoke, dusty air, and unprescribed syrups.${safetySuffix}\n` +
-          `4. **When to Visit a Clinic:** See a clinic doctor at [Nearest Clinics & Hospitals](clinic:search) if fever lasts over 3 days or breathing feels tight.`,
+          `1. **What To Do First:** You likely have a mild cold or throat infection. Rest well and keep your throat warm and wet.${diabetesNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Sip warm water or clear soup often.\n- Gargle with warm salt water 2 or 3 times a day.\n- Breathe warm steam to open a blocked nose.\n- Ask a clinic doctor about [Cetirizine](medicine:Cetirizine) or [Paracetamol](medicine:Paracetamol) if needed.${safetySuffix}\n` +
+          `3. **Nearest Hospitals & Direct Contact:** Visit or call ${hospitalContactText}`,
         shouldLogToTimeline: /\b(i have|got|having)\b/.test(lower),
         structuredTags: /\b(i have|got|having)\b/.test(lower)
           ? {
@@ -1602,10 +1709,9 @@ function buildFallbackResponse(params: {
       return {
         mode: "care_procedure",
         response:
-          `1. **Rest & Cooling Care:** Rest in an airy room, use a lukewarm forehead sponge, and sip plain water or sugar-free [ORS](medicine:ORS).${diabetesNote}${thyroidNote}\n` +
-          `2. **Fever Medicine Option:** For mild to moderate fever without allergies or liver disease, adults commonly use [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) after checking with a pharmacist/doctor.\n` +
-          `3. **What to Avoid:** Avoid heavy blankets, alcohol, and mixing multiple painkillers on an empty stomach.${safetySuffix}\n` +
-          `4. **When to Visit a Clinic:** Check your temperature every 4–6 hours; visit [Nearest Clinics & Hospitals](clinic:search) right away if fever goes above 102°F or lasts over 2–3 days.`,
+          `1. **What To Do First:** Rest in a cool room and drink plenty of water so your body does not dry out.${diabetesNote}${thyroidNote}\n` +
+          `2. **Simple First Aid Steps:**\n- Place a cool wet cloth on your forehead.\n- Drink clean water or sugar-free [ORS](medicine:ORS) in small sips.\n- Ask a doctor or chemist about [Dolo 650](medicine:Dolo%20650) or [Paracetamol](medicine:Paracetamol) if you have no allergies.\n- Do not wear heavy blankets.${safetySuffix}\n` +
+          `3. **Nearest Hospitals & Direct Contact:** Visit a clinic if fever lasts over 2 days. Closest option: ${hospitalContactText}`,
         shouldLogToTimeline: /\b(i have|got|having|running)\b/.test(lower),
         structuredTags: /\b(i have|got|having|running)\b/.test(lower)
           ? {
@@ -1623,10 +1729,9 @@ function buildFallbackResponse(params: {
       return {
         mode: "care_procedure",
         response:
-          `1. **Profile Memory Updated:** I have noted your ${/\bthyroid\b/.test(lower) ? "thyroid" : "diabetes / blood sugar"} profile context for future CareFlow AI guidance.\n` +
-          `2. **Daily Care Habits:** Take prescribed medicines at consistent times, eat balanced fiber-rich meals, and stay hydrated.\n` +
-          `3. **Safe Monitoring:** Keep a regular log of lab reports (like HbA1c or TSH) in CareFlow so changes are spotted early.\n` +
-          `4. **Clinic Follow-Up:** Visit an endocrinologist or general physician at [Nearest Clinics & Hospitals](clinic:Endocrinology) for dose checks.`,
+          `1. **What To Do First:** I saved your ${/\bthyroid\b/.test(lower) ? "thyroid" : "diabetes / blood sugar"} info in your CareFlow profile so every reply stays safe for you.\n` +
+          `2. **Simple Care Steps:** Take your daily tablets on time, eat regular home meals with vegetables, and drink plain water.\n` +
+          `3. **Nearest Hospitals & Direct Contact:** For blood sugar or thyroid checkups, contact ${hospitalContactText}`,
         shouldLogToTimeline: /\b(i have|i am|diagnosed)\b/.test(lower),
         structuredTags: emptyStructuredTags(),
       };
@@ -1636,10 +1741,9 @@ function buildFallbackResponse(params: {
       return {
         mode: "care_procedure",
         response:
-          `1. **Sip Water & Light Meals:** Drink plain cool water slowly and eat small home-cooked meals.\n` +
-          `2. **Posture & Relief:** Stay upright for 2 hours after eating; a doctor or pharmacist may advise [Pantoprazole](medicine:Pantoprazole) before breakfast.\n` +
-          `3. **What to Avoid:** Avoid spicy, oily, fried foods, fizzy drinks, and coffee on an empty stomach.${safetySuffix}\n` +
-          `4. **When to Visit a Clinic:** Visit [Nearest Clinics & Hospitals](clinic:Gastroenterology) if pain feels strong or chest feels tight.`,
+          `1. **What To Do First:** Sit up straight and sip cool plain water slowly to calm stomach acid.\n` +
+          `2. **Simple First Aid Steps:**\n- Eat light plain food like rice, banana, or toast.\n- Stay upright for 2 hours after eating.\n- Skip spicy, oily food and fizzy drinks today.${safetySuffix}\n- Ask a clinic doctor about [Pantoprazole](medicine:Pantoprazole) if needed.\n` +
+          `3. **Nearest Hospitals & Direct Contact:** If stomach pain gets strong, call ${hospitalContactText}`,
         shouldLogToTimeline: false,
         structuredTags: emptyStructuredTags(),
       };
@@ -1648,10 +1752,9 @@ function buildFallbackResponse(params: {
     return {
       mode: "care_procedure",
       response:
-        `1. **Rest & Fluids:** Slow down, rest well today, and drink plenty of clean water.${diabetesNote}\n` +
-        `2. **Home Relief:** Eat light home food and track your symptoms daily.\n` +
-        `3. **What to Avoid:** Avoid heavy exertion, skipped meals, and known triggers.${safetySuffix}\n` +
-        `4. **When to Visit a Clinic:** Book a visit via [Nearest Clinics & Hospitals](clinic:search) if symptoms do not ease within 2–3 days.`,
+        `1. **What To Do First:** Slow down, rest today, and keep your body hydrated with clean water.${diabetesNote}\n` +
+        `2. **Simple First Aid Steps:**\n- Rest in a comfortable place.\n- Eat simple home-cooked food.\n- Keep away from anything that gives you allergies.${safetySuffix}\n` +
+        `3. **Nearest Hospitals & Direct Contact:** See a doctor if pain or sickness gets worse: ${hospitalContactText}`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -1991,42 +2094,31 @@ INTERNAL VERIFIED MEDICINE CATALOGUE MATCHES (PMBI):
 
 NEARBY APPROVED DOCTORS & CLINICS:
 - Ranked Doctor Matches: ${JSON.stringify(retrieved.recommendedDoctors)}
+- Nearest Approved Hospitals & Clinics (with phone numbers & distance): ${JSON.stringify(retrieved.nearbyClinics)}
 
-8-MODE ROUTER — CLASSIFY INTO ONE MODE:
-1. "casual_chat": greetings, thanks, or durable personal profile facts. Set log_to_timeline=false; emit memory_updates if any chronic condition (diabetes, thyroid, high bp, asthma), symptom, allergy, or lifestyle fact is shared.
-2. "care_procedure": everyday health/recovery, diabetes/thyroid care, self-care steps, or visual diagram requests. ALWAYS tailor advice to saved allergies and chronic conditions in LAYER 1 (e.g., for a diabetic patient with fever/cold, remind them to monitor sugar more often and pick sugar-free liquids/medicines). Set log_to_timeline=false unless an acute symptom update was reported right now.
-3. "general_question": general wellness, thyroid, diabetes, body questions, and reproductive/contraception/condom questions. Answer clearly, non-judgmentally, factually, with zero stigma. Set log_to_timeline=false.
-4. "medicine_query": asking about any medicine, composition, usage, dosage safety, side effect, or drug interaction. Answer strictly using Verified Catalogue Matches and patient's Prescriptions/Allergies; format medicine names as clickable links. Set log_to_timeline=false.
-5. "doctor_recommendation": asking for nearby in-clinic doctors, clinics, specialists, booking, experiencing red-flag symptoms, OR pregnancy termination inquiries. For pregnancy termination queries, NEVER provide unsafe DIY/home/herbal termination methods or instructions; provide calm, supportive guidance on safe licensed clinical/hospital gynecological care and link [Nearest Certified Clinics & Hospitals](clinic:Gynecology). Never suggest telemedicine/video calls. Set log_to_timeline=false.
-6. "history_recall": asking about past symptoms, diagnoses, vitals, prescribed drugs, missed doses, date ranges, or comparing medical reports. Ground every number/date strictly in Layer 1/2/3 SQL results and compare normal ranges when present. Set log_to_timeline=false.
-7. "report_upload": confirming or discussing a newly attached medical report or medical photo.
-8. "health_update": actively reporting a personal acute symptom (e.g., "I have cold", "I have fever"), vital reading, chronic diagnosis update ("I have diabetes", "I have thyroid"), or medication intake right now. Set log_to_timeline=true AND populate memory_updates so CareFlow saves the condition permanently.
-
-MANDATORY CLEAN RESPONSE FORMAT (NO DENSE PARAGRAPHS):
-- EVERY "response" MUST have clean visual spacing using **bold** section labels and short numbered points ("1. **Label:** ...", "2. **Label:** ...", "3. **Label:** ...", "4. **Label:** ...") separated by newlines so anyone from a child to an elder can read easily.
-- Whenever you mention any helpful OTC medicine (e.g. Dolo 650, Paracetamol, Cetirizine, ORS, Pantoprazole, Ibuprofen), ALWAYS format it as an interactive clickable medicine link using exact markdown syntax: \`[Medicine Name](medicine:URL_ENCODED_NAME)\` (for example \`[Dolo 650](medicine:Dolo%20650)\`).
-- Whenever recommending clinic/hospital care, you may include \`[Nearest Clinics & Hospitals](clinic:search)\` or \`[Certified Gynecology Clinics](clinic:Gynecology)\`.
-- Use these clean structures:
-  * Care / Wellness / Symptom Advice ("care_procedure", "health_update", "general_question"):
-    1. **Main Guidance:** ...
-    2. **Simple Steps / Safe Relief:** ...
-    3. **What to Avoid (Your Health Profile):** ...
-    4. **When to Visit a Clinic:** ...
+5TH-GRADE SIMPLE LANGUAGE & STRUCTURED REPLY RULES (MANDATORY):
+- ALWAYS write in plain, warm 5th-grade English with short, clear everyday sentences so a child, parent, or elderly grandparent understands immediately.
+- NEVER use hard medical jargon without plain words (say "high blood sugar" instead of "hyperglycemia", "throat infection" instead of "acute pharyngitis", "swelling" instead of "edema", "high blood pressure" instead of "hypertension", "low red blood cells" instead of "anemia").
+- ONLY answer what the user actually asked—do not dump extra unrelated medical lectures.
+- Whenever you mention any helpful OTC medicine (e.g. Dolo 650, Paracetamol, Cetirizine, ORS, Pantoprazole, Ibuprofen), wrap it as \`[Medicine Name](medicine:URL_ENCODED_NAME)\`.
+- Whenever recommending hospital/clinic care, include \`[Nearest Clinics & Hospitals](clinic:search)\` or \`[Certified Gynecology Clinics](clinic:Gynecology)\` AND mention the closest hospital's name & phone number if available in NEARBY APPROVED HOSPITALS & CLINICS.
+- For ANY symptom, injury, health question, or emergency, structure "response" cleanly with **bold headings** in this exact order:
+  * Normal Symptom / Injury / Health Question ("care_procedure", "health_update", "general_question"):
+    1. **What To Do First:** 1–2 short sentences saying what is happening and what to do right away.
+    2. **Simple First Aid Steps:** 3–4 short, easy numbered/bullet steps.
+    3. **Nearest Hospitals & Direct Contact:** Closest CareFlow hospital/clinic name + phone number + [Nearest Clinics & Hospitals](clinic:search).
+  * Emergency / Accident ("bleeding", "road accident", "chest pain", "unconscious", "not breathing", "snake bite", "burns", "stroke", "emergency"):
+    1. **What To Do First:** Calm urgent advice to call Ambulance **108** or **112** right now.
+    2. **Simple First Aid Steps:** 3–4 clear step-by-step first-aid instructions while waiting for the ambulance.
+    3. **Nearest Hospitals & Direct Contact:** Closest hospital name, phone number, and [Nearest Clinics & Hospitals](clinic:search).
   * Medicine Queries ("medicine_query"):
-    1. **What It Is Used For:** ...
-    2. **How to Take Safely:** ...
-    3. **Common Side Effects:** ...
-    4. **Clinic Warning & Where to Get It:** ...
-  * Report Explanations & History Recall ("report_upload", "history_recall"):
-    1. **Main Finding:** ...
-    2. **Test Values & Meaning:** ...
-    3. **Comparison with Past Records:** ...
-    4. **Next Step with Your Doctor:** ...
-  * Nearby Doctor / Clinic Care ("doctor_recommendation"):
-    1. **Safe Care Recommendation:** ...
-    2. **Closest Approved Clinics:** ...
-    3. **How to Book / Visit:** ...
-    4. **What to Bring:** ...
+    1. **What It Helps With:** Simple 1–2 line answer using plain words.
+    2. **How To Use Safely:** Clear dosing & allergy precautions.
+    3. **Nearest Hospitals & Direct Contact:** Where to ask a pharmacist/doctor + [Nearest Clinics & Hospitals](clinic:search).
+  * Report & History Recall ("report_upload", "history_recall"):
+    1. **What It Shows:** Plain-English main result.
+    2. **Simple Numbers & Meaning:** Numbers and normal ranges explained simply.
+    3. **What To Do Next:** Clear next step + [Nearest Clinics & Hospitals](clinic:search).
 
 VISUAL CARE DIAGRAM GENERATION:
 - Whenever the user asks for an educational diagram, chart, illustration, visual guide, or picture (or when helpful for recovery steps), populate "care_diagram" cleanly with 3-4 short steps using one of these icon names: "water", "thermometer", "steam", "medicine", "plate", "food", "activity", "clock", "clinic", "chart", "wellness". Otherwise set "care_diagram": null.
@@ -2409,12 +2501,116 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
+    // Notify configured Emergency Contact / Caretaker when emergency symptoms are detected
+    let caretakerNotified = false;
+    let caretakerName: string | null = null;
+    let caretakerPhone: string | null = null;
+    if (understand.hasRedFlagTerms) {
+      try {
+        const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+        const notifyClient = serviceKey
+          ? createClient(supabaseUrl, serviceKey)
+          : supabaseClient;
+        const patientName = String(
+          retrieved.patientProfile?.full_name ?? "CareFlow Patient",
+        ).trim() || "CareFlow Patient";
+
+        let contacts: Array<Record<string, unknown>> = [];
+        const { data: ecRows } = await notifyClient
+          .from("emergency_contacts")
+          .select("*")
+          .eq("patient_id", patientId)
+          .limit(3);
+        if (Array.isArray(ecRows) && ecRows.length > 0) {
+          contacts = ecRows as Array<Record<string, unknown>>;
+        } else {
+          const { data: cfEcRows } = await notifyClient
+            .from("careflow_emergency_contacts")
+            .select("*")
+            .eq("patient_id", patientId)
+            .limit(3);
+          if (Array.isArray(cfEcRows)) {
+            contacts = cfEcRows as Array<Record<string, unknown>>;
+          }
+        }
+
+        if (contacts.length > 0) {
+          const primary = contacts[0];
+          caretakerName = String(primary.name ?? "").trim() || null;
+          caretakerPhone = String(primary.phone ?? "").trim() || null;
+          const caretakerUserIds = new Set<string>();
+          for (const c of contacts) {
+            if (c.caretaker_user_id) {
+              caretakerUserIds.add(String(c.caretaker_user_id));
+            } else if (c.phone || c.caretaker_email) {
+              const orParts: string[] = [];
+              if (c.phone) orParts.push(`phone.eq.${String(c.phone).trim()}`);
+              if (c.caretaker_email) {
+                orParts.push(`email.ilike.${String(c.caretaker_email).trim()}`);
+              }
+              if (orParts.length > 0) {
+                const { data: prMatches } = await notifyClient
+                  .from("profiles")
+                  .select("id")
+                  .or(orParts.join(","))
+                  .limit(3);
+                if (Array.isArray(prMatches)) {
+                  for (const pr of prMatches) {
+                    if (pr?.id) caretakerUserIds.add(String(pr.id));
+                  }
+                }
+              }
+            }
+          }
+
+          if (caretakerUserIds.size > 0) {
+            const alertBody =
+              `Emergency Alert: ${patientName} reported an urgent situation ("${message.slice(0, 80)}") in CareFlow AI. Please check on them or call immediately.`;
+            await notifyClient.from("careflow_notifications").insert(
+              Array.from(caretakerUserIds).map((uid) => ({
+                user_id: uid,
+                title: "Emergency Alert",
+                body: alertBody,
+                type: "emergency_alert",
+                is_read: false,
+                created_at: new Date().toISOString(),
+              })),
+            );
+            caretakerNotified = true;
+          }
+        }
+      } catch (alertErr) {
+        console.error("[careflow-health-chat] Emergency caretaker alert skipped:", alertErr);
+      }
+    }
+
+    const nearbyHospitalsPayload = Array.isArray(retrieved.nearbyClinics)
+      ? retrieved.nearbyClinics.slice(0, 4)
+      : [];
+    const emergencyInfoPayload = understand.hasRedFlagTerms
+      ? {
+          is_emergency: true,
+          ambulance_number: "108",
+          helpline_number: "112",
+          first_aid_steps: buildEmergencyFirstAidSteps(message),
+          nearest_hospitals: nearbyHospitalsPayload,
+          caretaker_notified: caretakerNotified,
+          caretaker_name: caretakerName,
+          caretaker_phone: caretakerPhone,
+        }
+      : null;
+
     // Persist chat exchange so every message can be edited/deleted cleanly across sessions.
     // HealthTimelineScreen checks structured_tags.is_timeline_event !== false to show only clinical/health logs.
     const enrichedStructuredTags: Record<string, unknown> = {
       ...structuredTags,
       is_timeline_event: shouldLogToTimeline,
       mode,
+      is_emergency: understand.hasRedFlagTerms,
+      ...(emergencyInfoPayload ? { emergency_info: emergencyInfoPayload } : {}),
+      ...(nearbyHospitalsPayload.length > 0
+        ? { nearby_hospitals: nearbyHospitalsPayload }
+        : {}),
       ...(careDiagram ? { care_diagram: careDiagram } : {}),
       ...(generatedImageUrl ? { generated_image_url: generatedImageUrl } : {}),
     };
@@ -2519,6 +2715,9 @@ SAFETY & PERSISTENCE RULES:
       recommended_doctors: includeDoctorCards
         ? retrieved.recommendedDoctors
         : [],
+      nearby_hospitals: nearbyHospitalsPayload,
+      is_emergency: understand.hasRedFlagTerms,
+      emergency_info: emergencyInfoPayload,
       medicine_info: includeMedicineCards
         ? retrieved.medicineMatches.slice(0, 3)
         : [],

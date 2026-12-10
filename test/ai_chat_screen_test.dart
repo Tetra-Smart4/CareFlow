@@ -383,5 +383,276 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Renders Emergency Action Card with one-tap 108/112, nearest hospital Call & Directions, first-aid steps & caretaker alert on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final launchedUris = <Uri>[];
+          final fakeService = _EmergencyFakeAiHealthService();
+
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              launchUrlForTesting: (uri) async {
+                launchedUris.add(uri);
+                return true;
+              },
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'My brother had a road accident and is bleeding',
+          );
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(const Key('emergency_action_card')), findsOneWidget);
+          expect(
+            find.textContaining('Keep the person still'),
+            findsWidgets,
+          );
+          expect(
+            find.textContaining('Emergency alert sent to Amma (+919988776655).'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.byKey(const Key('emergency_call_108_btn')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), 'tel:108');
+
+          await tester.tap(find.byKey(const Key('emergency_call_112_btn')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), 'tel:112');
+
+          await tester.ensureVisible(
+            find.byKey(const Key('emergency_call_hospital_btn')),
+          );
+          await tester.tap(find.byKey(const Key('emergency_call_hospital_btn')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), 'tel:+919876543210');
+
+          await tester.ensureVisible(
+            find.byKey(const Key('emergency_maps_hospital_btn')),
+          );
+          await tester.tap(find.byKey(const Key('emergency_maps_hospital_btn')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), contains('google.com/maps'));
+
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
+      'Enriches emergency fallback when backend omits metadata & shows Nearest Hospitals Card for symptoms across 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final launchedUris = <Uri>[];
+          final fallbackService = _EmergencyFakeAiHealthService()
+            ..omitEmergencyFieldsForFallbackTest = true;
+
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fallbackService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              nearbyClinicsLoaderForTesting: (_) async => const [
+                {
+                  'id': 'hosp-fb',
+                  'name': 'City Trauma Clinic',
+                  'address': 'Main Road',
+                  'city': 'Hyderabad',
+                  'phone': '+919000111222',
+                  'distance_km': 0.9,
+                },
+              ],
+              launchUrlForTesting: (uri) async {
+                launchedUris.add(uri);
+                return true;
+              },
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'Severe chest pain emergency',
+          );
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(const Key('emergency_action_card')), findsOneWidget);
+          expect(fallbackService.caretakerNotifiedCalled, isTrue);
+          expect(find.textContaining('City Trauma Clinic'), findsWidgets);
+
+          // Now verify regular non-emergency symptom shows Nearest Hospitals Card without Emergency Card
+          final normalService = _EmergencyFakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: normalService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              launchUrlForTesting: (uri) async {
+                launchedUris.add(uri);
+                return true;
+              },
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'I have throat pain',
+          );
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.byKey(const Key('emergency_action_card')), findsNothing);
+          expect(
+            find.byKey(const Key('ai_nearest_hospitals_card')),
+            findsOneWidget,
+          );
+
+          await tester.ensureVisible(
+            find.byKey(const Key('hospital_call_btn_0')),
+          );
+          await tester.tap(find.byKey(const Key('hospital_call_btn_0')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), 'tel:+919111222333');
+
+          await tester.ensureVisible(
+            find.byKey(const Key('hospital_maps_btn_0')),
+          );
+          await tester.tap(find.byKey(const Key('hospital_maps_btn_0')));
+          await tester.pumpAndSettle();
+          expect(launchedUris.last.toString(), contains('google.com/maps'));
+
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
+}
+
+class _EmergencyFakeAiHealthService extends AiHealthService {
+  bool caretakerNotifiedCalled = false;
+  bool omitEmergencyFieldsForFallbackTest = false;
+
+  @override
+  Future<List<Map<String, dynamic>>> loadLogs({
+    required String patientId,
+    String? logDate,
+  }) async =>
+      const [];
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchNearbyClinics({
+    String? specialtyHint,
+  }) async =>
+      const [];
+
+  @override
+  Future<Map<String, dynamic>> notifyEmergencyContactIfConfigured({
+    required String emergencyMessage,
+  }) async {
+    caretakerNotifiedCalled = true;
+    return const {
+      'notified': true,
+      'caretaker_name': 'Amma',
+      'caretaker_phone': '+919988776655',
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> sendMessage({
+    required String message,
+    String? targetDate,
+    String? editLogId,
+    List<Map<String, String>>? history,
+    Map<String, dynamic>? location,
+  }) async {
+    final lower = message.toLowerCase();
+    if (omitEmergencyFieldsForFallbackTest) {
+      return {
+        'mode': 'emergency',
+        'reply':
+            '1. **What To Do First:** Please stay calm and get medical help fast.\n2. **Simple First Aid Steps:**\n1. Sit down safely.\n2. Call 108 now.',
+        'log_to_timeline': false,
+        'persistence': {'db_saved': true, 'chat_saved': true},
+        'saved_log': {
+          'id': 'log-emg-fallback',
+          'created_at': '2026-12-10T11:00:00Z',
+        },
+      };
+    }
+    if (lower.contains('accident') || lower.contains('bleeding')) {
+      return {
+        'mode': 'emergency',
+        'reply':
+            '1. **What To Do First:** Call 108 right away for an ambulance. Keep the person safe.\n2. **Simple First Aid Steps:**\n1. Keep the person still away from traffic.\n2. Press a clean cloth firmly on bleeding wounds.\n3. **Nearest Hospitals & Direct Contact:** Tap a button above to call or get directions.',
+        'is_emergency': true,
+        'emergency_info': {
+          'ambulance_number': '108',
+          'helpline_number': '112',
+          'first_aid_steps': [
+            '1. Keep the person still and safe away from traffic.',
+            '2. Press a clean cloth firmly on any bleeding wound.',
+            '3. Do not give water or food if they cannot wake up.',
+          ],
+          'caretaker_notified': true,
+          'caretaker_name': 'Amma',
+          'caretaker_phone': '+919988776655',
+        },
+        'nearby_hospitals': [
+          {
+            'id': 'hosp-1',
+            'name': 'Apollo Emergency Hospital',
+            'address': 'Road No 1',
+            'city': 'Hyderabad',
+            'phone': '+919876543210',
+            'distance_km': 1.2,
+            'latitude': 17.43,
+            'longitude': 78.41,
+          },
+        ],
+        'log_to_timeline': false,
+        'persistence': {'db_saved': true, 'chat_saved': true},
+        'saved_log': {
+          'id': 'log-emg-1',
+          'created_at': '2026-12-10T11:00:00Z',
+        },
+      };
+    }
+
+    return {
+      'mode': 'care_procedure',
+      'reply':
+          '1. **What To Do First:** Rest and drink warm water for your sore throat.\n2. **Simple First Aid Steps:**\n1. Gargle gently with warm salt water.\n2. Take [Dolo 650](medicine:Dolo%20650) only after confirming with a doctor.\n3. **Nearest Hospitals & Direct Contact:** You can call or visit the nearby clinics below.',
+      'is_emergency': false,
+      'nearby_hospitals': [
+        {
+          'id': 'clinic-1',
+          'name': 'Jntu Care Clinic',
+          'address': 'Kukatpally',
+          'city': 'Hyderabad',
+          'phone': '+919111222333',
+          'distance_km': 0.8,
+        },
+      ],
+      'log_to_timeline': false,
+      'persistence': {'db_saved': true, 'chat_saved': true},
+      'saved_log': {
+        'id': 'log-sym-1',
+        'created_at': '2026-12-10T11:05:00Z',
+      },
+    };
+  }
 }

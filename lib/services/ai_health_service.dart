@@ -107,4 +107,12 @@ class AiHealthService {
     String? specialtyHint,
   }) =>
       _repository.fetchNearbyClinics(specialtyHint: specialtyHint);
+
+  /// Sends an emergency alert notification to the saved caretaker if configured.
+  Future<Map<String, dynamic>> notifyEmergencyContactIfConfigured({
+    required String emergencyMessage,
+  }) =>
+      _repository.notifyEmergencyContactIfConfigured(
+        emergencyMessage: emergencyMessage,
+      );
 }

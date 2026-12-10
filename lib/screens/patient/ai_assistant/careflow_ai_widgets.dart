@@ -484,6 +484,547 @@ class CareFlowVisualDiagramCard extends StatelessWidget {
   }
 }
 
+/// Client emergency keyword detection & calm 5th-grade first-aid fallback helpers.
+class CareFlowAiEmergencyHelper {
+  static final RegExp emergencyKeywordRegex = RegExp(
+    r'\b(accident|road\s+accident|car\s+crash|bike\s+crash|heavy\s+bleeding|severe\s+bleeding|bleeding|chest\s+pain|heart\s+attack|shortness\s+of\s+breath|difficulty\s+breathing|not\s+breathing|stopped\s+breathing|choking|fainted|unconscious|stroke|paralysis|seizure|fits|snake\s+bite|poison|burn|burns|broken\s+bone|fracture|head\s+injury|anaphylaxis|emergency|ambulance)\b',
+    caseSensitive: false,
+  );
+
+  static bool isEmergencyText(String text) => emergencyKeywordRegex.hasMatch(text);
+
+  static List<String> firstAidStepsForEmergency(String text) {
+    final lower = text.toLowerCase();
+    if (RegExp(r'\b(accident|road accident|crash|bleeding|wound|cut|fracture|broken bone|head injury)\b')
+        .hasMatch(lower)) {
+      return const [
+        '1. Keep the person still and safe away from traffic.',
+        '2. Press a clean cloth firmly on any bleeding wound.',
+        '3. Do not give water or food if they feel dizzy or cannot wake up.',
+        '4. Call 108 or 112 right away and stay with them.',
+      ];
+    }
+    if (RegExp(r'\b(chest pain|heart attack|breathing|breathe|choking|stroke|paralysis)\b')
+        .hasMatch(lower)) {
+      return const [
+        '1. Help the person sit or lie down safely and loosen tight neck clothes.',
+        '2. Do not let them walk or climb stairs.',
+        '3. Keep fresh air around them and stay calm.',
+        '4. Call Ambulance 108 or 112 immediately.',
+      ];
+    }
+    if (RegExp(r'\b(burn|burns)\b').hasMatch(lower)) {
+      return const [
+        '1. Pour cool (not ice-cold) clean water on the burn for 10 to 20 minutes.',
+        '2. Remove rings or watches gently before swelling starts.',
+        '3. Cover loosely with clean cloth—never put oil, butter, or toothpaste.',
+        '4. Call 108 or go to the nearest hospital right away.',
+      ];
+    }
+    if (RegExp(r'\b(snake|bite|poison)\b').hasMatch(lower)) {
+      return const [
+        '1. Keep the person calm and keep the bitten arm or leg still.',
+        '2. Hold the bitten part lower than the heart.',
+        '3. Do NOT cut the skin or tie a tight rope.',
+        '4. Call 108 or go to the nearest hospital immediately.',
+      ];
+    }
+    return const [
+      '1. Call Ambulance 108 or Emergency Helpline 112 right now.',
+      '2. Keep the person safe, still, and breathing easily.',
+      '3. Do not give food or water if they feel faint or sleepy.',
+      '4. Alert a family member or go to the nearest hospital right away.',
+    ];
+  }
+
+  static Future<bool> launchTel(
+    String phone, {
+    BuildContext? context,
+    Future<bool> Function(Uri uri)? launchUrlCallback,
+  }) async {
+    final cleaned = phone.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (cleaned.isEmpty) return false;
+    final uri = Uri(scheme: 'tel', path: cleaned);
+    if (launchUrlCallback != null) {
+      return launchUrlCallback(uri);
+    }
+    try {
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok && context != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Dial $cleaned to call right away.')),
+        );
+      }
+      return ok;
+    } catch (_) {
+      if (context != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Dial $cleaned on your phone right away.')),
+        );
+      }
+      return false;
+    }
+  }
+
+  static Future<bool> launchGoogleMaps(
+    Map<String, dynamic> clinic, {
+    BuildContext? context,
+    Future<bool> Function(Uri uri)? launchUrlCallback,
+  }) async {
+    final lat = clinic['latitude'];
+    final lng = clinic['longitude'];
+    final Uri uri;
+    if (lat is num && lng is num) {
+      uri = Uri.parse(
+        'https://www.google.com/maps/search/?api=1&query=${lat.toStringAsFixed(6)},${lng.toStringAsFixed(6)}',
+      );
+    } else {
+      final parts = [
+        (clinic['name'] ?? '').toString().trim(),
+        (clinic['address'] ?? '').toString().trim(),
+        (clinic['city'] ?? '').toString().trim(),
+      ].where((s) => s.isNotEmpty).join(', ');
+      uri = Uri.https('www.google.com', '/maps/search/', {
+        'api': '1',
+        'query': parts.isNotEmpty ? parts : 'emergency hospital near me',
+      });
+    }
+    if (launchUrlCallback != null) {
+      return launchUrlCallback(uri);
+    }
+    try {
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      if (context != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open Google Maps.')),
+        );
+      }
+      return false;
+    }
+  }
+}
+
+/// High-visibility emergency banner shown at the top of CareFlow AI emergency replies
+/// with one-tap Ambulance (108), Emergency Helpline (112), Nearest Hospital Call/Maps,
+/// calm first-aid steps, and Caretaker Notification status.
+class CareFlowEmergencyActionCard extends StatelessWidget {
+  const CareFlowEmergencyActionCard({
+    super.key,
+    required this.firstAidSteps,
+    this.nearestHospitals = const [],
+    this.caretakerNotified = false,
+    this.caretakerName,
+    this.caretakerPhone,
+    this.launchUrlCallback,
+  });
+
+  final List<String> firstAidSteps;
+  final List<Map<String, dynamic>> nearestHospitals;
+  final bool caretakerNotified;
+  final String? caretakerName;
+  final String? caretakerPhone;
+  final Future<bool> Function(Uri uri)? launchUrlCallback;
+
+  @override
+  Widget build(BuildContext context) {
+    final topHospital =
+        nearestHospitals.isNotEmpty ? nearestHospitals.first : null;
+    final hospitalName =
+        (topHospital?['name'] ?? 'Nearest Emergency Hospital').toString();
+    final hospitalPhone = (topHospital?['phone'] ?? '').toString().trim();
+    final hospitalCity = (topHospital?['city'] ?? '').toString().trim();
+    final hospitalAddr = (topHospital?['address'] ?? '').toString().trim();
+    final hospitalDist = topHospital?['distance_km'];
+
+    return Container(
+      key: const Key('emergency_action_card'),
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFEF2F2),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFEF4444), width: 1.4),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFDC2626),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Icon(
+                  Icons.emergency_rounded,
+                  color: Colors.white,
+                  size: 18,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Emergency Help • Call Now',
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF991B1B),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ElevatedButton.icon(
+                key: const Key('emergency_call_108_btn'),
+                onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                  '108',
+                  context: context,
+                  launchUrlCallback: launchUrlCallback,
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFFDC2626),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                icon: const Icon(Icons.local_hospital_rounded, size: 17),
+                label: const Text(
+                  'Call Ambulance (108)',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const Key('emergency_call_112_btn'),
+                onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                  '112',
+                  context: context,
+                  launchUrlCallback: launchUrlCallback,
+                ),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFF991B1B),
+                  side: const BorderSide(color: Color(0xFFDC2626)),
+                  backgroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                icon: const Icon(Icons.phone_in_talk_rounded, size: 16),
+                label: const Text(
+                  'Helpline 112',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          if (topHospital != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFFCA5A5)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    hospitalDist != null
+                        ? '$hospitalName • $hospitalDist km'
+                        : hospitalName,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  if (hospitalAddr.isNotEmpty || hospitalCity.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      [hospitalAddr, hospitalCity]
+                          .where((s) => s.isNotEmpty)
+                          .join(', '),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (hospitalPhone.isNotEmpty)
+                        FilledButton.icon(
+                          key: const Key('emergency_call_hospital_btn'),
+                          onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                            hospitalPhone,
+                            context: context,
+                            launchUrlCallback: launchUrlCallback,
+                          ),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFF047857),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 6,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.call_rounded, size: 15),
+                          label: Text(
+                            'Call $hospitalPhone',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      OutlinedButton.icon(
+                        key: const Key('emergency_maps_hospital_btn'),
+                        onPressed: () => CareFlowAiEmergencyHelper.launchGoogleMaps(
+                          topHospital,
+                          context: context,
+                          launchUrlCallback: launchUrlCallback,
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          minimumSize: Size.zero,
+                        ),
+                        icon: const Icon(Icons.directions_rounded, size: 15),
+                        label: const Text(
+                          'Directions',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (firstAidSteps.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            const Text(
+              'First Aid While Waiting:',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF991B1B),
+              ),
+            ),
+            const SizedBox(height: 4),
+            ...firstAidSteps.map(
+              (s) => Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Text(
+                  s,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    height: 1.35,
+                    color: Color(0xFF1F2937),
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
+            ),
+          ],
+          if (caretakerNotified || (caretakerPhone != null && caretakerPhone!.isNotEmpty)) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: const Color(0xFFECFDF5),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFA7F3D0)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.notifications_active_rounded,
+                    size: 15,
+                    color: Color(0xFF047857),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      caretakerName != null && caretakerName!.isNotEmpty
+                          ? 'Emergency alert sent to $caretakerName${caretakerPhone != null && caretakerPhone!.isNotEmpty ? ' ($caretakerPhone)' : ''}.'
+                          : 'Emergency alert sent to your Caretaker.',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF065F46),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Compact inline card rendered inside CareFlow AI replies for direct hospital
+/// phone calls and Google Maps directions.
+class CareFlowNearestHospitalsCard extends StatelessWidget {
+  const CareFlowNearestHospitalsCard({
+    super.key,
+    required this.hospitals,
+    this.launchUrlCallback,
+  });
+
+  final List<Map<String, dynamic>> hospitals;
+  final Future<bool> Function(Uri uri)? launchUrlCallback;
+
+  @override
+  Widget build(BuildContext context) {
+    if (hospitals.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      key: const Key('ai_nearest_hospitals_card'),
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFCBD5E1)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.local_hospital_rounded, size: 15, color: AppColors.primaryBlue),
+              SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Nearest Approved Hospitals & Clinics',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ...hospitals.take(3).toList().asMap().entries.map((entry) {
+            final idx = entry.key;
+            final h = entry.value;
+            final name = (h['name'] ?? 'Approved Clinic').toString();
+            final phone = (h['phone'] ?? '').toString().trim();
+            final city = (h['city'] ?? '').toString().trim();
+            final dist = h['distance_km'];
+
+            return Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.all(9),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    [
+                      name,
+                      if (city.isNotEmpty) city,
+                      if (dist != null) '$dist km',
+                    ].join(' • '),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (phone.isNotEmpty)
+                        FilledButton.icon(
+                          key: Key('hospital_call_btn_$idx'),
+                          onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                            phone,
+                            context: context,
+                            launchUrlCallback: launchUrlCallback,
+                          ),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: const Color(0xFF047857),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.call_rounded, size: 14),
+                          label: Text(
+                            phone,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      OutlinedButton.icon(
+                        key: Key('hospital_maps_btn_$idx'),
+                        onPressed: () => CareFlowAiEmergencyHelper.launchGoogleMaps(
+                          h,
+                          context: context,
+                          launchUrlCallback: launchUrlCallback,
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          minimumSize: Size.zero,
+                        ),
+                        icon: const Icon(Icons.map_outlined, size: 14),
+                        label: const Text(
+                          'Google Maps',
+                          style: TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+}
+
 /// Interactive Nearest Clinics & Hospitals bottom sheet triggered from clickable
 /// medicine links or clinic links inside CareFlow AI messages.
 class CareFlowNearestClinicsSheet extends StatelessWidget {
@@ -703,6 +1244,28 @@ class CareFlowNearestClinicsSheet extends StatelessWidget {
                             spacing: 8,
                             runSpacing: 6,
                             children: [
+                              if (phone.isNotEmpty)
+                                FilledButton.icon(
+                                  key: Key('sheet_call_clinic_$idx'),
+                                  onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                                    phone,
+                                    context: context,
+                                    launchUrlCallback: launchUrlCallback,
+                                  ),
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: const Color(0xFF047857),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 6,
+                                    ),
+                                    minimumSize: Size.zero,
+                                  ),
+                                  icon: const Icon(Icons.call_rounded, size: 15),
+                                  label: const Text(
+                                    'Call',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ),
                               OutlinedButton.icon(
                                 key: Key('open_chrome_maps_btn_$idx'),
                                 onPressed: () => _openInMapsOrChrome(
