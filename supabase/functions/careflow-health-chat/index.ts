@@ -87,6 +87,8 @@ interface UnderstandResult {
   isReproductiveHealthIntent: boolean;
   isPregnancyTerminationIntent: boolean;
   isImageOrDiagramIntent: boolean;
+  isFoodDietIntent: boolean;
+  isConditionFollowUpIntent: boolean;
   extractedHealthMemory: HealthMemoryDraft[];
   durationHint: string | null;
   isDoctorIntent: boolean;
@@ -785,6 +787,17 @@ function stage1Understand(params: {
       lower,
     );
 
+  const isFoodDietIntent =
+    /\b(food|foods|eat|eating|diet|meal|meals|breakfast|lunch|dinner|fruit|fruits|vegetable|vegetables|juice|drink|drinks|nutrition|avoid\s+eating|what\s+(?:should|can)\s+i\s+(?:eat|drink|take.*food))\b/i.test(
+      lower,
+    );
+
+  const isConditionFollowUpIntent =
+    !isFoodDietIntent &&
+    /\b(condition|what\s+i\s+got|what\s+do\s+i\s+have|what\s+happened|is\s+it\s+serious|am\s+i\s+okay|am\s+i\s+ok|explain\s+(?:my\s+)?(?:condition|result|situation)|what\s+does\s+(?:this|it)\s+mean)\b/i.test(
+      lower,
+    );
+
   const specialtyMap: Array<[RegExp, string]> = [
     [/\b(cardio|heart|chest pain|palpitation|bp|hypertension)\b/i, "Cardiology"],
     [/\b(derma|skin|rash|acne|eczema|itch)\b/i, "Dermatology"],
@@ -841,6 +854,8 @@ function stage1Understand(params: {
     isReproductiveHealthIntent,
     isPregnancyTerminationIntent,
     isImageOrDiagramIntent,
+    isFoodDietIntent,
+    isConditionFollowUpIntent,
     extractedHealthMemory,
     durationHint,
     isDoctorIntent,
@@ -922,10 +937,14 @@ async function stage2Retrieve(params: {
   understand: UnderstandResult;
 }) {
   const { supabaseClient, patientId, understand } = params;
-  const { dateRange, medicineHints, isMedicineIntent, isDoctorIntent, isCareProcedureIntent, hasRedFlagTerms } =
+  const { dateRange, medicineHints, isMedicineIntent, isDoctorIntent, isCareProcedureIntent, isFoodDietIntent, isConditionFollowUpIntent, hasRedFlagTerms } =
     understand;
   const shouldFetchHospitals =
-    isDoctorIntent || isCareProcedureIntent || isMedicineIntent || hasRedFlagTerms;
+    isDoctorIntent ||
+    hasRedFlagTerms ||
+    ((isCareProcedureIntent || isMedicineIntent) &&
+      !isFoodDietIntent &&
+      !isConditionFollowUpIntent);
   const targetQueryDate = dateRange.targetDate;
   const rangeStart = dateRange.startDate;
   const rangeEnd = dateRange.endDate;
@@ -1984,6 +2003,136 @@ function buildFallbackResponse(params: {
     };
   }
 
+  if (understand.isFoodDietIntent) {
+    const latest = retrieved.reports[0];
+    const extData =
+      latest && latest.extracted_data && typeof latest.extracted_data === "object"
+        ? (latest.extracted_data as Record<string, unknown>)
+        : latest && latest.structured_data && typeof latest.structured_data === "object"
+          ? (latest.structured_data as Record<string, unknown>)
+          : {};
+    const metrics = Array.isArray(latest?.extracted_metrics)
+      ? (latest.extracted_metrics as Array<Record<string, unknown>>)
+      : Array.isArray(extData.extracted_metrics)
+        ? (extData.extracted_metrics as Array<Record<string, unknown>>)
+        : [];
+    const abnormal = metrics.filter((m) => {
+      const st = String(m.status ?? "").toUpperCase();
+      return st === "HIGH" || st === "LOW";
+    });
+    const combinedText = [
+      ...abnormal.map((m) => `${m.name ?? ""} ${m.status ?? ""}`),
+      String(latest?.diagnosis ?? ""),
+      ...retrieved.healthMemory.map((m) => `${m.condition_label ?? ""}`),
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    const foodsToEat: string[] = [];
+    const foodsToAvoid: string[] = [];
+    const notes: string[] = [];
+
+    if (/platelet|low/i.test(combinedText) && /platelet/i.test(combinedText)) {
+      foodsToEat.push("Fresh papaya leaf or papaya fruit, pomegranate, kiwi, oranges, and warm lentil soup (dal) to support blood platelets");
+      foodsToAvoid.push("Painkillers like ibuprofen/aspirin unless prescribed, junk/oily street food, and alcohol");
+      notes.push("low platelets");
+    }
+    if (/hemoglobin.*high|high.*hemoglobin/i.test(combinedText)) {
+      foodsToEat.push("Plenty of plain clean water (8 to 10 glasses a day), cucumber, watermelon, coconut water, and light home-cooked meals");
+      foodsToAvoid.push("Extra iron tablets, heavy red meat, smoking, or skipping water");
+      notes.push("slightly high hemoglobin");
+    } else if (/hemoglobin.*low|anemia|low iron/i.test(combinedText)) {
+      foodsToEat.push("Spinach, beetroot, dates, lentils (dal), lemon with meals, and pomegranate to help build red blood cells");
+      foodsToAvoid.push("Drinking tea or coffee right after meals (it blocks iron)");
+      notes.push("low hemoglobin");
+    }
+    if (/sugar|glucose|diabet/.test(combinedText)) {
+      foodsToEat.push("Green vegetables, salad, oats, whole wheat roti, soaked almonds, and sprouts");
+      foodsToAvoid.push("White sugar, sweets, sweet tea, sugary juices, and fried snacks");
+      notes.push("blood sugar control");
+    }
+    if (/wbc|white blood|infection|cold|cough|fever/.test(combinedText)) {
+      foodsToEat.push("Warm homemade vegetable soup, turmeric milk, citrus fruits (vitamin C), ginger water, and soft rice/khichdi");
+      foodsToAvoid.push("Ice-cold drinks, ice cream, deep-fried oily food, and dusty smoke");
+      notes.push("fighting infection or allergy");
+    }
+    if (/thyroid|tsh/.test(combinedText)) {
+      foodsToEat.push("Balanced home meals, Brazil nuts/walnuts, eggs/paneer, and plenty of water");
+      foodsToAvoid.push("Taking tea or calcium within 1 hour of morning thyroid tablets");
+      notes.push("thyroid care");
+    }
+
+    if (foodsToEat.length === 0) {
+      foodsToEat.push("Warm home-cooked meals (dal, soft rice or roti), cooked green vegetables, fresh seasonal fruits like papaya or pomegranate, and clean water");
+    }
+    if (foodsToAvoid.length === 0) {
+      foodsToAvoid.push("Deep-fried oily snacks, sugary sodas, spicy outside food, alcohol, and skipping water");
+    }
+
+    const reasonText = notes.length > 0
+      ? `Based on your saved health records (${Array.from(new Set(notes)).join(", ")}), gentle home food and good water help your body recover smoothly.`
+      : "Clean water and simple home-cooked food keep your blood, energy, and stomach healthy.";
+
+    return {
+      mode: "general_question",
+      response:
+        `1. **Foods & Drinks To Take:**\n${foodsToEat.map((f) => `- ${f}.`).join("\n")}\n\n` +
+        `2. **Foods & Habits To Avoid:**\n${foodsToAvoid.map((a) => `- ${a}.`).join("\n")}\n\n` +
+        `3. **Why This Helps:** ${reasonText}`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+    };
+  }
+
+  if (understand.isConditionFollowUpIntent && retrieved.reports.length > 0) {
+    const latest = retrieved.reports[0];
+    const extData =
+      latest.extracted_data && typeof latest.extracted_data === "object"
+        ? (latest.extracted_data as Record<string, unknown>)
+        : latest.structured_data && typeof latest.structured_data === "object"
+          ? (latest.structured_data as Record<string, unknown>)
+          : {};
+    const metrics = Array.isArray(latest.extracted_metrics)
+      ? (latest.extracted_metrics as Array<Record<string, unknown>>)
+      : Array.isArray(extData.extracted_metrics)
+        ? (extData.extracted_metrics as Array<Record<string, unknown>>)
+        : [];
+    const abnormal = metrics.filter((m) => {
+      const st = String(m.status ?? "").toUpperCase();
+      return st === "HIGH" || st === "LOW";
+    });
+    const savedConds = retrieved.healthMemory
+      .filter((m) => m.condition_label)
+      .map((m) => String(m.condition_label))
+      .slice(0, 3);
+
+    const whatYouHave = abnormal.length > 0
+      ? abnormal.slice(0, 4).map((m) => {
+          const nm = String(m.name ?? "Test");
+          const val = `${m.value ?? ""} ${m.unit ?? ""}`.trim();
+          const st = String(m.status ?? "");
+          const mean = String(m.simple_meaning ?? "").trim();
+          return `${nm} is ${st} (${val})${mean ? ` — ${mean}` : ""}`;
+        }).join(" ")
+      : (latest.diagnosis
+          ? `Your report shows ${latest.diagnosis}.`
+          : "All major counts read from your latest report look mostly normal.");
+
+    const conditionSummary = savedConds.length > 0
+      ? ` Saved health notes also list: ${savedConds.join(", ")}.`
+      : "";
+
+    return {
+      mode: "history_recall",
+      response:
+        `1. **Your Current Condition in Simple Words:** ${whatYouHave}${conditionSummary}\n\n` +
+        `2. **What It Means:** Your body may be showing mild strain (like dehydration, infection/allergy, or low nutrient stores), and it can usually be managed cleanly with rest, fluids, and a doctor's review.\n\n` +
+        `3. **Simple Next Step:** Drink plenty of clean water, eat fresh home food, and share this report during a routine checkup at [Nearest Clinics & Hospitals](clinic:search) if you feel tired, feverish, or weak.`,
+      shouldLogToTimeline: false,
+      structuredTags: emptyStructuredTags(),
+    };
+  }
+
   const recentHadReportUpload = retrieved.recentLogsDesc
     .slice(0, 3)
     .some((l) => {
@@ -1999,7 +2148,7 @@ function buildFallbackResponse(params: {
     /\b(report|lab|blood|cbc|thyroid|prescription|bill|receipt|upload|scan|result|values?|metrics?)\b/.test(
       lower,
     ) ||
-    /\b(what\s+(?:does\s+|did\s+)?(?:it|this|that)\s+say|what\s+it\s+say|what\s+is\s+in\s+(?:it|this)|what'?s\s+in\s+(?:it|this)|read\s+(?:it|this)|explain\s+(?:it|this)|summari[sz]e(?:\s+(?:it|this))?|tell\s+me\s+about\s+(?:it|this)|anything\s+wrong|is\s+it\s+normal)\b/.test(
+    /\b(what\s+(?:does\s+|did\s+)?(?:it|this|that)\s+say|what\s+it\s+say|what\s+is\s+in\s+(?:it|this)|what'?s\s+in\s+(?:it|this)|read\s+(?:it|this)|explain\s+(?:it|this)|summari[sz]e(?:\s+(?:it|this))?|tell\s+me\s+about\s+(?:it|this))\b/.test(
       lower,
     ) ||
     (recentHadReportUpload && lower.length <= 65);
@@ -2012,77 +2161,60 @@ function buildFallbackResponse(params: {
         : latest.structured_data && typeof latest.structured_data === "object"
           ? (latest.structured_data as Record<string, unknown>)
           : {};
-    const docMeta =
-      extData.document_meta && typeof extData.document_meta === "object"
-        ? (extData.document_meta as Record<string, unknown>)
-        : {};
-    const labName = String(latest.lab_name ?? docMeta.lab_name ?? "").trim();
-    const docLine = [
-      labName ? `**Lab / Clinic:** ${labName}` : "",
-      latest.report_type ? `**Type:** ${latest.report_type}` : "",
-      latest.report_date ? `**Date:** ${latest.report_date}` : "",
-      docMeta.patient_name ? `**Patient:** ${docMeta.patient_name}` : "",
-      docMeta.referred_by ? `**Referred By:** ${docMeta.referred_by}` : "",
-    ]
-      .filter(Boolean)
-      .join(" • ") || `File "${latest.file_name}" (${latest.report_date})`;
-
     const metrics = Array.isArray(latest.extracted_metrics)
       ? (latest.extracted_metrics as Array<Record<string, unknown>>)
       : Array.isArray(extData.extracted_metrics)
         ? (extData.extracted_metrics as Array<Record<string, unknown>>)
         : [];
+    const abnormal = metrics.filter((m) => {
+      const st = String(m.status ?? "").toUpperCase();
+      return st === "HIGH" || st === "LOW";
+    });
     const meds = Array.isArray(latest.medicines)
       ? (latest.medicines as Array<Record<string, unknown>>)
       : Array.isArray(extData.medicines)
         ? (extData.medicines as Array<Record<string, unknown>>)
         : [];
-    const billItems = Array.isArray(extData.bill_items)
-      ? (extData.bill_items as Array<Record<string, unknown>>)
-      : [];
+    const labName = String(latest.lab_name ?? "").trim();
 
-    const breakdownLines: string[] = [];
-    if (latest.diagnosis) {
-      breakdownLines.push(`- **Problem / Diagnosis Noted:** ${latest.diagnosis}`);
-    }
-    for (const m of metrics) {
-      const mName = String(m.name ?? "Test");
+    const summaryText = metrics.length > 0
+      ? (abnormal.length > 0
+          ? `Your report${labName ? ` from **${labName}**` : ""} (${latest.report_date ?? ""}) shows ${abnormal.length} item${abnormal.length === 1 ? "" : "s"} out of range, while ${metrics.length - abnormal.length} other counts are normal.`
+          : `Good news — all ${metrics.length} test values in your report${labName ? ` from **${labName}**` : ""} look normal.`)
+      : String(latest.plain_summary ?? "").trim() || `Report "${latest.file_name}" is saved cleanly.`;
+
+    const attentionLines: string[] = [];
+    for (const m of abnormal.slice(0, 5)) {
       const mVal = `${m.value ?? "-"} ${m.unit ?? ""}`.trim();
-      const mFlag = String(m.status ?? "Normal");
       const mRef = m.normal_range ? ` (Normal: ${m.normal_range})` : "";
       const mMean = m.simple_meaning ? ` — ${m.simple_meaning}` : "";
-      breakdownLines.push(`- **${mName}:** ${mVal} — **${mFlag}**${mRef}${mMean}`);
+      attentionLines.push(`- **${m.name ?? "Test"}:** ${mVal} — **${m.status}**${mRef}${mMean}`);
     }
-    for (const med of meds) {
+    for (const med of meds.slice(0, 4)) {
       const mn = String(med.name ?? "").trim();
-      if (!mn) continue;
-      const dInfo = [med.dosage, med.timing, med.duration].filter(Boolean).join(", ");
-      const purp = med.simple_purpose ? ` — ${med.simple_purpose}` : "";
-      breakdownLines.push(
-        `- [${mn}](medicine:${encodeURIComponent(mn)})${dInfo ? ` (${dInfo})` : ""}${purp}`,
+      if (mn) {
+        const dInfo = [med.dosage, med.timing, med.duration].filter(Boolean).join(", ");
+        attentionLines.push(`- [${mn}](medicine:${encodeURIComponent(mn)})${dInfo ? ` (${dInfo})` : ""}`);
+      }
+    }
+    if (attentionLines.length === 0) {
+      attentionLines.push(
+        metrics.length > 0
+          ? "- No abnormal values were flagged in this report."
+          : `- ${String(latest.raw_text ?? extData.raw_text ?? "Open the report card above to inspect details.").slice(0, 300)}`,
       );
     }
-    for (const b of billItems) {
-      breakdownLines.push(`- **${b.description ?? "Charge"}:** ${b.amount ?? ""}`);
-    }
-    if (extData.total_amount) {
-      breakdownLines.push(`- **Total Paid:** ${extData.total_amount}`);
-    }
 
-    const rawTextStr = String(latest.raw_text ?? extData.raw_text ?? "").trim();
-    const savedSummary = String(latest.plain_summary ?? "").trim();
-    const breakdownText = breakdownLines.length > 0
-      ? breakdownLines.join("\n")
-      : rawTextStr.length > 0
-        ? `- ${rawTextStr.slice(0, 600)}`
-        : savedSummary || "Details from your saved report are ready to review.";
+    const nextStep = abnormal.length > 0
+      ? "Drink clean water, rest well, and share this report with a doctor at [Nearest Clinics & Hospitals](clinic:search)."
+      : "Keep drinking water and eating healthy home meals.";
 
     return {
       mode: "history_recall",
       response:
-        `1. **Document & Lab / Clinic Details:** ${docLine}\n\n` +
-        `2. **Complete Test / Item Breakdown (High, Low & Normal):**\n${breakdownText}\n\n` +
-        `3. **Simple Home Care & Next Steps:** Drink clean water, eat nourishing home food, and share this report with a doctor at [Nearest Clinics & Hospitals](clinic:search).`,
+        `1. **What Happened (Simple Summary):** ${summaryText}\n\n` +
+        `2. **Items That Need Attention:**\n${attentionLines.join("\n")}\n\n` +
+        `3. **Simple Next Step:** ${nextStep}`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
     };
@@ -2308,10 +2440,17 @@ NEARBY APPROVED DOCTORS & CLINICS:
     1. **What It Helps With:** Simple 1–2 line answer using plain words.
     2. **How To Use Safely:** Clear dosing & allergy precautions.
     3. **Nearest Hospitals & Direct Contact:** Where to ask a pharmacist/doctor + [Nearest Clinics & Hospitals](clinic:search).
-  * Report & History Recall ("report_upload", "history_recall") — when explaining any uploaded lab report, prescription, medicine slip, bill, or answering "what report says":
-    1. **Document & Lab / Clinic Details:** Lab/Hospital/Clinic name, date, patient name, and referring clinic/doctor.
-    2. **Complete Test / Item Breakdown (High, Low & Normal):** List EVERY High, Low, and Normal test row (exact number, normal range, and 1-sentence 5th-grade meaning for the body) OR every medicine (wrapped as [Med](medicine:Med) with dosage/timing/duration/purpose) OR every bill item and total paid.
-    3. **Simple Home Care & Next Steps:** Practical everyday tips (water, rest, food) + clickable [Nearest Clinics & Hospitals](clinic:search).
+  * Food / Diet Questions ("what should i eat", "food", "diet", "fruits", "drinks"):
+    1. **Foods & Drinks To Take:** Tailor specific everyday Indian/home foods based on the patient's saved report values (e.g. water & citrus for high hemoglobin, papaya/pomegranate/dal for low platelets, warm soup for cold/infection, low-sugar greens for diabetes) or saved conditions.
+    2. **Foods & Habits To Avoid:** Simple list of things to skip.
+    3. **Why This Helps:** 1–2 short everyday sentences explaining why—and NEVER include [Nearest Clinics & Hospitals](clinic:search) or hospital listings for food/diet answers!
+  * Condition / Meaning Follow-Ups ("what I got", "my condition", "is it serious"):
+    1. **Your Current Condition in Simple Words:** Explain what their saved report/health memory shows in 3–4 plain everyday sentences WITHOUT dumping a giant lab table.
+    2. **Simple Next Step:** Everyday home care + include [Nearest Clinics & Hospitals](clinic:search) ONLY if there are abnormal findings or urgent warning signs.
+  * Report & History Recall ("report_upload", "history_recall") — when explaining uploaded reports or answering "what report says":
+    1. **What Happened (Simple Summary):** 2–3 plain everyday sentences explaining what the report actually means in human language.
+    2. **Items That Need Attention:** Only list HIGH or LOW abnormal values (max 4–5 bullets) or key medicines/bill total—skip normal rows so the answer stays clean.
+    3. **Simple Next Step:** Practical water/food/rest tips + [Nearest Clinics & Hospitals](clinic:search) ONCE only when abnormal findings exist.
 
 VISUAL CARE DIAGRAM GENERATION:
 - Whenever the user asks for an educational diagram, chart, illustration, visual guide, or picture (or when helpful for recovery steps), populate "care_diagram" cleanly with 3-4 short steps using one of these icon names: "water", "thermometer", "steam", "medicine", "plate", "food", "activity", "clock", "clinic", "chart", "wellness". Otherwise set "care_diagram": null.
@@ -2776,9 +2915,16 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
-    const nearbyHospitalsPayload = Array.isArray(retrieved.nearbyClinics)
-      ? retrieved.nearbyClinics.slice(0, 4)
-      : [];
+    const shouldShowClinicCardInChat =
+      understand.hasRedFlagTerms ||
+      understand.isDoctorIntent ||
+      (!understand.isFoodDietIntent &&
+        !understand.isConditionFollowUpIntent &&
+        /clinic:/i.test(reply));
+    const nearbyHospitalsPayload =
+      shouldShowClinicCardInChat && Array.isArray(retrieved.nearbyClinics)
+        ? retrieved.nearbyClinics.slice(0, 4)
+        : [];
     const emergencyInfoPayload = understand.hasRedFlagTerms
       ? {
           is_emergency: true,

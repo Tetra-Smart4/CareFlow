@@ -582,6 +582,32 @@ function normalizeOcrDate(rawDate: string): string {
   return "";
 }
 
+function describeMetricPlainWord(name: string, status: string, val: string): string {
+  const lower = name.toLowerCase();
+  const dir = status === "HIGH" ? "slightly high" : status === "LOW" ? "slightly low" : "normal";
+  if (/hemoglobin|haemoglobin|\bhb\b/.test(lower)) {
+    return `your blood oxygen protein (Hemoglobin ${val}) is ${dir}`;
+  }
+  if (/platelet|plt/.test(lower)) {
+    return `your clotting cells that stop bleeding (Platelets ${val}) are ${dir}`;
+  }
+  if (/wbc|white blood|leucocyte|tlc|neutrophil|lymphocyte|eosinophil/.test(lower)) {
+    return status === "Normal"
+      ? `your infection-fighting white blood cells (${name} ${val}) look normal`
+      : `your white blood cells (${name} ${val}) are ${dir}, which often points to a mild infection or allergy`;
+  }
+  if (/sugar|glucose|hba1c/.test(lower)) {
+    return `your blood sugar (${name} ${val}) is ${dir}`;
+  }
+  if (/tsh|thyroid/.test(lower)) {
+    return `your thyroid control hormone (${name} ${val}) is ${dir}`;
+  }
+  if (/cholesterol|ldl|hdl|triglyceride/.test(lower)) {
+    return `your blood fat level (${name} ${val}) is ${dir}`;
+  }
+  return `your ${name} (${val}) is ${dir}`;
+}
+
 function compareMetricAgainstRange(
   valStr: string,
   rangeStr: string,
@@ -595,25 +621,29 @@ function compareMetricAgainstRange(
   if (!Number.isFinite(numVal) || !rangeStr) return "Normal";
 
   const dashMatch = rangeStr.match(
-    /(-?\d+(?:\.\d+)?)\s*(?:-|to|–)\s*(-?\d+(?:\.\d+)?)/i,
+    /(-?\d[\d,]*(?:\.\d+)?)\s*(?:-|to|–)\s*(-?\d[\d,]*(?:\.\d+)?)/i,
   );
   if (dashMatch) {
-    const lo = parseFloat(dashMatch[1]);
-    const hi = parseFloat(dashMatch[2]);
+    const lo = parseFloat(dashMatch[1].replace(/,/g, ""));
+    const hi = parseFloat(dashMatch[2].replace(/,/g, ""));
     if (Number.isFinite(lo) && Number.isFinite(hi)) {
       if (numVal < lo) return "LOW";
       if (numVal > hi) return "HIGH";
       return "Normal";
     }
   }
-  const ltMatch = rangeStr.match(/^(?:<|up\s*to|below)\s*(-?\d+(?:\.\d+)?)/i);
+  const ltMatch = rangeStr.match(
+    /^(?:<|up\s*to|below)\s*(-?\d[\d,]*(?:\.\d+)?)/i,
+  );
   if (ltMatch) {
-    const hi = parseFloat(ltMatch[1]);
+    const hi = parseFloat(ltMatch[1].replace(/,/g, ""));
     if (Number.isFinite(hi)) return numVal > hi ? "HIGH" : "Normal";
   }
-  const gtMatch = rangeStr.match(/^(?:>|above)\s*(-?\d+(?:\.\d+)?)/i);
+  const gtMatch = rangeStr.match(
+    /^(?:>|above)\s*(-?\d[\d,]*(?:\.\d+)?)/i,
+  );
   if (gtMatch) {
-    const lo = parseFloat(gtMatch[1]);
+    const lo = parseFloat(gtMatch[1].replace(/,/g, ""));
     if (Number.isFinite(lo)) return numVal < lo ? "LOW" : "Normal";
   }
   return "Normal";
@@ -721,15 +751,21 @@ function parseOcrTextToMedicalReport(
     }
   }
 
-  // Extract lab metric rows
+  // Extract lab metric rows (supports Indian comma numbers 1,32,000 and ignores addresses/pincodes/headers)
   const metrics: ExtractedMetric[] = [];
   const seenMetricNames = new Set<string>();
   const unitRegexStr =
-    "(?:g\\/dl|mg\\/dl|miu\\/l|uiu\\/ml|ng\\/dl|pg\\/ml|mmol\\/l|iu\\/l|u\\/l|%|[x*]10\\^?[36]\\/ul|cells\\/cumm|\\/cumm|million\\/cumm|lakhs\\/cumm|fl|pg|mm\\/hr|sec|grams\\/dl)";
+    "(?:g\\/dl|g%|mg\\/dl|miu\\/l|uiu\\/ml|ng\\/dl|pg\\/ml|mmol\\/l|iu\\/l|u\\/l|%|(?:[x*]\\s*)?10\\^?[36]\\/[uµ]l|cells\\/cu\\.?mm|cells\\/cumm|\\/cu\\.?mm|\\/cumm|mill(?:ion)?\\/(?:cu\\.?mm|mm3)|lakhs\\/cumm|fl|pg|mm\\/hr|sec|grams\\/dl)";
+  const numRegexStr = "(?:-?\\d{1,3}(?:,\\d{2,3})+(?:\\.\\d+)?|-?\\d+(?:\\.\\d+)?)";
+  const rangeRegexStr =
+    "(?:\\d[\\d,]*(?:\\.\\d+)?\\s*(?:-|to|–)\\s*\\d[\\d,]*(?:\\.\\d+)?|[<>]\\s*\\d[\\d,]*(?:\\.\\d+)?)";
 
   for (const line of lines) {
     if (
-      /^(?:test\s*name|investigation|parameter|patient|report\s*date|sample|ref|biological|method|page\s+\d)/i.test(
+      /^(?:test\s*name|investigation|parameter|patient|report\s*date|sample|ref|biological|method|page\s+\d|end\s+of)/i.test(
+        line,
+      ) ||
+      /\b(new\s+delhi|delhi|mumbai|bengaluru|bangalore|hyderabad|chennai|kolkata|pune|ahmedabad|jaipur|lucknow|india|road|street|lane|nagar|colony|sector|phase|block|floor|plot|pincode|pin\s*code|bar\s*code|barcode|reg\s*date|collection|collected\s*on|printed\s*on|registered|verified|bill\s*no|invoice|sample\s*id|phone|mob)\b/i.test(
         line,
       )
     ) {
@@ -738,17 +774,21 @@ function parseOcrTextToMedicalReport(
 
     const metricMatch = line.match(
       new RegExp(
-        `^([A-Za-z][A-Za-z0-9\\s\\/().-]{2,42}?)\\s+(-?\\d+(?:\\.\\d+)?)\\s*(?:${unitRegexStr})?\\s*(HIGH|LOW|NORMAL|H|L)?\\s*(?:(?:Ref\\.?\\s*:?\\s*)?(\\d+(?:\\.\\d+)?\\s*(?:-|to|–)\\s*\\d+(?:\\.\\d+)?|[<>]\\s*\\d+(?:\\.\\d+)?))?`,
+        `^([A-Za-z][A-Za-z0-9\\s\\/().-]{2,42}?)\\s+(${numRegexStr})\\s*(?:(${unitRegexStr}))?\\s*(HIGH|LOW|NORMAL|H|L)?\\s*(?:(?:Ref\\.?\\s*:?\\s*)?(${rangeRegexStr}))?`,
         "i",
       ),
     );
     if (metricMatch) {
       const name = metricMatch[1].replace(/[:\-]+$/, "").trim();
       const val = metricMatch[2].trim();
+      const unit = (metricMatch[3] || "").trim();
+      const flagRaw = metricMatch[4] || "";
+      const rangeRaw = (metricMatch[5] || "").trim();
       const lowerName = name.toLowerCase();
+
       if (
         name.length < 3 ||
-        /\b(date|age|phone|bill|invoice|total|page|pin|code|room|ward)\b/i.test(
+        /\b(date|age|phone|bill|invoice|total|page|pin|code|room|ward|delhi|india|street|road|city|state)\b/i.test(
           lowerName,
         ) ||
         seenMetricNames.has(lowerName)
@@ -756,10 +796,18 @@ function parseOcrTextToMedicalReport(
         continue;
       }
 
-      const unitMatch = line.slice(metricMatch[1].length).match(new RegExp(unitRegexStr, "i"));
-      const unit = unitMatch ? unitMatch[0] : "";
-      const flagRaw = metricMatch[3] || "";
-      const rangeRaw = (metricMatch[4] || "").trim();
+      const isKnownTest = KNOWN_TEST_EXPLANATIONS.some(([re]) => re.test(name)) ||
+        /\b(pcv|hematocrit|packed\s*cell|mcv|mch|mchc|rdw|neutrophil|lymphocyte|monocyte|eosinophil|basophil)\b/i.test(
+          lowerName,
+        );
+      // Guard against non-test numbers (e.g. 6-digit PIN codes like 110001, barcodes, phone numbers)
+      if (!unit && !rangeRaw && !isKnownTest) {
+        continue;
+      }
+      if (!unit && !rangeRaw && /^[1-8]\d{5}$/.test(val.replace(/,/g, ""))) {
+        continue;
+      }
+
       const status = compareMetricAgainstRange(val, rangeRaw, flagRaw);
 
       seenMetricNames.add(lowerName);
@@ -951,101 +999,110 @@ function buildStructuredPlainSummary(params: {
     aiSummary,
   } = params;
 
-  const detailParts: string[] = [];
-  if (meta.lab_name) detailParts.push(`**Center / Lab:** ${meta.lab_name}`);
-  if (reportType) detailParts.push(`**Type:** ${reportType}`);
-  if (reportDate) detailParts.push(`**Date:** ${reportDate}`);
-  if (meta.lab_number) detailParts.push(`**Lab No:** ${meta.lab_number}`);
-  if (meta.bill_no) detailParts.push(`**Bill No:** ${meta.bill_no}`);
-  if (meta.patient_name) detailParts.push(`**Patient:** ${meta.patient_name}`);
-  if (meta.patient_age_gender) detailParts.push(`(${meta.patient_age_gender})`);
-  if (meta.referred_by) detailParts.push(`**Doctor / Referred By:** ${meta.referred_by}`);
-  if (meta.pathologist_name) detailParts.push(`**Pathologist:** ${meta.pathologist_name}`);
-  if (meta.lab_phone) detailParts.push(`**Phone:** ${meta.lab_phone}`);
-  if (meta.lab_address) detailParts.push(`**Address:** ${meta.lab_address}`);
-  if (detailParts.length === 0) {
-    detailParts.push(`File "${fileName}" read cleanly.`);
+  const abnormal = metrics.filter(
+    (m) => m.status === "HIGH" || m.status === "LOW",
+  );
+  const normalCount = metrics.length - abnormal.length;
+  const sourceLabel = meta.lab_name
+    ? `from **${meta.lab_name}**`
+    : `("${fileName}")`;
+
+  // 1. What Happened (Simple Summary) — 2-3 clean everyday sentences, NEVER a raw 15-row dump
+  let point1 = "";
+  if (metrics.length > 0) {
+    if (abnormal.length > 0) {
+      const topPhrases = abnormal
+        .slice(0, 3)
+        .map((m) => describeMetricPlainWord(m.name, m.status, m.value));
+      const joined = topPhrases.length === 1
+        ? topPhrases[0]
+        : `${topPhrases.slice(0, -1).join(", ")}, and ${topPhrases[topPhrases.length - 1]}`;
+      const restNote = normalCount > 0
+        ? " Most of your other counts are normal."
+        : "";
+      point1 = `Your ${reportType.toLowerCase()} ${sourceLabel}${reportDate ? ` (${reportDate})` : ""} shows ${joined}.${restNote}`;
+    } else {
+      point1 = `Good news — all ${metrics.length} test values read from your ${reportType.toLowerCase()} ${sourceLabel} look normal.`;
+    }
+  } else if (medicines.length > 0) {
+    point1 = `Your prescription ${sourceLabel}${reportDate ? ` (${reportDate})` : ""} lists ${medicines.length} medicine${medicines.length === 1 ? "" : "s"}${diagnosis ? ` for ${diagnosis}` : ""}.`;
+  } else if (billItems.length > 0 || meta.total_amount) {
+    point1 = `Your bill ${sourceLabel}${reportDate ? ` (${reportDate})` : ""}${meta.total_amount ? ` shows a total of **${meta.total_amount}**` : " was read cleanly"}.`;
+  } else {
+    point1 = `Your uploaded file "${fileName}" ${sourceLabel} was read and saved safely.`;
   }
 
-  const itemLines: string[] = [];
-  if (diagnosis) {
-    itemLines.push(`- **Problem / Diagnosis Noted:** ${diagnosis}`);
+  // 2. Items That Need Attention — ONLY abnormal (HIGH/LOW) items (max 5 bullets), skipping normal rows
+  const attentionLines: string[] = [];
+  if (diagnosis && abnormal.length === 0) {
+    attentionLines.push(`- **Problem Noted:** ${diagnosis}`);
   }
   if (metrics.length > 0) {
-    const abnormal = metrics.filter(
-      (m) => m.status === "HIGH" || m.status === "LOW",
-    );
-    const normal = metrics.filter(
-      (m) => m.status !== "HIGH" && m.status !== "LOW",
-    );
-    for (const m of [...abnormal, ...normal]) {
-      const rangePart = m.normal_range ? ` (Normal range: ${m.normal_range})` : "";
-      const valPart = `${m.value}${m.unit ? ` ${m.unit}` : ""}`.trim();
-      const meanPart = m.simple_meaning ? ` — ${m.simple_meaning}` : "";
-      itemLines.push(
-        `- **${m.name}:** ${valPart} — **${m.status}**${rangePart}${meanPart}`,
+    if (abnormal.length > 0) {
+      for (const m of abnormal.slice(0, 5)) {
+        const rangePart = m.normal_range ? ` (Normal: ${m.normal_range})` : "";
+        const valPart = `${m.value}${m.unit ? ` ${m.unit}` : ""}`.trim();
+        const meanPart = m.simple_meaning ? ` — ${m.simple_meaning}` : "";
+        attentionLines.push(
+          `- **${m.name}:** ${valPart} — **${m.status}**${rangePart}${meanPart}`,
+        );
+      }
+    } else {
+      attentionLines.push(
+        `- **Everything Checked Is Normal:** You can tap **View Full Lab Report Details** below anytime to see all ${metrics.length} numbers.`,
       );
     }
-  }
-  if (medicines.length > 0) {
-    for (const med of medicines) {
+  } else if (medicines.length > 0) {
+    for (const med of medicines.slice(0, 5)) {
       const medLink = `[${med.name}](medicine:${encodeURIComponent(med.name)})`;
       const doseInfo = [med.dosage, med.timing, med.duration]
         .filter(Boolean)
         .join(", ");
       const purposePart = med.simple_purpose ? ` — ${med.simple_purpose}` : "";
-      itemLines.push(
+      attentionLines.push(
         `- ${medLink}${doseInfo ? ` (${doseInfo})` : ""}${purposePart}`,
       );
     }
-  }
-  if (billItems.length > 0 || meta.total_amount) {
-    for (const b of billItems) {
-      const qtyPart = b.quantity ? ` x${b.quantity}` : "";
-      const amtPart = b.amount ? `: ${b.amount}` : "";
-      itemLines.push(`- **${b.description}**${qtyPart}${amtPart}`);
+  } else if (billItems.length > 0 || meta.total_amount) {
+    for (const b of billItems.slice(0, 5)) {
+      attentionLines.push(`- **${b.description}:** ${b.amount}`);
     }
     if (meta.total_amount) {
-      itemLines.push(`- **Total Amount Paid:** ${meta.total_amount}`);
+      attentionLines.push(`- **Total Paid:** ${meta.total_amount}`);
     }
-  }
-  if (itemLines.length === 0 && rawText.trim().length > 0) {
+  } else if (rawText.trim().length > 0) {
     const cleanExcerpt = rawText
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean)
-      .slice(0, 12)
-      .join(" | ");
-    itemLines.push(`- **Text Read From Upload:** ${cleanExcerpt}`);
+      .slice(0, 5)
+      .join(" • ");
+    attentionLines.push(`- **Key Text Found:** ${cleanExcerpt}`);
   }
 
-  const tipsText = homeCareTips.length > 0
-    ? homeCareTips.join(" ")
-    : "Drink plenty of clean water, rest well, eat simple home-cooked food, and show this result to a doctor at [Nearest Clinics & Hospitals](clinic:search).";
+  // 3. Simple Next Step — short home care tips + [Nearest Clinics & Hospitals](clinic:search) ONCE only when abnormal
+  const baseCare = homeCareTips.length > 0
+    ? homeCareTips[0]
+    : "Drink plenty of clean water, eat fresh home-cooked food, and get good rest.";
+  const needsDoctorAttention = abnormal.length > 0 || Boolean(diagnosis);
+  const cleanCare = baseCare.replace(/\[Nearest Clinics[^\]]*\]\([^)]+\)/gi, "").trim();
+  const nextStepLine = needsDoctorAttention
+    ? `${cleanCare} Show this report to a doctor at [Nearest Clinics & Hospitals](clinic:search).`
+    : `${cleanCare} Keep eating healthy meals and ask a doctor anytime if you do not feel well.`;
 
-  const hasClinicLink = tipsText.toLowerCase().includes("clinic:");
-  const finalNextSteps = hasClinicLink
-    ? tipsText
-    : `${tipsText} Show this to a CareFlow doctor at [Nearest Clinics & Hospitals](clinic:search).`;
-
+  // If Gemini Vision already wrote a short, human 3-point summary with What Happened / Need Attention, respect it
   if (
     aiSummary &&
-    aiSummary.includes("Document & Lab") &&
-    aiSummary.includes("Breakdown") &&
-    (metrics.length === 0 ||
-      metrics.every((m) =>
-        aiSummary.toLowerCase().includes(m.name.toLowerCase()),
-      ))
+    /what happened/i.test(aiSummary) &&
+    aiSummary.split("\n").length <= 12
   ) {
-    return aiSummary.includes("clinic:")
-      ? aiSummary
-      : `${aiSummary}\n\nShow this to a CareFlow doctor at [Nearest Clinics & Hospitals](clinic:search).`;
+    return aiSummary;
   }
 
   return [
-    `1. **Document & Lab / Clinic Details:** ${detailParts.join(" • ")}`,
-    `2. **Complete Test / Item Breakdown (High, Low & Normal):**\n${itemLines.length > 0 ? itemLines.join("\n") : "- Details extracted from your uploaded document are shown above."}`,
-    `3. **Simple Home Care & Next Steps:** ${finalNextSteps}`,
+    `1. **What Happened (Simple Summary):** ${point1}`,
+    `2. **Items That Need Attention:**\n${attentionLines.join("\n")}`,
+    `3. **Simple Next Step:** ${nextStepLine}`,
   ].join("\n\n");
 }
 
@@ -1276,7 +1333,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
     "Simple everyday tip (e.g. Drink clean water, eat green vegetables and fruits, rest well)"
   ],
   "raw_text": "Clean transcription of the full readable text from the image or PDF.",
-  "plain_summary": "1. **Document & Lab / Clinic Details:** ...\\n\\n2. **Complete Test / Item Breakdown (High, Low & Normal):** ...\\n\\n3. **Simple Home Care & Next Steps:** ... [Nearest Clinics & Hospitals](clinic:search)"
+  "plain_summary": "1. **What Happened (Simple Summary):** 2-3 everyday sentences explaining what the report means without dumping a giant table.\\n\\n2. **Items That Need Attention:** Only list HIGH or LOW items (max 4-5 concise bullets; omit normal tests here since they live inside extracted_metrics).\\n\\n3. **Simple Next Step:** Practical water/food/rest tip + [Nearest Clinics & Hospitals](clinic:search) ONCE only if abnormal values exist."
 }`;
 
     const userPrompt = userNote

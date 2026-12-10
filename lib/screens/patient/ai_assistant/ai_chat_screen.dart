@@ -2303,250 +2303,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
       return const SizedBox.shrink();
     }
 
-    final metaDetails = <String>[
-      if (labName.isNotEmpty) labName,
-      if ((docMeta['report_date'] ?? '').toString().trim().isNotEmpty)
-        'Date: ${docMeta['report_date']}',
-      if ((docMeta['lab_number'] ?? '').toString().trim().isNotEmpty)
-        'No: ${docMeta['lab_number']}',
-      if ((docMeta['bill_no'] ?? '').toString().trim().isNotEmpty)
-        'Bill No: ${docMeta['bill_no']}',
-      if ((docMeta['patient_name'] ?? '').toString().trim().isNotEmpty)
-        'Patient: ${docMeta['patient_name']}',
-      if ((docMeta['referred_by'] ?? '').toString().trim().isNotEmpty)
-        'Ref By: ${docMeta['referred_by']}',
-    ];
-
-    return Container(
-      key: const Key('report_structured_card'),
-      margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF8FAFC),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: AppColors.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (metaDetails.isNotEmpty) ...[
-            const Text(
-              'Document & Clinic Details',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              metaDetails.join(' • '),
-              style: const TextStyle(
-                fontSize: 11,
-                color: AppColors.textSecondary,
-                height: 1.35,
-              ),
-            ),
-            if (metrics.isNotEmpty || medicines.isNotEmpty || billItems.isNotEmpty)
-              const SizedBox(height: 8),
-          ],
-          if (metrics.isNotEmpty) ...[
-            const Text(
-              'Extracted Lab Values & Normal Ranges',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 6),
-            for (final m in metrics) ...[
-              Builder(
-                builder: (context) {
-                  final rawFlag = (m['status'] ?? m['flag'] ?? 'Normal')
-                      .toString()
-                      .trim();
-                  final lowerFlag = rawFlag.toLowerCase();
-                  final isAbnormal = lowerFlag == 'high' || lowerFlag == 'low';
-                  final rangeText =
-                      (m['normal_range'] ?? m['reference_range'] ?? '')
-                          .toString()
-                          .trim();
-                  final meaning =
-                      (m['simple_meaning'] ?? '').toString().trim();
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 3,
-                              child: Text(
-                                (m['name'] ?? m['test_name'] ?? 'Test')
-                                    .toString(),
-                                style: const TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              flex: 2,
-                              child: Text(
-                                '${m['value'] ?? m['result'] ?? '-'} ${m['unit'] ?? ''} ($rawFlag)'
-                                    .trim(),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: isAbnormal
-                                      ? AppColors.error
-                                      : const Color(0xFF15803D),
-                                ),
-                              ),
-                            ),
-                            if (rangeText.isNotEmpty) ...[
-                              const SizedBox(width: 4),
-                              Expanded(
-                                flex: 3,
-                                child: Text(
-                                  'Ref: $rangeText',
-                                  style: const TextStyle(
-                                    fontSize: 10.5,
-                                    color: AppColors.textSecondary,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                        if (meaning.isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1.5),
-                            child: Text(
-                              meaning,
-                              style: const TextStyle(
-                                fontSize: 10.5,
-                                color: Color(0xFF475569),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ],
-          ],
-          if (medicines.isNotEmpty) ...[
-            if (metrics.isNotEmpty) const SizedBox(height: 6),
-            const Text(
-              'Medicines Identified',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: medicines.map((m) {
-                final medName = (m['name'] ?? 'Medicine').toString();
-                final dose = (m['dosage'] ?? '').toString().trim();
-                final timing = (m['timing'] ?? '').toString().trim();
-                final duration = (m['duration'] ?? '').toString().trim();
-                final details = [dose, timing, duration]
-                    .where((s) => s.isNotEmpty)
-                    .join(' • ');
-                return ActionChip(
-                  avatar: const Icon(
-                    Icons.medication_rounded,
-                    size: 14,
-                    color: Color(0xFF047857),
-                  ),
-                  label: Text(
-                    details.isNotEmpty ? '$medName ($details)' : medName,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFF065F46),
-                    ),
-                  ),
-                  backgroundColor: const Color(0xFFECFDF5),
-                  side: const BorderSide(color: Color(0xFF6EE7B7)),
-                  onPressed: () =>
-                      _openNearestClinicsSheet(medicineName: medName),
-                );
-              }).toList(),
-            ),
-          ],
-          if (billItems.isNotEmpty || totalAmount.isNotEmpty) ...[
-            if (metrics.isNotEmpty || medicines.isNotEmpty)
-              const SizedBox(height: 8),
-            const Text(
-              'Bill & Receipt Charges',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w800,
-                color: Color(0xFF0F172A),
-              ),
-            ),
-            const SizedBox(height: 4),
-            for (final item in billItems)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 3),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        (item['description'] ?? item['name'] ?? 'Charge')
-                            .toString(),
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                    ),
-                    Text(
-                      (item['amount'] ?? '').toString(),
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            if (totalAmount.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Total Paid',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      totalAmount,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w800,
-                        color: AppColors.primaryBlue,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-          ],
-        ],
-      ),
+    return _ReportExtractionAccordionCard(
+      docMeta: docMeta,
+      labName: labName,
+      metrics: metrics,
+      medicines: medicines,
+      billItems: billItems,
+      totalAmount: totalAmount,
+      onMedicineTap: (medName) => _openNearestClinicsSheet(medicineName: medName),
     );
   }
 
@@ -3507,6 +3271,366 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _ReportExtractionAccordionCard extends StatefulWidget {
+  const _ReportExtractionAccordionCard({
+    required this.docMeta,
+    required this.labName,
+    required this.metrics,
+    required this.medicines,
+    required this.billItems,
+    required this.totalAmount,
+    required this.onMedicineTap,
+  });
+
+  final Map<String, dynamic> docMeta;
+  final String labName;
+  final List<Map<String, dynamic>> metrics;
+  final List<Map<String, dynamic>> medicines;
+  final List<Map<String, dynamic>> billItems;
+  final String totalAmount;
+  final void Function(String medicineName) onMedicineTap;
+
+  @override
+  State<_ReportExtractionAccordionCard> createState() =>
+      _ReportExtractionAccordionCardState();
+}
+
+class _ReportExtractionAccordionCardState
+    extends State<_ReportExtractionAccordionCard> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final docMeta = widget.docMeta;
+    final metrics = widget.metrics;
+    final medicines = widget.medicines;
+    final billItems = widget.billItems;
+    final totalAmount = widget.totalAmount;
+    final labName = widget.labName;
+
+    final abnormalCount = metrics.where((m) {
+      final st = (m['status'] ?? m['flag'] ?? '').toString().trim().toLowerCase();
+      return st == 'high' || st == 'low';
+    }).length;
+
+    final metaDetails = <String>[
+      if (labName.isNotEmpty) labName,
+      if ((docMeta['report_date'] ?? '').toString().trim().isNotEmpty)
+        'Date: ${docMeta['report_date']}',
+      if ((docMeta['lab_number'] ?? '').toString().trim().isNotEmpty)
+        'No: ${docMeta['lab_number']}',
+      if ((docMeta['bill_no'] ?? '').toString().trim().isNotEmpty)
+        'Bill No: ${docMeta['bill_no']}',
+      if ((docMeta['patient_name'] ?? '').toString().trim().isNotEmpty)
+        'Patient: ${docMeta['patient_name']}',
+      if ((docMeta['referred_by'] ?? '').toString().trim().isNotEmpty)
+        'Ref By: ${docMeta['referred_by']}',
+    ];
+
+    final showMetaDirectly = metrics.isEmpty && metaDetails.isNotEmpty;
+
+    return Container(
+      key: const Key('report_structured_card'),
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (metrics.isNotEmpty) ...[
+            InkWell(
+              key: const Key('toggle_full_report_details_btn'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => setState(() => _expanded = !_expanded),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.assignment_outlined,
+                      size: 16,
+                      color: AppColors.primaryBlue,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'View Full Lab Report Details (${metrics.length} ${metrics.length == 1 ? 'test' : 'tests'})',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                    if (abnormalCount > 0) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEE2E2),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '$abnormalCount Flagged',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFB91C1C),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                    Icon(
+                      _expanded
+                          ? Icons.keyboard_arrow_up_rounded
+                          : Icons.keyboard_arrow_down_rounded,
+                      size: 18,
+                      color: AppColors.textSecondary,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_expanded) ...[
+              const Divider(height: 12),
+              if (metaDetails.isNotEmpty) ...[
+                const Text(
+                  'Document & Clinic Details',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  metaDetails.join(' • '),
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: AppColors.textSecondary,
+                    height: 1.35,
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+              const Text(
+                'Extracted Lab Values & Normal Ranges',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 6),
+              for (final m in metrics) _buildMetricRow(m),
+            ],
+          ] else if (showMetaDirectly) ...[
+            const Text(
+              'Document & Clinic Details',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              metaDetails.join(' • '),
+              style: const TextStyle(
+                fontSize: 11,
+                color: AppColors.textSecondary,
+                height: 1.35,
+              ),
+            ),
+          ],
+          if (medicines.isNotEmpty) ...[
+            if (metrics.isNotEmpty || showMetaDirectly)
+              const SizedBox(height: 8),
+            const Text(
+              'Medicines Identified',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: medicines.map((m) {
+                final medName = (m['name'] ?? 'Medicine').toString();
+                final dose = (m['dosage'] ?? '').toString().trim();
+                final timing = (m['timing'] ?? '').toString().trim();
+                final duration = (m['duration'] ?? '').toString().trim();
+                final details = [dose, timing, duration]
+                    .where((s) => s.isNotEmpty)
+                    .join(' • ');
+                return ActionChip(
+                  avatar: const Icon(
+                    Icons.medication_rounded,
+                    size: 14,
+                    color: Color(0xFF047857),
+                  ),
+                  label: Text(
+                    details.isNotEmpty ? '$medName ($details)' : medName,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF065F46),
+                    ),
+                  ),
+                  backgroundColor: const Color(0xFFECFDF5),
+                  side: const BorderSide(color: Color(0xFF6EE7B7)),
+                  onPressed: () => widget.onMedicineTap(medName),
+                );
+              }).toList(),
+            ),
+          ],
+          if (billItems.isNotEmpty || totalAmount.isNotEmpty) ...[
+            if (metrics.isNotEmpty || medicines.isNotEmpty || showMetaDirectly)
+              const SizedBox(height: 8),
+            const Text(
+              'Bill & Receipt Charges',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
+              ),
+            ),
+            const SizedBox(height: 4),
+            for (final item in billItems)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        (item['description'] ?? item['name'] ?? 'Charge')
+                            .toString(),
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                    Text(
+                      (item['amount'] ?? '').toString(),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (totalAmount.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Total Paid',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      totalAmount,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.primaryBlue,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMetricRow(Map<String, dynamic> m) {
+    final rawFlag = (m['status'] ?? m['flag'] ?? 'Normal').toString().trim();
+    final lowerFlag = rawFlag.toLowerCase();
+    final isAbnormal = lowerFlag == 'high' || lowerFlag == 'low';
+    final rangeText =
+        (m['normal_range'] ?? m['reference_range'] ?? '').toString().trim();
+    final meaning = (m['simple_meaning'] ?? '').toString().trim();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 3,
+                child: Text(
+                  (m['name'] ?? m['test_name'] ?? 'Test').toString(),
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Expanded(
+                flex: 2,
+                child: Text(
+                  '${m['value'] ?? m['result'] ?? '-'} ${m['unit'] ?? ''} ($rawFlag)'
+                      .trim(),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: isAbnormal
+                        ? AppColors.error
+                        : const Color(0xFF15803D),
+                  ),
+                ),
+              ),
+              if (rangeText.isNotEmpty) ...[
+                const SizedBox(width: 4),
+                Expanded(
+                  flex: 3,
+                  child: Text(
+                    'Ref: $rangeText',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (meaning.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 1.5),
+              child: Text(
+                meaning,
+                style: const TextStyle(
+                  fontSize: 10.5,
+                  color: Color(0xFF475569),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

@@ -263,10 +263,14 @@ void main() {
           expect(find.textContaining('Updated Diabetes Care'), findsNothing);
           expect(find.text('I have diabetes and fever'), findsOneWidget);
 
-          // Scroll down to verify uploaded lab report card with normal range & clickable medicine
+          // Scroll down to verify uploaded lab report accordion is collapsed by default & expands cleanly
           await tester.drag(find.byType(ListView).first, const Offset(0, -450));
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
+          expect(find.textContaining('View Full Lab Report Details'), findsWidgets);
+          expect(find.textContaining('Ref: 70-100 mg/dL'), findsNothing);
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
+          await tester.pumpAndSettle();
           expect(find.textContaining('Ref: 70-100 mg/dL'), findsOneWidget);
 
           // Command bar & uncluttered AppBar checks
@@ -291,6 +295,8 @@ void main() {
           await tester.drag(find.byType(ListView).first, const Offset(0, -600));
           await tester.pumpAndSettle();
           expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
+          await tester.pumpAndSettle();
           expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
 
           // Delete entire chat conversation via AppBar overflow menu
@@ -371,6 +377,8 @@ void main() {
             findsNothing,
           );
           expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
+          await tester.pumpAndSettle();
           expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
 
           // Menu New Chat clears visible screen without deleting remote history
@@ -644,6 +652,15 @@ void main() {
           await tester.pumpAndSettle();
 
           expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
+          expect(find.text('View Full Lab Report Details (3 tests)'), findsOneWidget);
+          expect(find.text('2 Flagged'), findsOneWidget);
+          expect(find.textContaining('Ref: 13.0 - 17.0'), findsNothing);
+          await tester.ensureVisible(
+            find.byKey(const Key('toggle_full_report_details_btn')),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')));
+          await tester.pumpAndSettle();
           expect(find.textContaining('Document & Clinic Details'), findsOneWidget);
           expect(find.textContaining('Apollo Diagnostics'), findsWidgets);
           expect(find.textContaining('LAB-8821'), findsOneWidget);
@@ -805,6 +822,38 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Follow-up food/diet question answers directly with Foods To Take & Avoid without Nearest Clinics clutter across 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'so what should I take food and anything',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(find.textContaining('Foods & Drinks To Take:'), findsOneWidget);
+          expect(find.textContaining('Foods & Habits To Avoid:'), findsOneWidget);
+          expect(find.byKey(const Key('ai_nearest_hospitals_card')), findsNothing);
+          expect(find.textContaining('Nearest Clinics & Hospitals'), findsNothing);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 
@@ -894,6 +943,23 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
         'saved_log': {
           'id': 'log-emg-1',
           'created_at': '2026-12-10T11:00:00Z',
+        },
+      };
+    }
+
+    if (lower.contains('food') || lower.contains('eat') || lower.contains('diet')) {
+      return {
+        'mode': 'general_question',
+        'reply':
+            '1. **Foods & Drinks To Take:**\n- Plenty of clean water (8-10 glasses daily), fresh papaya, pomegranate, and warm dal soup.\n\n'
+            '2. **Foods & Habits To Avoid:**\n- Skip oily junk snacks, sugary drinks, and unprescribed painkillers.\n\n'
+            '3. **Why This Helps:** Gentle home meals and water support blood platelets and smooth recovery.',
+        'is_emergency': false,
+        'log_to_timeline': false,
+        'persistence': {'db_saved': true, 'chat_saved': true},
+        'saved_log': {
+          'id': 'log-food-1',
+          'created_at': '2026-12-10T11:06:00Z',
         },
       };
     }
