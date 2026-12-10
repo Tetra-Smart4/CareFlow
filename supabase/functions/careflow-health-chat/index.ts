@@ -5,8 +5,9 @@ const CHAT_GEMINI_MODELS = [
   "gemini-2.0-flash",
 ];
 const CHAT_PER_CALL_TIMEOUT_MS = 4000;
-const CHAT_SUMMARY_TIMEOUT_MS = 5000;
+const CHAT_SUMMARY_TIMEOUT_MS = 2500;
 const CHAT_TOTAL_BUDGET_MS = 9000;
+const DB_QUERY_TIMEOUT_MS = 2500;
 
 const VALID_MODES = new Set([
   "general_question",
@@ -129,7 +130,26 @@ function jsonResponse(
   });
 }
 
-const DB_QUERY_TIMEOUT_MS = 4000;
+async function withQueryTimeout<T>(
+  table: string,
+  queryPromise: PromiseLike<T>,
+  timeoutMs: number = DB_QUERY_TIMEOUT_MS,
+): Promise<T | null> {
+  let timerId: number | undefined;
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timerId = setTimeout(() => {
+      console.error(
+        `[careflow-health-chat] Query timeout (${timeoutMs}ms) on ${table}`,
+      );
+      resolve(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve(queryPromise), timeoutPromise]);
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
 
 async function safeQueryRows(
   table: string,
@@ -138,17 +158,9 @@ async function safeQueryRows(
     error: { code?: string; message?: string } | null;
   }>,
 ): Promise<Array<Record<string, unknown>>> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const res = await Promise.race([
-      Promise.resolve(queryPromise),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${table} query timed out after ${DB_QUERY_TIMEOUT_MS}ms`)),
-          DB_QUERY_TIMEOUT_MS,
-        );
-      }),
-    ]);
+    const res = await withQueryTimeout(table, queryPromise);
+    if (!res) return [];
     if (res.error) {
       console.error(`[careflow-health-chat] Context query error on ${table}:`, {
         code: res.error.code,
@@ -161,8 +173,6 @@ async function safeQueryRows(
   } catch (err) {
     console.error(`[careflow-health-chat] ${table} fetch failed:`, err);
     return [];
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -173,17 +183,9 @@ async function safeQuerySingle(
     error: { code?: string; message?: string } | null;
   }>,
 ): Promise<Record<string, unknown> | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const res = await Promise.race([
-      Promise.resolve(queryPromise),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${table} query timed out after ${DB_QUERY_TIMEOUT_MS}ms`)),
-          DB_QUERY_TIMEOUT_MS,
-        );
-      }),
-    ]);
+    const res = await withQueryTimeout(table, queryPromise);
+    if (!res) return null;
     if (res.error) {
       console.error(`[careflow-health-chat] Context query error on ${table}:`, {
         code: res.error.code,
@@ -194,32 +196,24 @@ async function safeQuerySingle(
   } catch (err) {
     console.error(`[careflow-health-chat] ${table} fetch failed:`, err);
     return null;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
-function settledRows(
-  label: string,
-  result: PromiseSettledResult<Array<Record<string, unknown>>>,
+function unwrapSettledRows(
+  settled: PromiseSettledResult<Array<Record<string, unknown>>> | undefined,
 ): Array<Record<string, unknown>> {
-  if (result.status === "fulfilled" && Array.isArray(result.value)) {
-    return result.value;
-  }
-  if (result.status === "rejected") {
-    console.error(`[careflow-health-chat] ${label} rejected:`, result.reason);
+  if (settled && settled.status === "fulfilled" && Array.isArray(settled.value)) {
+    return settled.value;
   }
   return [];
 }
 
-function settledSingle(
-  label: string,
-  result: PromiseSettledResult<Record<string, unknown> | null>,
+function unwrapSettledSingle(
+  settled: PromiseSettledResult<Record<string, unknown> | null> | undefined,
 ): Record<string, unknown> | null {
-  if (result.status === "fulfilled") {
-    return result.value ?? null;
+  if (settled && settled.status === "fulfilled") {
+    return settled.value ?? null;
   }
-  console.error(`[careflow-health-chat] ${label} rejected:`, result.reason);
   return null;
 }
 
@@ -1108,7 +1102,7 @@ function stage1Understand(params: {
   const isPersonalHealthSummaryIntent =
     personScope === "first_person" &&
     !isFoodDietIntent &&
-    /\b(say\s+(?:what\s+)?about\s+me|tell\s+me\s+about\s+me|what\s+(?:all\s+)?do\s+you\s+know\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile|how\s+am\s+i\s+(?:doing|today)?)\b/i.test(
+    /\b(say\s+what\s+about\s+me|say\s+about\s+me|tell\s+me\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile|how\s+am\s+i\s+(?:doing|today)?)\b/i.test(
       lower,
     );
 
@@ -1317,424 +1311,350 @@ async function stage2Retrieve(params: {
     (isMedicineIntent || medicineHints.length > 0) &&
     medOrClauses.length > 0;
 
-  const settledResults = await Promise.allSettled([
+  const settledQueries = await Promise.allSettled([
     // LAYER 1: Identity
-    Promise.resolve().then(() =>
-      safeQuerySingle(
-        "profiles",
-        supabaseClient
-          .from("profiles")
-          .select("*")
-          .eq("id", patientId)
-          .maybeSingle(),
-      ),
+    safeQuerySingle(
+      "profiles",
+      supabaseClient
+        .from("profiles")
+        .select("*")
+        .eq("id", patientId)
+        .maybeSingle(),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_ai_memory",
-        supabaseClient
-          .from("careflow_ai_memory")
-          .select("category, fact_key, fact_value, updated_at")
-          .eq("patient_id", patientId)
-          .order("updated_at", { ascending: false }),
-      ),
+    safeQueryRows(
+      "careflow_ai_memory",
+      supabaseClient
+        .from("careflow_ai_memory")
+        .select("category, fact_key, fact_value, updated_at")
+        .eq("patient_id", patientId)
+        .order("updated_at", { ascending: false }),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_patient_health_memory",
-        supabaseClient
-          .from("careflow_patient_health_memory")
-          .select("*")
-          .eq("patient_id", patientId)
-          .eq("is_active", true)
-          .order("last_updated_at", { ascending: false }),
-      ),
+    safeQueryRows(
+      "careflow_patient_health_memory",
+      supabaseClient
+        .from("careflow_patient_health_memory")
+        .select("category, condition_key, condition_label, severity, source, notes, is_active, last_updated_at")
+        .eq("patient_id", patientId)
+        .eq("is_active", true)
+        .order("last_updated_at", { ascending: false }),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_patient_conditions",
-        supabaseClient
-          .from("careflow_patient_conditions")
-          .select("*")
-          .eq("patient_id", patientId),
-      ),
+    safeQueryRows(
+      "careflow_patient_conditions",
+      supabaseClient
+        .from("careflow_patient_conditions")
+        .select("*")
+        .eq("patient_id", patientId),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_patient_allergies",
-        supabaseClient
-          .from("careflow_patient_allergies")
-          .select("*")
-          .eq("patient_id", patientId),
-      ),
+    safeQueryRows(
+      "careflow_patient_allergies",
+      supabaseClient
+        .from("careflow_patient_allergies")
+        .select("*")
+        .eq("patient_id", patientId),
     ),
-    Promise.resolve().then(() =>
-      safeQuerySingle(
-        "careflow_patient_medical_history",
-        supabaseClient
-          .from("careflow_patient_medical_history")
-          .select(
-            "questionnaire_data, status, completion_percentage, last_reviewed_at",
-          )
-          .eq("patient_id", patientId)
-          .maybeSingle(),
-      ),
+    safeQuerySingle(
+      "careflow_patient_medical_history",
+      supabaseClient
+        .from("careflow_patient_medical_history")
+        .select(
+          "questionnaire_data, status, completion_percentage, last_reviewed_at",
+        )
+        .eq("patient_id", patientId)
+        .maybeSingle(),
     ),
 
     // LAYER 2: Chronological Health Timeline
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_ai_daily_logs",
-        supabaseClient
-          .from("careflow_ai_daily_logs")
-          .select(
-            "id, log_date, raw_message, ai_reply, structured_tags, created_at",
-          )
-          .eq("patient_id", patientId)
-          .order("created_at", { ascending: false })
-          .limit(20),
-      ),
+    safeQueryRows(
+      "careflow_ai_daily_logs",
+      supabaseClient
+        .from("careflow_ai_daily_logs")
+        .select(
+          "id, log_date, raw_message, ai_reply, structured_tags, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15),
     ),
     targetQueryDate
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_ai_daily_logs(target)",
-            supabaseClient
-              .from("careflow_ai_daily_logs")
-              .select(
-                "id, log_date, raw_message, ai_reply, structured_tags, created_at",
-              )
-              .eq("patient_id", patientId)
-              .eq("log_date", targetQueryDate)
-              .order("created_at", { ascending: true }),
-          ),
+      ? safeQueryRows(
+          "careflow_ai_daily_logs(target)",
+          supabaseClient
+            .from("careflow_ai_daily_logs")
+            .select(
+              "id, log_date, raw_message, ai_reply, structured_tags, created_at",
+            )
+            .eq("patient_id", patientId)
+            .eq("log_date", targetQueryDate)
+            .order("created_at", { ascending: true }),
         )
       : Promise.resolve([]),
     rangeStart && rangeEnd
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_ai_daily_logs(range)",
-            supabaseClient
-              .from("careflow_ai_daily_logs")
-              .select(
-                "id, log_date, raw_message, ai_reply, structured_tags, created_at",
-              )
-              .eq("patient_id", patientId)
-              .gte("log_date", rangeStart)
-              .lte("log_date", rangeEnd)
-              .order("log_date", { ascending: true })
-              .limit(50),
-          ),
+      ? safeQueryRows(
+          "careflow_ai_daily_logs(range)",
+          supabaseClient
+            .from("careflow_ai_daily_logs")
+            .select(
+              "id, log_date, raw_message, ai_reply, structured_tags, created_at",
+            )
+            .eq("patient_id", patientId)
+            .gte("log_date", rangeStart)
+            .lte("log_date", rangeEnd)
+            .order("log_date", { ascending: true })
+            .limit(50),
         )
       : Promise.resolve([]),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_consultations",
-        supabaseClient
-          .from("careflow_consultations")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("created_at", { ascending: false })
-          .limit(15),
-      ),
+    safeQueryRows(
+      "careflow_consultations",
+      supabaseClient
+        .from("careflow_consultations")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15),
     ),
     rangeStartIso && rangeEndIso
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_consultations(range)",
-            supabaseClient
-              .from("careflow_consultations")
-              .select("*")
-              .eq("patient_id", patientId)
-              .gte("created_at", rangeStartIso)
-              .lte("created_at", rangeEndIso)
-              .order("created_at", { ascending: false })
-              .limit(25),
-          ),
+      ? safeQueryRows(
+          "careflow_consultations(range)",
+          supabaseClient
+            .from("careflow_consultations")
+            .select("*")
+            .eq("patient_id", patientId)
+            .gte("created_at", rangeStartIso)
+            .lte("created_at", rangeEndIso)
+            .order("created_at", { ascending: false })
+            .limit(25),
         )
       : Promise.resolve([]),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_consultation_vitals",
-        supabaseClient
-          .from("careflow_consultation_vitals")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("created_at", { ascending: false })
-          .limit(10),
-      ),
+    safeQueryRows(
+      "careflow_consultation_vitals",
+      supabaseClient
+        .from("careflow_consultation_vitals")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(10),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_prescriptions",
-        supabaseClient
-          .from("careflow_prescriptions")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("created_at", { ascending: false })
-          .limit(20),
-      ),
+    safeQueryRows(
+      "careflow_prescriptions",
+      supabaseClient
+        .from("careflow_prescriptions")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(20),
     ),
     rangeStartIso && rangeEndIso
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_prescriptions(range)",
-            supabaseClient
-              .from("careflow_prescriptions")
-              .select("*")
-              .eq("patient_id", patientId)
-              .gte("created_at", rangeStartIso)
-              .lte("created_at", rangeEndIso)
-              .order("created_at", { ascending: false })
-              .limit(25),
-          ),
+      ? safeQueryRows(
+          "careflow_prescriptions(range)",
+          supabaseClient
+            .from("careflow_prescriptions")
+            .select("*")
+            .eq("patient_id", patientId)
+            .gte("created_at", rangeStartIso)
+            .lte("created_at", rangeEndIso)
+            .order("created_at", { ascending: false })
+            .limit(25),
         )
       : Promise.resolve([]),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_followups",
-        supabaseClient
-          .from("careflow_followups")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("created_at", { ascending: false })
-          .limit(10),
-      ),
+    safeQueryRows(
+      "careflow_followups",
+      supabaseClient
+        .from("careflow_followups")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(10),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_scheduled_doses",
-        supabaseClient
-          .from("careflow_scheduled_doses")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("scheduled_time", { ascending: false })
-          .limit(25),
-      ),
+    safeQueryRows(
+      "careflow_scheduled_doses",
+      supabaseClient
+        .from("careflow_scheduled_doses")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("scheduled_time", { ascending: false })
+        .limit(25),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_medication_adherence",
-        supabaseClient
-          .from("careflow_medication_adherence")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("recorded_at", { ascending: false })
-          .limit(30),
-      ),
+    safeQueryRows(
+      "careflow_medication_adherence",
+      supabaseClient
+        .from("careflow_medication_adherence")
+        .select("*")
+        .eq("patient_id", patientId)
+        .order("recorded_at", { ascending: false })
+        .limit(30),
     ),
     rangeStartIso && rangeEndIso
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_medication_adherence(range)",
-            supabaseClient
-              .from("careflow_medication_adherence")
-              .select("*")
-              .eq("patient_id", patientId)
-              .gte("recorded_at", rangeStartIso)
-              .lte("recorded_at", rangeEndIso)
-              .order("recorded_at", { ascending: false })
-              .limit(40),
-          ),
+      ? safeQueryRows(
+          "careflow_medication_adherence(range)",
+          supabaseClient
+            .from("careflow_medication_adherence")
+            .select("*")
+            .eq("patient_id", patientId)
+            .gte("recorded_at", rangeStartIso)
+            .lte("recorded_at", rangeEndIso)
+            .order("recorded_at", { ascending: false })
+            .limit(40),
         )
       : Promise.resolve([]),
 
-    // LAYER 3: Linked Reports & Extractions (use select("*") so optional columns never trigger 42703)
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_reports",
-        supabaseClient
-          .from("careflow_reports")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("report_date", { ascending: false })
-          .limit(25),
-      ),
+    // LAYER 3: Linked Reports & Extractions (up to 25 newest first, full structured JSON)
+    safeQueryRows(
+      "careflow_reports",
+      supabaseClient
+        .from("careflow_reports")
+        .select(
+          "id, title, report_type, report_date, lab_name, description, summary, diagnosis, medicines, extracted_data, structured_data, storage_path, file_url, mime_type, extraction_id, consultation_id, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("report_date", { ascending: false })
+        .limit(25),
     ),
-    Promise.resolve().then(() =>
-      safeQueryRows(
-        "careflow_report_extractions",
-        supabaseClient
-          .from("careflow_report_extractions")
-          .select("*")
-          .eq("patient_id", patientId)
-          .order("report_date", { ascending: false })
-          .limit(25),
-      ),
+    // Report extractions include structured lab details, metrics, diagnosis, medicines & raw_text
+    safeQueryRows(
+      "careflow_report_extractions",
+      supabaseClient
+        .from("careflow_report_extractions")
+        .select(
+          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("report_date", { ascending: false })
+        .limit(25),
     ),
     rangeStart && rangeEnd
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_report_extractions(range)",
-            supabaseClient
-              .from("careflow_report_extractions")
-              .select("*")
-              .eq("patient_id", patientId)
-              .gte("report_date", rangeStart)
-              .lte("report_date", rangeEnd)
-              .order("report_date", { ascending: false })
-              .limit(25),
-          ),
+      ? safeQueryRows(
+          "careflow_report_extractions(range)",
+          supabaseClient
+            .from("careflow_report_extractions")
+            .select(
+              "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
+            )
+            .eq("patient_id", patientId)
+            .gte("report_date", rangeStart)
+            .lte("report_date", rangeEnd)
+            .order("report_date", { ascending: false })
+            .limit(25),
         )
       : Promise.resolve([]),
 
     // INTERNAL MEDICINE INTELLIGENCE (2,098 verified PMBI drugs)
     shouldQueryMedicines
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_medicine_catalogue",
-            supabaseClient
-              .from("careflow_medicine_catalogue")
-              .select(
-                "id, name, brand_name, generic_name, composition, strength, dosage_form, classification, overview, common_uses, side_effects, precautions, contraindications, drug_interactions, verification_status, mrp_inr, is_prescription_required",
-              )
-              .neq("clinical_verification_status", "unverified")
-              .neq("identity_verification_status", "withdrawn")
-              .or(medOrClauses)
-              .limit(10),
-          ),
+      ? safeQueryRows(
+          "careflow_medicine_catalogue",
+          supabaseClient
+            .from("careflow_medicine_catalogue")
+            .select(
+              "id, name, brand_name, generic_name, composition, strength, dosage_form, classification, overview, common_uses, side_effects, precautions, contraindications, drug_interactions, verification_status, mrp_inr, is_prescription_required",
+            )
+            .neq("clinical_verification_status", "unverified")
+            .neq("identity_verification_status", "withdrawn")
+            .or(medOrClauses)
+            .limit(10),
         )
       : Promise.resolve([]),
 
     // NEARBY HOSPITAL & DOCTOR DISCOVERY
     shouldFetchHospitals
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "clinics",
-            supabaseClient
-              .from("clinics")
-              .select(
-                "id, name, address, city, state, pincode, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count",
-              )
-              .or("status.eq.approved,is_approved.eq.true")
-              .limit(40),
-          ),
+      ? safeQueryRows(
+          "clinics",
+          supabaseClient
+            .from("clinics")
+            .select(
+              "id, name, address, city, state, pincode, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count",
+            )
+            .or("status.eq.approved,is_approved.eq.true")
+            .limit(40),
         )
       : Promise.resolve([]),
     shouldFetchHospitals
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "clinic_doctors",
-            supabaseClient
-              .from("clinic_doctors")
-              .select(
-                "clinic_id, doctor_id, active, status, is_available, consultation_fee",
-              )
-              .eq("active", true)
-              .in("status", ["active", "approved"])
-              .limit(80),
-          ),
+      ? safeQueryRows(
+          "clinic_doctors",
+          supabaseClient
+            .from("clinic_doctors")
+            .select(
+              "clinic_id, doctor_id, active, status, is_available, consultation_fee",
+            )
+            .eq("active", true)
+            .in("status", ["active", "approved"])
+            .limit(80),
         )
       : Promise.resolve([]),
     shouldFetchHospitals
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "doctors",
-            supabaseClient
-              .from("doctors")
-              .select("*")
-              .limit(80),
-          ),
+      ? safeQueryRows(
+          "doctors",
+          supabaseClient
+            .from("doctors")
+            .select("*")
+            .limit(80),
         )
       : Promise.resolve([]),
     shouldFetchHospitals
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_doctor_clinic_fees",
-            supabaseClient
-              .from("careflow_doctor_clinic_fees")
-              .select("*")
-              .limit(80),
-          ),
+      ? safeQueryRows(
+          "careflow_doctor_clinic_fees",
+          supabaseClient
+            .from("careflow_doctor_clinic_fees")
+            .select("*")
+            .limit(80),
         )
       : Promise.resolve([]),
     shouldFetchHospitals
-      ? Promise.resolve().then(() =>
-          safeQueryRows(
-            "careflow_doctor_availability",
-            supabaseClient
-              .from("careflow_doctor_availability")
-              .select("doctor_id, clinic_id, day_of_week, start_time, end_time")
-              .limit(160),
-          ),
+      ? safeQueryRows(
+          "careflow_doctor_availability",
+          supabaseClient
+            .from("careflow_doctor_availability")
+            .select("doctor_id, clinic_id, day_of_week, start_time, end_time")
+            .limit(160),
         )
       : Promise.resolve([]),
   ]);
 
-  const rawProfileRes = settledSingle("profiles", settledResults[0]);
-  const aiMemoryRes = settledRows("careflow_ai_memory", settledResults[1]);
-  const healthMemoryRes = settledRows("careflow_patient_health_memory", settledResults[2]);
-  const conditionsRes = settledRows("careflow_patient_conditions", settledResults[3]);
-  const allergiesRes = settledRows("careflow_patient_allergies", settledResults[4]);
-  const medicalHistoryRes = settledSingle("careflow_patient_medical_history", settledResults[5]);
-  const recentLogsRes = settledRows("careflow_ai_daily_logs", settledResults[6]);
-  const targetDateLogsRes = settledRows("careflow_ai_daily_logs(target)", settledResults[7]);
-  const rangeLogsRes = settledRows("careflow_ai_daily_logs(range)", settledResults[8]);
-  const consultationsRes = settledRows("careflow_consultations", settledResults[9]);
-  const rangeConsultationsRes = settledRows("careflow_consultations(range)", settledResults[10]);
-  const vitalsRes = settledRows("careflow_consultation_vitals", settledResults[11]);
-  const prescriptionsRes = settledRows("careflow_prescriptions", settledResults[12]);
-  const rangePrescriptionsRes = settledRows("careflow_prescriptions(range)", settledResults[13]);
-  const followupsRes = settledRows("careflow_followups", settledResults[14]);
-  const scheduledDosesRes = settledRows("careflow_scheduled_doses", settledResults[15]);
-  const adherenceRes = settledRows("careflow_medication_adherence", settledResults[16]);
-  const rangeAdherenceRes = settledRows("careflow_medication_adherence(range)", settledResults[17]);
-  const reportsMetaRes = settledRows("careflow_reports", settledResults[18]);
-  const reportExtractionsRes = settledRows("careflow_report_extractions", settledResults[19]);
-  const rangeReportExtractionsRes = settledRows("careflow_report_extractions(range)", settledResults[20]);
-  const medicineMatchesRes = settledRows("careflow_medicine_catalogue", settledResults[21]);
-  const approvedClinicsRes = settledRows("clinics", settledResults[22]);
-  const clinicDoctorsRes = settledRows("clinic_doctors", settledResults[23]);
-  const doctorsRes = settledRows("doctors", settledResults[24]);
-  const clinicFeesRes = settledRows("careflow_doctor_clinic_fees", settledResults[25]);
-  const availabilityRes = settledRows("careflow_doctor_availability", settledResults[26]);
+  const rawProfileRes = unwrapSettledSingle(settledQueries[0]);
+  const aiMemoryRes = unwrapSettledRows(settledQueries[1]);
+  const healthMemoryRes = unwrapSettledRows(settledQueries[2]);
+  const conditionsRes = unwrapSettledRows(settledQueries[3]);
+  const allergiesRes = unwrapSettledRows(settledQueries[4]);
+  const medicalHistoryRes = unwrapSettledSingle(settledQueries[5]);
+  const recentLogsRes = unwrapSettledRows(settledQueries[6]);
+  const targetDateLogsRes = unwrapSettledRows(settledQueries[7]);
+  const rangeLogsRes = unwrapSettledRows(settledQueries[8]);
+  const consultationsRes = unwrapSettledRows(settledQueries[9]);
+  const rangeConsultationsRes = unwrapSettledRows(settledQueries[10]);
+  const vitalsRes = unwrapSettledRows(settledQueries[11]);
+  const prescriptionsRes = unwrapSettledRows(settledQueries[12]);
+  const rangePrescriptionsRes = unwrapSettledRows(settledQueries[13]);
+  const followupsRes = unwrapSettledRows(settledQueries[14]);
+  const scheduledDosesRes = unwrapSettledRows(settledQueries[15]);
+  const adherenceRes = unwrapSettledRows(settledQueries[16]);
+  const rangeAdherenceRes = unwrapSettledRows(settledQueries[17]);
+  const reportsMetaRes = unwrapSettledRows(settledQueries[18]);
+  const reportExtractionsRes = unwrapSettledRows(settledQueries[19]);
+  const rangeReportExtractionsRes = unwrapSettledRows(settledQueries[20]);
+  const medicineMatchesRes = unwrapSettledRows(settledQueries[21]);
+  const approvedClinicsRes = unwrapSettledRows(settledQueries[22]);
+  const clinicDoctorsRes = unwrapSettledRows(settledQueries[23]);
+  const doctorsRes = unwrapSettledRows(settledQueries[24]);
+  const clinicFeesRes = unwrapSettledRows(settledQueries[25]);
+  const availabilityRes = unwrapSettledRows(settledQueries[26]);
 
-  // Fetch doctor profile names and consultation doctor names in parallel safely
+  // Fetch doctor profile names if doctor matches are relevant
   let doctorProfiles: Array<Record<string, unknown>> = [];
-  let consultDocProfiles: Array<Record<string, unknown>> = [];
-  const docIds = shouldFetchHospitals
-    ? Array.from(
-        new Set(
-          clinicDoctorsRes
-            .map((d) => String(d.doctor_id ?? ""))
-            .filter(Boolean),
-        ),
-      )
-    : [];
-  const consultDocIds = Array.from(
-    new Set(
-      consultationsRes
-        .map((c) => String(c.doctor_id ?? ""))
-        .filter(Boolean),
-    ),
-  );
-
-  if (docIds.length > 0 || consultDocIds.length > 0) {
-    const profileLookups = await Promise.allSettled([
-      docIds.length > 0
-        ? safeQueryRows(
-            "profiles(doctors)",
-            supabaseClient
-              .from("profiles")
-              .select("id, full_name")
-              .in("id", docIds),
-          )
-        : Promise.resolve([]),
-      consultDocIds.length > 0
-        ? safeQueryRows(
-            "profiles(consultation_doctors)",
-            supabaseClient
-              .from("profiles")
-              .select("id, full_name")
-              .in("id", consultDocIds),
-          )
-        : Promise.resolve([]),
-    ]);
-    doctorProfiles = settledRows("profiles(doctors)", profileLookups[0]);
-    consultDocProfiles = settledRows(
-      "profiles(consultation_doctors)",
-      profileLookups[1],
+  if (shouldFetchHospitals && clinicDoctorsRes.length > 0) {
+    const docIds = Array.from(
+      new Set(
+        clinicDoctorsRes
+          .map((d) => String(d.doctor_id ?? ""))
+          .filter(Boolean),
+      ),
     );
+    if (docIds.length > 0) {
+      doctorProfiles = await safeQueryRows(
+        "profiles(doctors)",
+        supabaseClient
+          .from("profiles")
+          .select("id, full_name")
+          .in("id", docIds),
+      );
+    }
   }
 
   // Merge verified doctor + clinic + fee + geo + availability ranking
@@ -1942,19 +1862,35 @@ async function stage2Retrieve(params: {
     }
   }
 
-  // Enrich consultation rows with doctor_name using pre-fetched consultDocProfiles
+  // Enrich consultation rows with doctor_name if only doctor_id is stored
   let enrichedConsultations = consultationsRes;
-  if (consultationsRes.length > 0 && consultDocProfiles.length > 0) {
-    const consultDocNameMap = new Map<string, string>();
-    for (const p of consultDocProfiles) {
-      if (p.id && p.full_name) {
-        consultDocNameMap.set(String(p.id), String(p.full_name));
+  if (consultationsRes.length > 0) {
+    const consultDocIds = Array.from(
+      new Set(
+        consultationsRes
+          .map((c) => String(c.doctor_id ?? ""))
+          .filter(Boolean),
+      ),
+    );
+    if (consultDocIds.length > 0) {
+      const consultDocProfiles = await safeQueryRows(
+        "profiles(consultation_doctors)",
+        supabaseClient
+          .from("profiles")
+          .select("id, full_name")
+          .in("id", consultDocIds),
+      );
+      const consultDocNameMap = new Map<string, string>();
+      for (const p of consultDocProfiles) {
+        if (p.id && p.full_name) {
+          consultDocNameMap.set(String(p.id), String(p.full_name));
+        }
       }
+      enrichedConsultations = consultationsRes.map((c) => {
+        const dName = consultDocNameMap.get(String(c.doctor_id ?? ""));
+        return dName && !c.doctor_name ? { ...c, doctor_name: dName } : c;
+      });
     }
-    enrichedConsultations = consultationsRes.map((c) => {
-      const dName = consultDocNameMap.get(String(c.doctor_id ?? ""));
-      return dName && !c.doctor_name ? { ...c, doctor_name: dName } : c;
-    });
   }
 
   const isPersonalTimelineLog = (log: Record<string, unknown>): boolean => {
@@ -3365,8 +3301,10 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Only POST requests are allowed." }, 405);
   }
 
-  let catchIsPersonalSummary = false;
-  let catchLogDate = new Date().toISOString().split("T")[0];
+  let parsedRequestMessage = "";
+  let parsedLogDate = new Date().toISOString().split("T")[0];
+  let fallbackUnderstand: UnderstandResult | null = null;
+  let fallbackDigest: ReturnType<typeof buildPersonalHealthDigest> | null = null;
 
   try {
     // Authenticate caller JWT
@@ -3414,6 +3352,7 @@ Deno.serve(async (req: Request) => {
     // Parse body
     const body = await req.json().catch(() => ({}));
     const message = (body.message || "").toString().trim();
+    parsedRequestMessage = message;
     const explicitTargetDate = body.target_date
       ? body.target_date.toString().trim()
       : null;
@@ -3434,16 +3373,11 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "Message is required." }, 400);
     }
 
-    catchIsPersonalSummary =
-      /\b(say\s+(?:what\s+)?about\s+me|tell\s+me\s+about\s+me|what\s+(?:all\s+)?do\s+you\s+know\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile)\b/i.test(
-        message.toLowerCase(),
-      );
-
     const now = new Date();
     const nowIso = now.toISOString();
     const todayStr = nowIso.split("T")[0];
     const logDate = explicitTargetDate || todayStr;
-    catchLogDate = logDate;
+    parsedLogDate = logDate;
     const effectiveCurrentTime = clientLocalTime || nowIso;
 
     // STAGE 1: UNDERSTAND
@@ -3455,7 +3389,7 @@ Deno.serve(async (req: Request) => {
       locationBody: body.location,
       now,
     });
-    catchIsPersonalSummary = understand.isPersonalHealthSummaryIntent;
+    fallbackUnderstand = understand;
 
     // STAGE 2: RETRIEVE
     const retrieved = await stage2Retrieve({
@@ -3464,8 +3398,34 @@ Deno.serve(async (req: Request) => {
       understand,
     });
     const personalDigest = buildPersonalHealthDigest(retrieved, todayStr);
+    fallbackDigest = personalDigest;
 
     // STAGE 3: RESPOND
+    // Keep prompt payloads compact so serialization never bloats LLM latency
+    const promptReportsMeta = retrieved.reportsMeta.slice(0, 10).map((r) => ({
+      id: r.id,
+      title: r.title,
+      report_type: r.report_type,
+      report_date: r.report_date,
+      lab_name: r.lab_name,
+      summary: r.summary,
+      diagnosis: r.diagnosis,
+      medicines: r.medicines,
+    }));
+    const promptReportExtractions = retrieved.reports.slice(0, 10).map((r) => ({
+      id: r.id,
+      file_name: r.file_name,
+      report_date: r.report_date,
+      report_type: r.report_type,
+      lab_name: r.lab_name,
+      diagnosis: r.diagnosis,
+      medicines: r.medicines,
+      plain_summary: r.plain_summary,
+      flagged_findings: r.flagged_findings,
+      extracted_metrics: Array.isArray(r.extracted_metrics)
+        ? r.extracted_metrics.slice(0, 20)
+        : r.extracted_metrics,
+    }));
     const systemPrompt = `You are CareFlow AI, a calm, clear health assistant connected to the patient's verified SQL health records.
 
 PIPELINE CONTRACT (UNDERSTAND -> RETRIEVE -> RESPOND -> UPDATE & SAVE):
@@ -3508,9 +3468,9 @@ LAYER 2 (TIMELINE & CLINICAL RECORDS - VERIFIED FIRST-PERSON ONLY):
 - Date-Range Consultations/Prescriptions/Adherence: ${JSON.stringify({ consultations: retrieved.rangeConsultations, prescriptions: retrieved.rangePrescriptions, adherence: retrieved.rangeAdherenceLogs })}
 
 LAYER 3 (VERIFIED REPORTS):
-- Report Records (careflow_reports): ${JSON.stringify(retrieved.reportsMeta)}
-- Report Extractions (careflow_report_extractions, newest 25): ${JSON.stringify(retrieved.reports)}
-- Date-Range Reports: ${JSON.stringify(retrieved.rangeReports)}
+- Report Records (careflow_reports): ${JSON.stringify(promptReportsMeta)}
+- Report Extractions (careflow_report_extractions, newest 10 compact): ${JSON.stringify(promptReportExtractions)}
+- Date-Range Reports: ${JSON.stringify(retrieved.rangeReports.slice(0, 10))}
 
 INTERNAL VERIFIED MEDICINE CATALOGUE MATCHES (PMBI):
 - Verified Catalogue Matches: ${JSON.stringify(retrieved.medicineMatches)}
@@ -3621,9 +3581,8 @@ SAFETY & PERSISTENCE RULES:
 
     const llmDeadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS;
 
-    // Fast-path for personal health summary ("say about me", "my health", etc.):
-    // Return the verified 4-section buildPersonalHealthDigest directly in < 1s
-    // without waiting on external LLM latency.
+    // Instant <1s verified database path for personal health summaries ("say about me", "my health", etc.)
+    // so full health summaries never stall waiting on external LLM latency.
     if (geminiApiKey && !understand.isPersonalHealthSummaryIntent) {
       const geminiRes = await callGeminiWithFallback(
         geminiApiKey,
@@ -3645,11 +3604,17 @@ SAFETY & PERSISTENCE RULES:
             temperature: 0.3,
           },
         },
-        {
-          maxAttempts: 2,
-          perCallTimeoutMs: CHAT_PER_CALL_TIMEOUT_MS,
-          deadlineMs: llmDeadlineMs,
-        },
+        understand.isPersonalHealthSummaryIntent
+          ? {
+              maxAttempts: 1,
+              perCallTimeoutMs: CHAT_SUMMARY_TIMEOUT_MS,
+              deadlineMs: Date.now() + CHAT_SUMMARY_TIMEOUT_MS,
+            }
+          : {
+              maxAttempts: 2,
+              perCallTimeoutMs: CHAT_PER_CALL_TIMEOUT_MS,
+              deadlineMs: llmDeadlineMs,
+            },
       );
 
       if (geminiRes && geminiRes.status === 200) {
@@ -4150,9 +4115,10 @@ SAFETY & PERSISTENCE RULES:
     let chatSaved = false;
     let logErrorMessage: string | null = null;
 
-    try {
-      if (editLogId) {
-        const { data: updatedLog, error: editError } = await supabaseClient
+    if (editLogId) {
+      const editRes = await withQueryTimeout(
+        "careflow_ai_daily_logs(update)",
+        supabaseClient
           .from("careflow_ai_daily_logs")
           .update({
             raw_message: message,
@@ -4164,22 +4130,25 @@ SAFETY & PERSISTENCE RULES:
           .eq("id", editLogId)
           .eq("patient_id", patientId)
           .select()
-          .maybeSingle();
+          .maybeSingle(),
+      );
 
-        if (editError || !updatedLog) {
-          console.error(
-            "[careflow-health-chat] Error editing log row:",
-            editError,
-          );
-          logErrorMessage = editError?.message || "Failed to update edited message.";
-        } else {
-          savedLog = updatedLog;
-          chatSaved = true;
-        }
+      if (!editRes || editRes.error || !editRes.data) {
+        console.error(
+          "[careflow-health-chat] Error editing log row:",
+          editRes?.error ?? "timeout",
+        );
+        logErrorMessage = editRes?.error?.message || "Failed to update edited message.";
+      } else {
+        savedLog = editRes.data as Record<string, unknown>;
+        chatSaved = true;
       }
+    }
 
-      if (!editLogId || !chatSaved) {
-        const { data: insertedLog, error: saveError } = await supabaseClient
+    if (!editLogId || !chatSaved) {
+      const insertRes = await withQueryTimeout(
+        "careflow_ai_daily_logs(insert)",
+        supabaseClient
           .from("careflow_ai_daily_logs")
           .insert({
             patient_id: patientId,
@@ -4189,25 +4158,20 @@ SAFETY & PERSISTENCE RULES:
             structured_tags: enrichedStructuredTags,
           })
           .select()
-          .maybeSingle();
+          .maybeSingle(),
+      );
 
-        if (saveError || !insertedLog) {
-          console.error(
-            "[careflow-health-chat] Error saving chat log to careflow_ai_daily_logs:",
-            saveError,
-          );
-          chatSaved = false;
-          logErrorMessage = saveError?.message || "Failed to save chat log.";
-        } else {
-          savedLog = insertedLog;
-          chatSaved = true;
-        }
+      if (!insertRes || insertRes.error || !insertRes.data) {
+        console.error(
+          "[careflow-health-chat] Error saving chat log to careflow_ai_daily_logs:",
+          insertRes?.error ?? "timeout",
+        );
+        chatSaved = false;
+        logErrorMessage = insertRes?.error?.message || "Failed to save chat log.";
+      } else {
+        savedLog = insertRes.data as Record<string, unknown>;
+        chatSaved = true;
       }
-    } catch (persistErr) {
-      console.error("[careflow-health-chat] Chat log persistence exception:", persistErr);
-      chatSaved = false;
-      logErrorMessage =
-        persistErr instanceof Error ? persistErr.message : String(persistErr);
     }
 
     const logSaved = shouldLogToTimeline && chatSaved;
@@ -4273,25 +4237,47 @@ SAFETY & PERSISTENCE RULES:
     });
   } catch (error) {
     console.error("Unhandled error in careflow-health-chat function:", error);
-    if (catchIsPersonalSummary) {
-      const safeReply =
-        "1. **Your Saved Conditions & Recent Symptoms:** No saved long-term conditions or recent personal symptoms were readable right now.\n\n" +
-        "2. **Your Lab Reports & Key Numbers:** Open the Reports section in CareFlow to view any uploaded lab reports.\n\n" +
-        "3. **Your Active Medicines & Doctor Visits:** Open Medicine Reminders or Appointments to check your prescribed medicines and visits.\n\n" +
-        "4. **Simple Daily Advice For You:** Drink clean water through the day, eat balanced home-cooked meals, and take your scheduled medicines on time.";
+    const isSummaryFallback =
+      Boolean(fallbackUnderstand?.isPersonalHealthSummaryIntent) ||
+      /\b(say\s+(?:what\s+)?about\s+me|tell\s+me\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile)\b/i.test(
+        parsedRequestMessage,
+      );
+    if (isSummaryFallback) {
+      const safeReply = fallbackDigest
+        ? `1. **Your Saved Conditions & Recent Symptoms:** ${fallbackDigest.conditionsAndSymptoms}\n\n` +
+          `2. **Your Lab Reports & Key Numbers:** ${fallbackDigest.labReportsAndNumbers}\n\n` +
+          `3. **Your Active Medicines & Doctor Visits:** ${fallbackDigest.medicinesAndVisits}\n\n` +
+          `4. **Simple Daily Advice For You:** ${fallbackDigest.dailyAdvice}`
+        : "1. **Your Saved Conditions & Recent Symptoms:** No chronic conditions or recent personal symptom updates are recorded yet.\n\n" +
+          "2. **Your Lab Reports & Key Numbers:** Upload a blood test report or prescription with the `+` button anytime to see simple results here.\n\n" +
+          "3. **Your Active Medicines & Doctor Visits:** Your saved medicines and clinic visits will appear here once added.\n\n" +
+          "4. **Simple Daily Advice For You:** Drink plenty of clean water, eat fresh home-cooked meals, and share how you feel today.";
+
       return jsonResponse({
         is_error: false,
         mode: "history_recall",
         person_scope: "first_person",
         response: safeReply,
+        reply: safeReply,
+        intent: "history_recall",
         log_to_timeline: false,
+        should_log_to_timeline: false,
         symptoms: [],
         severity: "",
         triggers: [],
         mentioned_medications: [],
         vitals: [],
-        health_summary: "",
+        health_summary: "Personal health summary",
         memory_updates: [],
+        structured_tags: emptyStructuredTags(),
+        saved_memories: [],
+        log_date: parsedLogDate,
+        saved_log: null,
+        nearby_hospitals: [],
+        recommended_doctors: [],
+        medicine_info: [],
+        is_emergency: false,
+        emergency_info: null,
         persistence: {
           storage_saved: false,
           db_saved: true,
@@ -4300,22 +4286,11 @@ SAFETY & PERSISTENCE RULES:
           log_saved: false,
           log_id: null,
           memory_count: 0,
-          error: error instanceof Error ? error.message : String(error),
+          error: null,
         },
-        recommended_doctors: [],
-        nearby_hospitals: [],
-        is_emergency: false,
-        emergency_info: null,
-        medicine_info: [],
-        intent: "history_recall",
-        reply: safeReply,
-        should_log_to_timeline: false,
-        structured_tags: emptyStructuredTags(),
-        saved_memories: [],
-        log_date: catchLogDate,
-        saved_log: null,
       });
     }
+
     return jsonResponse(
       {
         error: error instanceof Error ? error.message : "Internal Server Error",

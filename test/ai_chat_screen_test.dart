@@ -1034,12 +1034,97 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'say about me renders instant local summary from loaded logs when service fails on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _EmergencyFakeAiHealthService()
+            ..useLocalFallbackOnThrow = true;
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [
+                {
+                  'id': 'log-third-sister',
+                  'raw_message': 'my sister got stomach pain',
+                  'ai_reply': 'Help her rest safely.',
+                  'person_scope': 'third_person',
+                  'structured_tags': {
+                    'is_third_person': true,
+                    'symptoms': ['Stomach Pain'],
+                  },
+                },
+                {
+                  'id': 'log-first-cold',
+                  'raw_message': 'I have cold today',
+                  'ai_reply': 'Drink warm water.',
+                  'person_scope': 'first_person',
+                  'structured_tags': {
+                    'is_third_person': false,
+                    'symptoms': ['Cold'],
+                  },
+                },
+                {
+                  'id': 'log-report-cbc',
+                  'raw_message': 'Uploaded blood_report.png',
+                  'ai_reply': 'Your platelets are slightly low.',
+                  'structured_tags': {
+                    'lab_name': 'City Diagnostics',
+                    'report_type': 'Blood Test',
+                    'report_date': '2026-12-10',
+                    'extracted_metrics': [
+                      {
+                        'test_name': 'Platelets',
+                        'result': '1,32,000',
+                        'unit': '/cumm',
+                        'flag': 'LOW',
+                      },
+                    ],
+                  },
+                },
+              ],
+            ),
+            size,
+          );
+
+          await tester.enterText(
+            find.byKey(const Key('ai_chat_input_field')),
+            'say about me',
+          );
+          await tester.pump();
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.textContaining('taking a little extra time right now'),
+            findsNothing,
+          );
+          expect(find.text('Save Failed'), findsNothing);
+          expect(
+            find.textContaining('Your Saved Conditions & Recent Symptoms:'),
+            findsOneWidget,
+          );
+          expect(
+            find.textContaining('Recent first-person symptoms: Cold'),
+            findsOneWidget,
+          );
+          expect(find.textContaining('Stomach Pain'), findsNothing);
+          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(find.textContaining('Platelets is LOW'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
   });
 }
 
 class _EmergencyFakeAiHealthService extends AiHealthService {
   bool caretakerNotifiedCalled = false;
   bool omitEmergencyFieldsForFallbackTest = false;
+  bool useLocalFallbackOnThrow = false;
   int failSummaryAttemptCount = 0;
   int sendCallCount = 0;
 
@@ -1090,6 +1175,9 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
           'created_at': '2026-12-10T11:00:00Z',
         },
       };
+    }
+    if (useLocalFallbackOnThrow) {
+      throw Exception('Simulated network timeout');
     }
     if (lower.contains('about me') ||
         lower.contains('overall health') ||

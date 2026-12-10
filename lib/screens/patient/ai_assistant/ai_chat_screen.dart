@@ -104,6 +104,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
       _logs = widget.initialLogsForTesting!
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
+      _service.updateCachedLogs(_logs);
     }
     if (widget.initialLoadingForTesting == false) {
       _loading = false;
@@ -267,6 +268,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           _logs = data;
           _loading = false;
         });
+        _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
     } else {
@@ -558,6 +560,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
     if (text.isEmpty || _sending) return;
 
     final history = _buildHistory();
+    _service.updateCachedLogs(_logs);
     _controller.clear();
     final nowIso = DateTime.now().toIso8601String();
     setState(() {
@@ -592,9 +595,34 @@ class _AiChatScreenState extends State<AiChatScreen> {
             _logs[lastIdx] = _mapResultToLog(rawMessage: text, result: result);
           }
         });
+        _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
     } catch (e) {
+      if (AiHealthService.isPersonalHealthSummaryQuery(text)) {
+        try {
+          final fallbackResult = await _service.buildLocalPersonalSummary(
+            targetDate: _selectedDateStr,
+            history: history,
+          );
+          if (mounted) {
+            setState(() {
+              _sending = false;
+              final lastIdx =
+                  _logs.indexWhere((l) => l['is_optimistic'] == true);
+              if (lastIdx != -1) {
+                _logs[lastIdx] = _mapResultToLog(
+                  rawMessage: text,
+                  result: fallbackResult,
+                );
+              }
+            });
+            _service.updateCachedLogs(_logs);
+            _scrollToBottom();
+            return;
+          }
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() {
           _sending = false;
@@ -610,6 +638,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
             };
           }
         });
+        _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
     }
@@ -627,6 +656,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
     final logId = previousLog['id']?.toString();
     final history = _buildHistory(excludeIndex: index);
+    _service.updateCachedLogs(_logs);
 
     setState(() {
       _sending = true;
@@ -672,7 +702,30 @@ class _AiChatScreenState extends State<AiChatScreen> {
           );
         }
       });
+      _service.updateCachedLogs(_logs);
     } catch (e) {
+      if (AiHealthService.isPersonalHealthSummaryQuery(cleanMsg)) {
+        try {
+          final fallbackResult = await _service.buildLocalPersonalSummary(
+            targetDate: _selectedDateStr,
+            history: history,
+          );
+          if (!mounted) return;
+          setState(() {
+            _sending = false;
+            if (index < _logs.length) {
+              _logs[index] = _mapResultToLog(
+                rawMessage: cleanMsg,
+                result: fallbackResult,
+                fallbackId: logId,
+                isEdited: isEdited,
+              );
+            }
+          });
+          _service.updateCachedLogs(_logs);
+          return;
+        } catch (_) {}
+      }
       if (!mounted) return;
       setState(() {
         _sending = false;
@@ -1479,6 +1532,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
             };
           }
         });
+        _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
     } catch (e) {

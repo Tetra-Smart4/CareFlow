@@ -443,36 +443,53 @@ void main() {
       );
     });
 
-    test('enforces 45s default client timeout and returns retryable 408 error on slow responses', () async {
+    test('enforces 45s default client timeout on normal queries and falls back locally on personal summary timeouts/errors', () async {
       expect(
         AiDailyLogRepository.defaultChatTimeout,
         equals(const Duration(seconds: 45)),
+      );
+      expect(
+        AiDailyLogRepository.isPersonalHealthSummaryQuery('say about me'),
+        isTrue,
+      );
+      expect(
+        AiDailyLogRepository.isPersonalHealthSummaryQuery('say what about me'),
+        isTrue,
+      );
+      expect(
+        AiDailyLogRepository.isPersonalHealthSummaryQuery('my sister health'),
+        isFalse,
       );
 
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
 
-      var allowFast = false;
+      var mode = 'timeout';
       server.listen((HttpRequest req) async {
         await utf8.decoder.bind(req).join();
-        if (!allowFast) {
+        if (mode == 'timeout') {
           await Future<void>.delayed(const Duration(milliseconds: 350));
         }
         try {
           req.response.headers.contentType = ContentType.json;
-          req.response.statusCode = 200;
-          req.response.write(jsonEncode({
-            'is_error': false,
-            'mode': 'history_recall',
-            'person_scope': 'first_person',
-            'response':
-                '1. **Your Saved Conditions & Recent Symptoms:** Diabetes.\n'
-                '2. **Your Lab Reports & Key Numbers:** Hemoglobin 14.0 g/dL Normal.\n'
-                '3. **Your Active Medicines & Doctor Visits:** Metformin 500 mg.\n'
-                '4. **Simple Daily Advice For You:** Drink water daily.',
-            'log_to_timeline': false,
-            'persistence': {'db_saved': true, 'chat_saved': true, 'log_saved': false},
-          }));
+          if (mode == 'error500') {
+            req.response.statusCode = 500;
+            req.response.write(jsonEncode({'error': 'Internal Server Error'}));
+          } else {
+            req.response.statusCode = 200;
+            req.response.write(jsonEncode({
+              'is_error': false,
+              'mode': 'history_recall',
+              'person_scope': 'first_person',
+              'response':
+                  '1. **Your Saved Conditions & Recent Symptoms:** Diabetes.\n'
+                  '2. **Your Lab Reports & Key Numbers:** Hemoglobin 14.0 g/dL Normal.\n'
+                  '3. **Your Active Medicines & Doctor Visits:** Metformin 500 mg.\n'
+                  '4. **Simple Daily Advice For You:** Drink water daily.',
+              'log_to_timeline': false,
+              'persistence': {'db_saved': true, 'chat_saved': true, 'log_saved': false},
+            }));
+          }
           await req.response.close();
         } catch (_) {}
       });
@@ -491,20 +508,73 @@ void main() {
         requestTimeout: const Duration(milliseconds: 120),
       );
       final service = AiHealthService(repository: repo, logger: logs.add);
+      service.updateCachedLogs([
+        {
+          'raw_message': 'my sister got fever',
+          'person_scope': 'third_person',
+          'structured_tags': {
+            'is_third_person': true,
+            'symptoms': ['Fever'],
+          },
+        },
+        {
+          'raw_message': 'I have cold today',
+          'person_scope': 'first_person',
+          'structured_tags': {
+            'is_third_person': false,
+            'symptoms': ['Cold'],
+          },
+        },
+        {
+          'raw_message': 'Uploaded blood_cbc.png',
+          'structured_tags': {
+            'lab_name': 'City Diagnostics',
+            'report_type': 'Blood Test (CBC)',
+            'report_date': '2026-12-10',
+            'extracted_metrics': [
+              {'test_name': 'Hemoglobin', 'result': '17.2', 'unit': 'g/dL', 'flag': 'HIGH'},
+              {'test_name': 'Platelets', 'result': '1,32,000', 'unit': '/cumm', 'flag': 'LOW'},
+            ],
+          },
+        },
+      ]);
 
-      final timedOut = await service.sendMessage(message: 'say what about me');
-      expect(timedOut['is_error'], isTrue);
-      expect(timedOut['error_status'], equals(408));
-      expect(timedOut['error_type'], equals('TimeoutException'));
-      expect(timedOut['retryable'], isTrue);
-      expect(timedOut['persistence']['db_saved'], isFalse);
+      // Non-summary query still returns retryable 408 error when request times out
+      final timedOutNormal = await service.sendMessage(message: 'I have headache');
+      expect(timedOutNormal['is_error'], isTrue);
+      expect(timedOutNormal['error_status'], equals(408));
+      expect(timedOutNormal['error_type'], equals('TimeoutException'));
+      expect(timedOutNormal['retryable'], isTrue);
+      expect(timedOutNormal['persistence']['db_saved'], isFalse);
       expect(
-        timedOut['reply'].toString(),
+        timedOutNormal['reply'].toString(),
         contains('taking a little extra time right now'),
       );
-      expect(timedOut['reply'].toString(), isNot(contains('Connection issue:')));
+      expect(timedOutNormal['reply'].toString(), isNot(contains('Connection issue:')));
 
-      allowFast = true;
+      // Personal summary query ("say about me") NEVER returns timeout/Save Failed—
+      // it immediately answers cleanly from cached logs & report records!
+      final timeoutSummary = await service.sendMessage(message: 'say about me');
+      expect(timeoutSummary['is_error'], isNot(isTrue));
+      expect(timeoutSummary['local_fallback'], isTrue);
+      expect(timeoutSummary['persistence']['db_saved'], isTrue);
+      expect(timeoutSummary['reply'].toString(), isNot(contains('taking a little extra time right now')));
+      expect(timeoutSummary['reply'].toString(), contains('Your Saved Conditions & Recent Symptoms:'));
+      expect(timeoutSummary['reply'].toString(), contains('Cold'));
+      expect(timeoutSummary['reply'].toString(), isNot(contains('Fever')));
+      expect(timeoutSummary['reply'].toString(), contains('City Diagnostics'));
+      expect(timeoutSummary['reply'].toString(), contains('Hemoglobin'));
+
+      // Even on Edge Function 500 error, "say what about me" returns clean 4-section summary
+      mode = 'error500';
+      final errorSummary = await service.sendMessage(message: 'say what about me');
+      expect(errorSummary['is_error'], isNot(isTrue));
+      expect(errorSummary['local_fallback'], isTrue);
+      expect(errorSummary['persistence']['db_saved'], isTrue);
+      expect(errorSummary['reply'].toString(), contains('Your Lab Reports & Key Numbers:'));
+
+      // When server recovers normally, normal remote response returns cleanly
+      mode = 'ok';
       final recovered = await service.sendMessage(message: 'say what about me');
       expect(recovered['is_error'], isFalse);
       expect(recovered['should_log_to_timeline'], isFalse);

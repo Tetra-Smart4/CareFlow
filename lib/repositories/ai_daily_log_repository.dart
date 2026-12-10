@@ -12,12 +12,45 @@ class AiDailyLogRepository {
   });
 
   static const Duration defaultChatTimeout = Duration(seconds: 45);
+  static const Duration _localFallbackQueryTimeout = Duration(seconds: 4);
 
   final SupabaseClient? _client;
   final void Function(String message)? _logger;
   final Duration requestTimeout;
+  List<Map<String, dynamic>> _cachedLogs = const [];
 
   SupabaseClient get client => _client ?? Supabase.instance.client;
+
+  /// Stores the active chat screen's loaded logs so personal health summaries
+  /// can still answer cleanly if the Edge Function is offline or slow.
+  void updateCachedLogs(List<Map<String, dynamic>> logs) {
+    _cachedLogs = logs.map((e) => Map<String, dynamic>.from(e)).toList();
+  }
+
+  static final RegExp _thirdPersonPattern = RegExp(
+    r'\b(my\s+(?:sister|brother|friend|mother|mom|father|dad|wife|husband|son|daughter)|one\s+(?:girl|boy|friend)|a\s+(?:girl|boy|friend)|someone|somebody|for\s+her|for\s+him|she\s+got|he\s+got|his\s+health|her\s+health)\b',
+    caseSensitive: false,
+  );
+
+  static final RegExp _foodDietPattern = RegExp(
+    r'\b(food|foods|eat|eating|diet|meal|meals|breakfast|lunch|dinner|fruit|fruits|vegetable|vegetables|juice|drink|drinks|nutrition)\b',
+    caseSensitive: false,
+  );
+
+  static final RegExp _personalSummaryPattern = RegExp(
+    r'\b(say\s+what\s+about\s+me|say\s+about\s+me|tell\s+me\s+about\s+me|what\s+about\s+me|about\s+me|my\s+(?:overall\s+)?health|overall\s+health|what\s+(?:did|do)\s+i\s+(?:got|get|have)(?:\s+today)?|what\s+i\s+got|my\s+(?:health\s+)?status|my\s+(?:health\s+)?summary|my\s+(?:health\s+)?profile|how\s+am\s+i\s+(?:doing|today)?)\b',
+    caseSensitive: false,
+  );
+
+  /// Returns true when [message] asks for a first-person health profile summary
+  /// such as "say about me", "say what about me", or "my overall health".
+  static bool isPersonalHealthSummaryQuery(String message) {
+    final lower = message.toLowerCase().trim();
+    if (lower.isEmpty) return false;
+    if (_thirdPersonPattern.hasMatch(lower)) return false;
+    if (_foodDietPattern.hasMatch(lower)) return false;
+    return _personalSummaryPattern.hasMatch(lower);
+  }
 
   void _logError(String message) {
     if (_logger != null) {
@@ -83,6 +116,7 @@ class AiDailyLogRepository {
       final res = await query.order('created_at', ascending: true);
       final logs = List<Map<String, dynamic>>.from(res);
       await _hydrateImageSignedUrls(logs);
+      updateCachedLogs(logs);
       return logs;
     } on PostgrestException catch (e, st) {
       _logError(
@@ -250,6 +284,12 @@ class AiDailyLogRepository {
         '[AiDailyLogRepository] careflow-health-chat returned invalid/empty reply '
         '(status: ${res.status}, data: ${res.data})',
       );
+      if (isPersonalHealthSummaryQuery(message)) {
+        return await buildLocalPersonalHealthSummary(
+          effectiveDate: effectiveDate,
+          history: history,
+        );
+      }
       return _errorResponse(
         effectiveDate: effectiveDate,
         errorStatus: res.status,
@@ -264,6 +304,12 @@ class AiDailyLogRepository {
         '[AiDailyLogRepository] careflow-health-chat timed out '
         '(TimeoutException, status: 408): ${e.message ?? e}\n$st',
       );
+      if (isPersonalHealthSummaryQuery(message)) {
+        return await buildLocalPersonalHealthSummary(
+          effectiveDate: effectiveDate,
+          history: history,
+        );
+      }
       return _errorResponse(
         effectiveDate: effectiveDate,
         errorStatus: 408,
@@ -275,6 +321,12 @@ class AiDailyLogRepository {
         '[AiDailyLogRepository] careflow-health-chat failed '
         '(${e.runtimeType}, status: ${e.status}, reason: ${e.reasonPhrase}, details: ${e.details})\n$st',
       );
+      if (isPersonalHealthSummaryQuery(message)) {
+        return await buildLocalPersonalHealthSummary(
+          effectiveDate: effectiveDate,
+          history: history,
+        );
+      }
       return _errorResponse(
         effectiveDate: effectiveDate,
         errorStatus: e.status,
@@ -299,6 +351,12 @@ class AiDailyLogRepository {
           '[AiDailyLogRepository] careflow-health-chat aborted on timeout '
           '(TimeoutException, status: 408): $e\n$st',
         );
+        if (isPersonalHealthSummaryQuery(message)) {
+          return await buildLocalPersonalHealthSummary(
+            effectiveDate: effectiveDate,
+            history: history,
+          );
+        }
         return _errorResponse(
           effectiveDate: effectiveDate,
           errorStatus: 408,
@@ -309,12 +367,443 @@ class AiDailyLogRepository {
       _logError(
         '[AiDailyLogRepository] careflow-health-chat failed (${e.runtimeType}): $e\n$st',
       );
+      if (isPersonalHealthSummaryQuery(message)) {
+        return await buildLocalPersonalHealthSummary(
+          effectiveDate: effectiveDate,
+          history: history,
+        );
+      }
       return _errorResponse(
         effectiveDate: effectiveDate,
         errorType: '${e.runtimeType}',
         errorMessage: e.toString(),
       );
     }
+  }
+
+  /// Safely runs a read query for client-side fallback assembly without ever throwing.
+  Future<List<Map<String, dynamic>>> _safeFallbackSelect(
+    Future<dynamic> Function() queryFn,
+  ) async {
+    try {
+      final rows = await queryFn().timeout(_localFallbackQueryTimeout);
+      if (rows is List) {
+        return rows
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .toList();
+      }
+    } catch (_) {}
+    return const <Map<String, dynamic>>[];
+  }
+
+  bool _isThirdPersonLog(Map<String, dynamic> log) {
+    if (log['person_scope']?.toString().toLowerCase() == 'third_person') {
+      return true;
+    }
+    final rawTags = log['structured_tags'];
+    if (rawTags is Map) {
+      if (rawTags['is_third_person'] == true ||
+          rawTags['person_scope']?.toString().toLowerCase() == 'third_person') {
+        return true;
+      }
+    }
+    final rawMsg = (log['raw_message'] ?? '').toString().trim();
+    return _thirdPersonPattern.hasMatch(rawMsg);
+  }
+
+  /// Builds the 4-section personal health summary directly from loaded `_logs`
+  /// and Supabase health tables whenever the remote AI Edge Function times out
+  /// or cannot respond in time on summary queries ("say about me", etc.).
+  Future<Map<String, dynamic>> buildLocalPersonalHealthSummary({
+    required String effectiveDate,
+    List<Map<String, String>>? history,
+  }) async {
+    String? patientId;
+    SupabaseClient? activeClient;
+    try {
+      activeClient = _client ?? Supabase.instance.client;
+      patientId = activeClient.auth.currentUser?.id;
+    } catch (_) {
+      activeClient = null;
+      patientId = null;
+    }
+
+    var healthMemoryRows = const <Map<String, dynamic>>[];
+    var conditionRows = const <Map<String, dynamic>>[];
+    var reportRows = const <Map<String, dynamic>>[];
+    var extractionRows = const <Map<String, dynamic>>[];
+    var prescriptionRows = const <Map<String, dynamic>>[];
+    var scheduledDoseRows = const <Map<String, dynamic>>[];
+    var consultationRows = const <Map<String, dynamic>>[];
+    var remoteLogs = const <Map<String, dynamic>>[];
+
+    if (activeClient != null && patientId != null && patientId.isNotEmpty) {
+      final db = activeClient;
+      final uid = patientId;
+      final results = await Future.wait<List<Map<String, dynamic>>>([
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_patient_health_memory')
+              .select('category, condition_label, severity, is_active')
+              .eq('patient_id', uid)
+              .eq('is_active', true)
+              .limit(20),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_patient_conditions')
+              .select('condition_name, severity, is_active')
+              .eq('patient_id', uid)
+              .limit(20),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_reports')
+              .select(
+                'id, title, report_type, report_date, lab_name, summary, diagnosis, medicines, extracted_data, structured_data',
+              )
+              .eq('patient_id', uid)
+              .order('report_date', ascending: false)
+              .limit(10),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_report_extractions')
+              .select(
+                'id, file_name, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings',
+              )
+              .eq('patient_id', uid)
+              .order('report_date', ascending: false)
+              .limit(10),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_prescriptions')
+              .select('medicine_name, dosage, timing_label, frequency, status, medicines')
+              .eq('patient_id', uid)
+              .order('created_at', ascending: false)
+              .limit(15),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_scheduled_doses')
+              .select('status')
+              .eq('patient_id', uid)
+              .order('scheduled_time', ascending: false)
+              .limit(25),
+        ),
+        _safeFallbackSelect(
+          () => db
+              .from('careflow_consultations')
+              .select('doctor_name, diagnosis, chief_complaint, consultation_date, created_at')
+              .eq('patient_id', uid)
+              .order('created_at', ascending: false)
+              .limit(5),
+        ),
+        if (_cachedLogs.isEmpty)
+          _safeFallbackSelect(
+            () => db
+                .from('careflow_ai_daily_logs')
+                .select('id, log_date, raw_message, structured_tags, created_at')
+                .eq('patient_id', uid)
+                .order('created_at', ascending: false)
+                .limit(15),
+          )
+        else
+          Future<List<Map<String, dynamic>>>.value(const []),
+      ]);
+
+      healthMemoryRows = results[0];
+      conditionRows = results[1];
+      reportRows = results[2];
+      extractionRows = results[3];
+      prescriptionRows = results[4];
+      scheduledDoseRows = results[5];
+      consultationRows = results[6];
+      remoteLogs = results[7];
+    }
+
+    final effectiveLogs = _cachedLogs.isNotEmpty ? _cachedLogs : remoteLogs;
+    final firstPersonLogs = effectiveLogs.where((l) => !_isThirdPersonLog(l)).toList();
+
+    // 1. Saved Conditions & Recent First-Person Symptoms
+    final conditionSet = <String>{};
+    for (final row in healthMemoryRows) {
+      final label = (row['condition_label'] ?? '').toString().trim();
+      final cat = (row['category'] ?? '').toString().trim().toLowerCase();
+      if (label.isNotEmpty && cat != 'symptom') conditionSet.add(label);
+    }
+    for (final row in conditionRows) {
+      if (row['is_active'] == false) continue;
+      final label = (row['condition_name'] ?? '').toString().trim();
+      if (label.isNotEmpty) conditionSet.add(label);
+    }
+
+    final symptomSet = <String>{};
+    for (final log in firstPersonLogs) {
+      final rawTags = log['structured_tags'];
+      if (rawTags is Map && rawTags['symptoms'] is List) {
+        for (final s in (rawTags['symptoms'] as List)) {
+          final clean = s.toString().trim();
+          if (clean.isNotEmpty) symptomSet.add(clean);
+        }
+      }
+      final rawMsg = (log['raw_message'] ?? '').toString().trim();
+      if (rawMsg.isNotEmpty &&
+          !isPersonalHealthSummaryQuery(rawMsg) &&
+          rawMsg.length <= 90) {
+        for (final kw in const [
+          'fever',
+          'cold',
+          'cough',
+          'headache',
+          'body ache',
+          'sore throat',
+          'stomach pain',
+          'acidity',
+          'weakness',
+          'diabetes',
+          'thyroid',
+        ]) {
+          if (rawMsg.toLowerCase().contains(kw)) {
+            if (kw == 'diabetes' || kw == 'thyroid') {
+              conditionSet.add('${kw[0].toUpperCase()}${kw.substring(1)}');
+            } else {
+              symptomSet.add('${kw[0].toUpperCase()}${kw.substring(1)}');
+            }
+          }
+        }
+      }
+    }
+    if (history != null) {
+      for (final turn in history) {
+        if (turn['role'] == 'user') {
+          final text = (turn['text'] ?? '').trim();
+          if (text.isNotEmpty &&
+              !_thirdPersonPattern.hasMatch(text) &&
+              !isPersonalHealthSummaryQuery(text)) {
+            final lower = text.toLowerCase();
+            for (final kw in const ['diabetes', 'thyroid']) {
+              if (lower.contains(kw)) {
+                conditionSet.add('${kw[0].toUpperCase()}${kw.substring(1)}');
+              }
+            }
+            for (final kw in const ['fever', 'cold', 'cough', 'headache', 'weakness']) {
+              if (lower.contains(kw)) {
+                symptomSet.add('${kw[0].toUpperCase()}${kw.substring(1)}');
+              }
+            }
+          }
+        }
+      }
+    }
+
+    final section1Parts = <String>[];
+    if (conditionSet.isNotEmpty) {
+      section1Parts.add('Saved conditions: **${conditionSet.take(6).join(', ')}**');
+    }
+    if (symptomSet.isNotEmpty) {
+      section1Parts.add('Recent first-person symptoms: ${symptomSet.take(6).join(', ')}');
+    }
+    final section1 = section1Parts.isNotEmpty
+        ? '${section1Parts.join('. ')}.'
+        : 'No chronic conditions or recent personal symptom updates are recorded yet.';
+
+    // 2. Lab Reports & Key Numbers (from DB tables OR uploaded report extraction in `_logs`)
+    final cachedExtractions = <Map<String, dynamic>>[];
+    for (final log in effectiveLogs.reversed) {
+      final tags = log['structured_tags'];
+      if (tags is Map && tags['report_extraction'] is Map) {
+        cachedExtractions.add(Map<String, dynamic>.from(tags['report_extraction'] as Map));
+      } else if (tags is Map &&
+          (tags['extracted_metrics'] is List ||
+              tags['lab_name'] != null ||
+              tags['report_type'] != null)) {
+        cachedExtractions.add(Map<String, dynamic>.from(tags));
+      }
+    }
+
+    final mergedReports = extractionRows.isNotEmpty
+        ? extractionRows
+        : (cachedExtractions.isNotEmpty ? cachedExtractions : reportRows);
+
+    var abnormalCount = 0;
+    final abnormalTexts = <String>[];
+    String section2;
+    if (mergedReports.isNotEmpty) {
+      final latest = mergedReports.first;
+      final labName = (latest['lab_name'] ?? 'Diagnostic Lab').toString().trim();
+      final rType = (latest['report_type'] ?? latest['title'] ?? 'Medical Report')
+          .toString()
+          .trim();
+      final rDate = (latest['report_date'] ?? '').toString().trim();
+
+      final rawMetrics = latest['extracted_metrics'] is List
+          ? latest['extracted_metrics'] as List
+          : (latest['extracted_data'] is Map &&
+                  (latest['extracted_data'] as Map)['tests'] is List
+              ? (latest['extracted_data'] as Map)['tests'] as List
+              : const <dynamic>[]);
+      for (final item in rawMetrics) {
+        if (item is! Map) continue;
+        final flag = (item['flag'] ?? item['status'] ?? 'Normal').toString().toUpperCase();
+        if (flag == 'HIGH' || flag == 'LOW' || flag == 'ABNORMAL') {
+          abnormalCount++;
+          final name = (item['test_name'] ?? item['name'] ?? '').toString().trim();
+          final val = (item['result'] ?? item['value'] ?? '').toString().trim();
+          final unit = (item['unit'] ?? '').toString().trim();
+          if (name.isNotEmpty) {
+            abnormalTexts.add('**$name** is **$flag** ($val${unit.isNotEmpty ? ' $unit' : ''})');
+          }
+        }
+      }
+      if (abnormalTexts.isEmpty && latest['flagged_findings'] is List) {
+        for (final f in (latest['flagged_findings'] as List)) {
+          final clean = f.toString().trim();
+          if (clean.isNotEmpty) {
+            abnormalCount++;
+            abnormalTexts.add(clean);
+          }
+        }
+      }
+
+      if (abnormalTexts.isNotEmpty) {
+        section2 =
+            'Latest **$rType**${labName.isNotEmpty ? ' from **$labName**' : ''}'
+            '${rDate.isNotEmpty ? ' ($rDate)' : ''}: '
+            '${abnormalTexts.take(4).join('; ')}.';
+      } else {
+        final plain = (latest['plain_summary'] ?? latest['summary'] ?? '')
+            .toString()
+            .trim();
+        section2 = plain.isNotEmpty
+            ? 'Latest **$rType**${labName.isNotEmpty ? ' from **$labName**' : ''}'
+              '${rDate.isNotEmpty ? ' ($rDate)' : ''}: $plain'
+            : 'Latest **$rType**${labName.isNotEmpty ? ' from **$labName**' : ''}'
+              '${rDate.isNotEmpty ? ' ($rDate)' : ''} is saved in your CareFlow records.';
+      }
+    } else {
+      section2 =
+          'No blood test reports or prescriptions have been uploaded yet. Tap the `+` button to scan any lab report.';
+    }
+
+    // 3. Active Medicines & Doctor Visits
+    final activeMeds = <String>{};
+    for (final rx in prescriptionRows) {
+      final st = (rx['status'] ?? 'active').toString().toLowerCase();
+      if (st.isNotEmpty && st != 'active' && st != 'scheduled') continue;
+      final name = (rx['medicine_name'] ?? '').toString().trim();
+      final dose = (rx['dosage'] ?? '').toString().trim();
+      if (name.isNotEmpty) {
+        activeMeds.add('[$name](medicine:${Uri.encodeComponent(name)})${dose.isNotEmpty ? ' ($dose)' : ''}');
+      }
+      if (rx['medicines'] is List) {
+        for (final item in (rx['medicines'] as List)) {
+          if (item is! Map) continue;
+          final iName = (item['medicine_name'] ?? item['name'] ?? '').toString().trim();
+          final iDose = (item['dosage'] ?? '').toString().trim();
+          if (iName.isNotEmpty) {
+            activeMeds.add('[$iName](medicine:${Uri.encodeComponent(iName)})${iDose.isNotEmpty ? ' ($iDose)' : ''}');
+          }
+        }
+      }
+    }
+
+    var takenDoses = 0;
+    var pendingDoses = 0;
+    var missedDoses = 0;
+    for (final d in scheduledDoseRows) {
+      final st = (d['status'] ?? '').toString().toLowerCase();
+      if (st == 'taken') {
+        takenDoses++;
+      } else if (st == 'missed' || st == 'not_taken' || st == 'skipped') {
+        missedDoses++;
+      } else {
+        pendingDoses++;
+      }
+    }
+
+    final sec3Parts = <String>[];
+    if (activeMeds.isNotEmpty) {
+      sec3Parts.add('Active medicines: ${activeMeds.take(5).join(', ')}');
+    }
+    if (takenDoses > 0 || pendingDoses > 0 || missedDoses > 0) {
+      sec3Parts.add(
+        'Dose tracker: $takenDoses taken, $pendingDoses pending'
+        '${missedDoses > 0 ? ', $missedDoses missed' : ''}',
+      );
+    }
+    if (consultationRows.isNotEmpty) {
+      final visit = consultationRows.first;
+      final doc = (visit['doctor_name'] ?? 'a CareFlow doctor').toString().trim();
+      final diag = (visit['diagnosis'] ?? visit['chief_complaint'] ?? 'Consultation')
+          .toString()
+          .trim();
+      sec3Parts.add('Last visit with **$doc** for $diag');
+    }
+    final section3 = sec3Parts.isNotEmpty
+        ? '${sec3Parts.join('. ')}.'
+        : 'No active prescribed medicines or doctor visits are saved in your account yet.';
+
+    // 4. Simple Daily Advice For You
+    final haystack = '${conditionSet.join(' ')} ${symptomSet.join(' ')} $section2'.toLowerCase();
+    final tips = <String>[];
+    if (haystack.contains('platelet') && haystack.contains('low')) {
+      tips.add('Eat fresh papaya, pomegranate, kiwi, and warm dal soup.');
+    }
+    if (haystack.contains('hemoglobin') && haystack.contains('high')) {
+      tips.add('Drink 8 to 10 glasses of plain water daily.');
+    }
+    if (haystack.contains('diabet') || haystack.contains('sugar')) {
+      tips.add('Eat balanced home meals with green vegetables and avoid sugary drinks.');
+    }
+    if (haystack.contains('cold') || haystack.contains('cough') || haystack.contains('fever')) {
+      tips.add('Sip warm water, eat light warm food, and take proper rest.');
+    }
+    if (tips.isEmpty) {
+      tips.add('Drink clean water regularly, eat fresh home-cooked meals, and rest 7 to 8 hours nightly.');
+    }
+    if (abnormalCount > 0 || missedDoses > 0) {
+      tips.add(
+        'Share your flagged numbers with a doctor at [Nearest Clinics & Hospitals](clinic:search).',
+      );
+    }
+
+    final reply =
+        '1. **Your Saved Conditions & Recent Symptoms:** $section1\n\n'
+        '2. **Your Lab Reports & Key Numbers:** $section2\n\n'
+        '3. **Your Active Medicines & Doctor Visits:** $section3\n\n'
+        '4. **Simple Daily Advice For You:** ${tips.take(3).join(' ')}';
+
+    return {
+      'mode': 'history_recall',
+      'intent': 'history_recall',
+      'person_scope': 'first_person',
+      'response': reply,
+      'reply': reply,
+      'log_to_timeline': false,
+      'should_log_to_timeline': false,
+      'structured_tags': {
+        'symptoms': <String>[],
+        'severity': '',
+        'triggers': <String>[],
+        'meds_mentioned': <String>[],
+        'summary': 'Personal health summary',
+        'person_scope': 'first_person',
+        'is_third_person': false,
+        'is_timeline_event': false,
+        'mode': 'history_recall',
+      },
+      'saved_memories': const <Map<String, dynamic>>[],
+      'log_date': effectiveDate,
+      'local_fallback': true,
+      'persistence': const {
+        'db_saved': true,
+        'chat_saved': true,
+        'log_saved': false,
+      },
+    };
   }
 
   /// Updates a user's saved message in `careflow_ai_daily_logs`.

@@ -20,6 +20,29 @@ class AiHealthService {
     }
   }
 
+  /// Returns true when [message] asks for a personal first-person health summary.
+  static bool isPersonalHealthSummaryQuery(String message) =>
+      AiDailyLogRepository.isPersonalHealthSummaryQuery(message);
+
+  /// Stores the active chat thread's loaded logs so personal health summaries
+  /// remain responsive even if the remote Edge Function times out.
+  void updateCachedLogs(List<Map<String, dynamic>> logs) {
+    _repository.updateCachedLogs(logs);
+  }
+
+  /// Builds a 4-section personal summary locally from cached logs and DB tables.
+  Future<Map<String, dynamic>> buildLocalPersonalSummary({
+    String? targetDate,
+    List<Map<String, String>>? history,
+  }) {
+    final effectiveDate =
+        targetDate ?? DateTime.now().toIso8601String().split('T')[0];
+    return _repository.buildLocalPersonalHealthSummary(
+      effectiveDate: effectiveDate,
+      history: history,
+    );
+  }
+
   /// Loads real daily logs from Supabase for [patientId], optionally filtered by [logDate].
   Future<List<Map<String, dynamic>>> loadLogs({
     required String patientId,
