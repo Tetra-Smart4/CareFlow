@@ -457,6 +457,33 @@ class ReportExtractionRepository {
           .update({'extraction_id': savedExtraction['id']})
           .eq('id', savedReport['id']);
 
+      String? savedLogId;
+      try {
+        final logRow = await client
+            .from('careflow_ai_daily_logs')
+            .insert({
+              'patient_id': patientId,
+              'log_date': todayStr,
+              'raw_message': trimmedNote != null && trimmedNote.isNotEmpty
+                  ? 'Uploaded $fileName: $trimmedNote'
+                  : 'Uploaded medical report: $fileName',
+              'ai_reply': summary,
+              'structured_tags': {
+                'report_id': savedReport['id'],
+                'extraction_id': savedExtraction['id'],
+                'storage_path': storagePath,
+                'file_name': fileName,
+                'mime_type': normalizedMime,
+                'file_url': fallbackSignedUrl,
+                'image_url': isImg ? fallbackSignedUrl : null,
+                'retryable': true,
+              },
+            })
+            .select('id')
+            .maybeSingle();
+        savedLogId = logRow?['id']?.toString();
+      } catch (_) {}
+
       final result = Map<String, dynamic>.from(savedExtraction);
       result['signed_url'] = fallbackSignedUrl;
       result['file_url'] = fallbackSignedUrl;
@@ -467,6 +494,7 @@ class ReportExtractionRepository {
         'db_saved': true,
         'report_id': savedReport['id'],
         'extraction_id': savedExtraction['id'],
+        'log_id': ?savedLogId,
         'ai_fallback': true,
         'retryable': true,
       };

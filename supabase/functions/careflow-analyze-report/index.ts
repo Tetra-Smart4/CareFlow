@@ -3,11 +3,13 @@ import { createClient } from "supabase";
 const VISION_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.0-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash-lite",
+  "gemini-1.5-flash-latest",
+  "gemini-2.5-pro",
 ];
 
-const RETRY_BACKOFF_MS = [1200, 2500, 4000];
+const RETRY_BACKOFF_MS = [800, 1500];
+const PER_CALL_TIMEOUT_MS = 8500;
+const TOTAL_GEMINI_BUDGET_MS = 21000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -225,13 +227,20 @@ function parseGeminiJsonSafe(rawText: string): Record<string, unknown> | null {
 }
 
 function isTransientStatus(status: number): boolean {
-  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  );
 }
 
 /**
- * Resilient multi-model Gemini Vision caller with exponential backoff on 503/429
- * spikes across `gemini-2.5-flash`, `gemini-2.0-flash`, `gemini-2.5-flash-lite`,
- * and `gemini-2.0-flash-lite`.
+ * Fast multi-model Gemini Vision caller (`gemini-2.5-flash` -> `gemini-2.0-flash`
+ * -> `gemini-1.5-flash-latest` -> `gemini-2.5-pro`) bounded by per-call 8.5s
+ * timeouts and 21s total budget so OCR fallback still runs quickly if Google
+ * experiences a 503/429 outage.
  */
 async function callGeminiVisionPass(params: {
   apiKey: string;
@@ -240,143 +249,139 @@ async function callGeminiVisionPass(params: {
   mimeType: string;
   base64Data: string;
   useJsonMode: boolean;
-  maxBackoffRounds?: number;
 }): Promise<{
   parsed: Record<string, unknown> | null;
   rawText: string;
   errors: string[];
   hadTransientError: boolean;
+  hadPermanentError: boolean;
   modelUsed: string;
 }> {
-  const {
-    apiKey,
-    systemPrompt,
-    userPrompt,
-    mimeType,
-    base64Data,
-    useJsonMode,
-    maxBackoffRounds = RETRY_BACKOFF_MS.length,
-  } = params;
+  const { apiKey, systemPrompt, userPrompt, mimeType, base64Data, useJsonMode } =
+    params;
 
   const errors: string[] = [];
   let hadTransientError = false;
+  let hadPermanentError = false;
+  const startMs = Date.now();
   let activeModels = [...VISION_MODELS];
-  const totalRounds = Math.max(1, maxBackoffRounds + 1);
+  const totalRounds = RETRY_BACKOFF_MS.length + 1;
 
   for (let round = 0; round < totalRounds && activeModels.length > 0; round++) {
+    if (Date.now() - startMs >= TOTAL_GEMINI_BUDGET_MS) {
+      errors.push("Gemini vision budget reached; proceeding to OCR fallback.");
+      break;
+    }
+
     if (round > 0) {
-      const delayMs = RETRY_BACKOFF_MS[round - 1] ?? 4000;
-      console.log(
-        `[careflow-analyze-report] Backoff round ${round}: waiting ${delayMs}ms before retrying [${activeModels.join(", ")}]`,
-      );
+      const delayMs = RETRY_BACKOFF_MS[round - 1] ?? 1500;
+      if (Date.now() - startMs + delayMs >= TOTAL_GEMINI_BUDGET_MS) {
+        break;
+      }
       await sleep(delayMs);
     }
 
     const nextRoundModels: string[] = [];
     for (const model of activeModels) {
+      if (Date.now() - startMs >= TOTAL_GEMINI_BUDGET_MS) break;
+
       const baseGenConfig: Record<string, unknown> = {
         temperature: 0.1,
         maxOutputTokens: 8192,
         ...(useJsonMode ? { responseMimeType: "application/json" } : {}),
+        ...(model === "gemini-2.5-flash"
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : {}),
       };
 
-      const attemptConfigs: Array<Record<string, unknown>> =
-        model.startsWith("gemini-2.5")
-          ? [
-              { ...baseGenConfig, thinkingConfig: { thinkingBudget: 0 } },
-              baseGenConfig,
-            ]
-          : [baseGenConfig];
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), PER_CALL_TIMEOUT_MS);
 
-      for (const genConfig of attemptConfigs) {
-        try {
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-          const res = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: systemPrompt }] },
-              contents: [
-                {
-                  role: "user",
-                  parts: [
-                    { text: userPrompt },
-                    {
-                      inlineData: {
-                        mimeType,
-                        data: base64Data,
-                      },
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: userPrompt },
+                  {
+                    inlineData: {
+                      mimeType,
+                      data: base64Data,
                     },
-                  ],
-                },
-              ],
-              generationConfig: genConfig,
-            }),
-          });
+                  },
+                ],
+              },
+            ],
+            generationConfig: baseGenConfig,
+          }),
+        });
+        clearTimeout(timer);
 
-          if (res.status !== 200) {
-            const errText = await res.text().catch(() => "");
-            const conciseErr = `${model} HTTP ${res.status}: ${errText.slice(0, 200)}`;
-            console.error(`[careflow-analyze-report] ${conciseErr}`);
-            errors.push(conciseErr);
+        if (res.status !== 200) {
+          const errText = await res.text().catch(() => "");
+          const conciseErr = `${model} HTTP ${res.status}: ${errText.slice(0, 180)}`;
+          console.error(`[careflow-analyze-report] ${conciseErr}`);
+          errors.push(conciseErr);
 
-            if (
-              res.status === 400 &&
-              errText.toLowerCase().includes("thinkingconfig") &&
-              "thinkingConfig" in genConfig
-            ) {
-              continue;
-            }
-            if (isTransientStatus(res.status)) {
-              hadTransientError = true;
-              nextRoundModels.push(model);
-            }
-            break;
-          }
-
-          const data = (await res.json()) as Record<string, unknown>;
-          const candidateText = extractGeminiText(data);
-          if (!candidateText) {
-            const msg = `${model} returned empty candidate text`;
-            console.error(`[careflow-analyze-report] ${msg}`);
-            errors.push(msg);
+          if (isTransientStatus(res.status)) {
+            hadTransientError = true;
             nextRoundModels.push(model);
-            break;
+          } else {
+            hadPermanentError = true;
           }
+          continue;
+        }
 
-          const parsed = parseGeminiJsonSafe(candidateText);
-          if (parsed) {
-            return {
-              parsed,
-              rawText: candidateText,
-              errors,
-              hadTransientError,
-              modelUsed: model,
-            };
-          }
-
-          const parseMsg = `${model} non-JSON response (${candidateText.slice(0, 140)})`;
-          console.error(`[careflow-analyze-report] ${parseMsg}`);
-          errors.push(parseMsg);
-          if (!useJsonMode) {
-            return {
-              parsed: null,
-              rawText: candidateText,
-              errors,
-              hadTransientError,
-              modelUsed: model,
-            };
-          }
-          nextRoundModels.push(model);
-          break;
-        } catch (err) {
-          const msg = `${model} fetch exception: ${err instanceof Error ? err.message : String(err)}`;
+        const data = (await res.json()) as Record<string, unknown>;
+        const candidateText = extractGeminiText(data);
+        if (!candidateText) {
+          const msg = `${model} returned empty candidate text`;
           console.error(`[careflow-analyze-report] ${msg}`);
           errors.push(msg);
-          hadTransientError = true;
           nextRoundModels.push(model);
-          break;
+          continue;
         }
+
+        const parsed = parseGeminiJsonSafe(candidateText);
+        if (parsed) {
+          return {
+            parsed,
+            rawText: candidateText,
+            errors,
+            hadTransientError,
+            hadPermanentError,
+            modelUsed: model,
+          };
+        }
+
+        const parseMsg = `${model} non-JSON output`;
+        console.error(`[careflow-analyze-report] ${parseMsg}`);
+        errors.push(parseMsg);
+        if (!useJsonMode) {
+          return {
+            parsed: null,
+            rawText: candidateText,
+            errors,
+            hadTransientError,
+            hadPermanentError,
+            modelUsed: model,
+          };
+        }
+        nextRoundModels.push(model);
+      } catch (err) {
+        clearTimeout(timer);
+        const msg = `${model} error: ${err instanceof Error ? err.message : String(err)}`;
+        console.error(`[careflow-analyze-report] ${msg}`);
+        errors.push(msg);
+        hadTransientError = true;
+        nextRoundModels.push(model);
       }
     }
 
@@ -391,7 +396,505 @@ async function callGeminiVisionPass(params: {
     rawText: "",
     errors,
     hadTransientError,
+    hadPermanentError,
     modelUsed: "",
+  };
+}
+
+/**
+ * Automatic OCR fallback via OCR.space (`OCREngine=2`, `isTable=true`, `scale=true`,
+ * falling back to URL mode for >980KB files and OCREngine=1 if needed) so medical
+ * reports, prescriptions, and bills still extract completely during Gemini 503 spikes.
+ */
+async function callOcrSpaceFallback(params: {
+  storageBuf: Uint8Array;
+  fileName: string;
+  mimeType: string;
+  signedUrl: string;
+}): Promise<{ text: string; errors: string[] }> {
+  const { storageBuf, fileName, mimeType, signedUrl } = params;
+  const ocrKey = Deno.env.get("OCR_SPACE_API_KEY") || "helloworld";
+  const errors: string[] = [];
+
+  const fileExt = (() => {
+    if (mimeType === "image/png") return "PNG";
+    if (mimeType === "image/jpeg") return "JPG";
+    if (mimeType === "image/webp") return "PNG";
+    if (mimeType === "application/pdf") return "PDF";
+    const ext = fileName.includes(".") ? fileName.split(".").pop()!.toUpperCase() : "JPG";
+    return ["PNG", "JPG", "JPEG", "PDF", "GIF", "TIF", "TIFF", "BMP"].includes(ext)
+      ? ext
+      : "JPG";
+  })();
+
+  const runOcrRequest = async (opts: {
+    useUrl: boolean;
+    engine: "1" | "2";
+  }): Promise<string> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14000);
+    try {
+      const form = new FormData();
+      form.append("apikey", ocrKey);
+      form.append("language", "eng");
+      form.append("isOverlayRequired", "false");
+      form.append("scale", "true");
+      form.append("isTable", "true");
+      form.append("OCREngine", opts.engine);
+      if (opts.useUrl && signedUrl.startsWith("http")) {
+        form.append("url", signedUrl);
+        form.append("filetype", fileExt);
+      } else {
+        const safeName = fileName.includes(".")
+          ? fileName
+          : `upload.${fileExt.toLowerCase()}`;
+        const blob = new Blob([storageBuf], { type: mimeType });
+        form.append("file", blob, safeName);
+      }
+
+      const res = await fetch("https://api.ocr.space/parse/image", {
+        method: "POST",
+        signal: controller.signal,
+        body: form,
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const body = await res.text().catch(() => "");
+        errors.push(`OCR.space engine=${opts.engine} HTTP ${res.status}: ${body.slice(0, 140)}`);
+        return "";
+      }
+
+      const data = (await res.json()) as Record<string, unknown>;
+      if (data?.IsErroredOnProcessing === true) {
+        const msgArr = Array.isArray(data.ErrorMessage)
+          ? data.ErrorMessage
+          : [data.ErrorMessage];
+        errors.push(
+          `OCR.space engine=${opts.engine} err: ${msgArr.filter(Boolean).join("; ")}`,
+        );
+        return "";
+      }
+
+      const results = Array.isArray(data?.ParsedResults)
+        ? (data.ParsedResults as Array<Record<string, unknown>>)
+        : [];
+      const parsedText = results
+        .map((r) => String(r?.ParsedText ?? "").trim())
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      if (!parsedText) {
+        errors.push(`OCR.space engine=${opts.engine} returned empty text`);
+      }
+      return parsedText;
+    } catch (err) {
+      clearTimeout(timer);
+      errors.push(
+        `OCR.space engine=${opts.engine} exception: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return "";
+    }
+  };
+
+  // Prefer multipart upload under 980KB; use signedUrl if larger (>1MB limit on free OCR tier)
+  const preferUrl = storageBuf.byteLength > 980000 && signedUrl.startsWith("http");
+  let text = await runOcrRequest({ useUrl: preferUrl, engine: "2" });
+  if (!text && !preferUrl && signedUrl.startsWith("http")) {
+    text = await runOcrRequest({ useUrl: true, engine: "2" });
+  }
+  if (!text) {
+    text = await runOcrRequest({ useUrl: preferUrl, engine: "1" });
+  }
+  return { text, errors };
+}
+
+const KNOWN_TEST_EXPLANATIONS: Array<[RegExp, string]> = [
+  [/hemoglobin|haemoglobin|\bhb\b/i, "Shows the protein in red blood cells that carries oxygen through your body."],
+  [/\bwbc\b|white blood|total leucocyte|tlc/i, "Measures white blood cells that help fight germs and infections."],
+  [/\brbc\b|red blood/i, "Counts red blood cells that deliver oxygen to your organs."],
+  [/platelet|plt/i, "Counts tiny blood cells that help stop bleeding when you get a cut."],
+  [/fasting.*sugar|fasting.*glucose|\bfbs\b/i, "Shows blood sugar level after fasting (not eating) overnight."],
+  [/post.*prandial|ppbs|random.*sugar|random.*glucose|blood sugar|blood glucose/i, "Measures the amount of sugar moving in your blood."],
+  [/hba1c|glycated/i, "Shows your average blood sugar level over the past 2 to 3 months."],
+  [/\btsh\b/i, "Measures thyroid gland control hormone that keeps energy and body weight balanced."],
+  [/\bt3\b|\bt4\b|thyroxine|triiodothyronine/i, "Measures thyroid hormones that control energy, heartbeat, and body heat."],
+  [/cholesterol/i, "Measures fat levels carried in the blood vessels."],
+  [/\bldl\b/i, "So-called 'bad' cholesterol that can build up in blood vessels if high."],
+  [/\bhdl\b/i, "So-called 'good' cholesterol that helps clean fat out of your blood."],
+  [/triglyceride/i, "A type of fat in the blood from extra calories or sweet/oily food."],
+  [/creatinine|egfr/i, "Checks how well your kidneys are cleaning waste out of your blood."],
+  [/urea|\bbun\b/i, "Checks kidney waste filtering and body protein balance."],
+  [/bilirubin/i, "A yellow pigment checked to see how well your liver is working."],
+  [/sgot|ast\b|sgpt|alt\b/i, "Liver enzymes checked to look for liver stress or swelling."],
+  [/vitamin\s*d|vit\s*d/i, "Checks vitamin D that keeps bones and muscles strong."],
+  [/vitamin\s*b12|b12/i, "Checks vitamin B12 needed for healthy nerves and blood cells."],
+  [/calcium/i, "Checks calcium needed for strong bones, teeth, and muscles."],
+  [/sodium|potassium|electrolyte/i, "Checks body salts needed for water balance and heartbeat."],
+  [/uric acid/i, "Measures waste that can cause joint pain if too high."],
+  [/esr|crp/i, "Checks for swelling or infection inside the body."],
+];
+
+const KNOWN_MEDICINE_PURPOSES: Array<[RegExp, string]> = [
+  [/dolo|paracetamol|crocin|calpol/i, "Helps lower fever and ease body pain or headache."],
+  [/metformin|glycomet/i, "Helps keep daily blood sugar levels steady."],
+  [/thyronorm|levothyroxine|eltroxin/i, "Replaces thyroid hormone to keep energy steady."],
+  [/azithromycin|azee/i, "Antibiotic medicine used to clear bacterial infections."],
+  [/amoxicillin|augmentin|mox/i, "Antibiotic medicine prescribed by doctors for bacterial infection."],
+  [/pantoprazole|pan|omeprazole|rabeprazole/i, "Calms stomach acid and eases gas or heartburn."],
+  [/cetirizine|levocet|montair|montelukast/i, "Eases sneezing, runny nose, allergies, and itching."],
+  [/ibuprofen|combiflam|diclofenac|aceclofenac/i, "Helps relieve pain and swelling."],
+  [/atorvastatin|rosuvastatin/i, "Helps lower high blood fat (cholesterol)."],
+  [/amlodipine|telmisartan|losartan|metoprolol/i, "Helps keep blood pressure within a healthy range."],
+];
+
+function lookupSimpleTestMeaning(testName: string, status: string): string {
+  for (const [pattern, explanation] of KNOWN_TEST_EXPLANATIONS) {
+    if (pattern.test(testName)) {
+      if (status === "HIGH") {
+        return `${explanation} This number is above normal.`;
+      }
+      if (status === "LOW") {
+        return `${explanation} This number is below normal.`;
+      }
+      return explanation;
+    }
+  }
+  if (status === "HIGH") return "This measured value is above the normal range printed on the report.";
+  if (status === "LOW") return "This measured value is below the normal range printed on the report.";
+  return "This measured value falls inside the normal reference range.";
+}
+
+function normalizeOcrDate(rawDate: string): string {
+  const mIso = rawDate.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+  if (mIso) {
+    return `${mIso[1]}-${mIso[2].padStart(2, "0")}-${mIso[3].padStart(2, "0")}`;
+  }
+  const mDmy = rawDate.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})$/);
+  if (mDmy) {
+    const yr = mDmy[3].length === 2 ? `20${mDmy[3]}` : mDmy[3];
+    const mon = Number(mDmy[2]);
+    const day = Number(mDmy[1]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(mon).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+  return "";
+}
+
+function compareMetricAgainstRange(
+  valStr: string,
+  rangeStr: string,
+  printedFlag: string,
+): string {
+  if (printedFlag) {
+    const norm = normalizeFlagStatus(printedFlag);
+    if (norm === "HIGH" || norm === "LOW") return norm;
+  }
+  const numVal = parseFloat(valStr.replace(/,/g, ""));
+  if (!Number.isFinite(numVal) || !rangeStr) return "Normal";
+
+  const dashMatch = rangeStr.match(
+    /(-?\d+(?:\.\d+)?)\s*(?:-|to|–)\s*(-?\d+(?:\.\d+)?)/i,
+  );
+  if (dashMatch) {
+    const lo = parseFloat(dashMatch[1]);
+    const hi = parseFloat(dashMatch[2]);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      if (numVal < lo) return "LOW";
+      if (numVal > hi) return "HIGH";
+      return "Normal";
+    }
+  }
+  const ltMatch = rangeStr.match(/^(?:<|up\s*to|below)\s*(-?\d+(?:\.\d+)?)/i);
+  if (ltMatch) {
+    const hi = parseFloat(ltMatch[1]);
+    if (Number.isFinite(hi)) return numVal > hi ? "HIGH" : "Normal";
+  }
+  const gtMatch = rangeStr.match(/^(?:>|above)\s*(-?\d+(?:\.\d+)?)/i);
+  if (gtMatch) {
+    const lo = parseFloat(gtMatch[1]);
+    if (Number.isFinite(lo)) return numVal < lo ? "LOW" : "Normal";
+  }
+  return "Normal";
+}
+
+/**
+ * Deterministic zero-dependency medical parser transforming raw OCR text into
+ * structured JSON (`document_meta`, `extracted_metrics`, `medicines`, `bill_items`,
+ * `diagnosis`, `health_conditions`, `home_care_tips`) when LLM endpoints return 503.
+ */
+function parseOcrTextToMedicalReport(
+  ocrText: string,
+  fileName: string,
+  todayStr: string,
+): Record<string, unknown> {
+  const lines = ocrText
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  const fullLower = ocrText.toLowerCase();
+
+  const meta: DocumentMeta = {
+    lab_name: "",
+    lab_address: "",
+    lab_phone: "",
+    lab_number: "",
+    patient_name: "",
+    patient_age_gender: "",
+    referred_by: "",
+    pathologist_name: "",
+    bill_no: "",
+    total_amount: "",
+  };
+
+  let extractedDate = todayStr;
+  for (const line of lines.slice(0, 14)) {
+    if (
+      !meta.lab_name &&
+      /(diagnostic|pathology|laboratory|\blab\b|hospital|clinic|pharmacy|health\s*care|medical\s*cent|apollo|lal\s*path|thyrocare|metropolis|vijaya|medplus|kims|yashoda)/i.test(
+        line,
+      )
+    ) {
+      meta.lab_name = line.slice(0, 90);
+    }
+    if (!meta.lab_phone) {
+      const ph = line.match(/(?:\+?91[\s-]?)?[6-9]\d{9}|0\d{2,4}[\s-]?\d{6,8}/);
+      if (ph) meta.lab_phone = ph[0].trim();
+    }
+  }
+  if (!meta.lab_name && lines.length > 0 && lines[0].length >= 3) {
+    meta.lab_name = lines[0].slice(0, 80);
+  }
+
+  for (const line of lines) {
+    if (extractedDate === todayStr) {
+      const dm = line.match(/\b(\d{1,4}[\/\-]\d{1,2}[\/\-]\d{2,4})\b/);
+      if (dm) {
+        const norm = normalizeOcrDate(dm[1]);
+        if (norm) extractedDate = norm;
+      }
+    }
+    if (!meta.patient_name) {
+      const pm = line.match(
+        /(?:patient\s*name|name\s*of\s*patient)\s*[:\-]\s*([A-Za-z.\s]{2,40})/i,
+      );
+      if (pm) {
+        meta.patient_name = pm[1]
+          .split(/\b(?:age|sex|gender|date|lab|id|ref)\b/i)[0]
+          .trim();
+      }
+    }
+    if (!meta.patient_age_gender) {
+      const ag = line.match(
+        /(?:age\s*[\/&]?\s*(?:sex|gender)?\s*[:\-]\s*)?(\d{1,3}\s*(?:yrs?|years?)?\s*[\/,\s]*(?:male|female|m|f))\b/i,
+      );
+      if (ag) meta.patient_age_gender = ag[1].trim();
+    }
+    if (!meta.lab_number) {
+      const ln = line.match(
+        /(?:lab\s*(?:no|id)|sample\s*(?:no|id)|reg(?:n)?\.?\s*no)\s*[:\.#\-\s]*([A-Za-z0-9\/-]{3,24})/i,
+      );
+      if (ln) meta.lab_number = ln[1].trim();
+    }
+    if (!meta.bill_no) {
+      const bn = line.match(
+        /(?:bill\s*(?:no|#)|invoice\s*(?:no|#)|receipt\s*(?:no|#))\s*[:\.#\-\s]*([A-Za-z0-9\/-]{2,24})/i,
+      );
+      if (bn) meta.bill_no = bn[1].trim();
+    }
+    if (!meta.referred_by) {
+      const rf = line.match(
+        /(?:ref(?:erred)?\.?\s*(?:by|doctor)|consultant)\s*[:\-]\s*([A-Za-z.\s]{2,45})/i,
+      );
+      if (rf) {
+        meta.referred_by = rf[1]
+          .split(/\b(?:date|sample|lab|age)\b/i)[0]
+          .trim();
+      }
+    }
+    if (!meta.pathologist_name) {
+      const pt = line.match(
+        /(?:pathologist|verified\s*by)\s*[:\-]\s*([A-Za-z.\s]{2,45})/i,
+      );
+      if (pt) meta.pathologist_name = pt[1].trim();
+    }
+  }
+
+  // Extract lab metric rows
+  const metrics: ExtractedMetric[] = [];
+  const seenMetricNames = new Set<string>();
+  const unitRegexStr =
+    "(?:g\\/dl|mg\\/dl|miu\\/l|uiu\\/ml|ng\\/dl|pg\\/ml|mmol\\/l|iu\\/l|u\\/l|%|[x*]10\\^?[36]\\/ul|cells\\/cumm|\\/cumm|million\\/cumm|lakhs\\/cumm|fl|pg|mm\\/hr|sec|grams\\/dl)";
+
+  for (const line of lines) {
+    if (
+      /^(?:test\s*name|investigation|parameter|patient|report\s*date|sample|ref|biological|method|page\s+\d)/i.test(
+        line,
+      )
+    ) {
+      continue;
+    }
+
+    const metricMatch = line.match(
+      new RegExp(
+        `^([A-Za-z][A-Za-z0-9\\s\\/().-]{2,42}?)\\s+(-?\\d+(?:\\.\\d+)?)\\s*(?:${unitRegexStr})?\\s*(HIGH|LOW|NORMAL|H|L)?\\s*(?:(?:Ref\\.?\\s*:?\\s*)?(\\d+(?:\\.\\d+)?\\s*(?:-|to|–)\\s*\\d+(?:\\.\\d+)?|[<>]\\s*\\d+(?:\\.\\d+)?))?`,
+        "i",
+      ),
+    );
+    if (metricMatch) {
+      const name = metricMatch[1].replace(/[:\-]+$/, "").trim();
+      const val = metricMatch[2].trim();
+      const lowerName = name.toLowerCase();
+      if (
+        name.length < 3 ||
+        /\b(date|age|phone|bill|invoice|total|page|pin|code|room|ward)\b/i.test(
+          lowerName,
+        ) ||
+        seenMetricNames.has(lowerName)
+      ) {
+        continue;
+      }
+
+      const unitMatch = line.slice(metricMatch[1].length).match(new RegExp(unitRegexStr, "i"));
+      const unit = unitMatch ? unitMatch[0] : "";
+      const flagRaw = metricMatch[3] || "";
+      const rangeRaw = (metricMatch[4] || "").trim();
+      const status = compareMetricAgainstRange(val, rangeRaw, flagRaw);
+
+      seenMetricNames.add(lowerName);
+      metrics.push({
+        name,
+        value: val,
+        unit,
+        normal_range: rangeRaw,
+        status,
+        simple_meaning: lookupSimpleTestMeaning(name, status),
+      });
+    }
+  }
+
+  // Extract medicines if Rx / strip
+  const medicines: ExtractedMedicine[] = [];
+  const seenMeds = new Set<string>();
+  for (const line of lines) {
+    const rxLineMatch = line.match(
+      /(?:^|\b)(?:tab|cap|syp|syrup|inj|drop|gel|cream)\.?\s+([A-Za-z0-9\s-]{2,32}?)(?:\s+(\d+\s*(?:mg|mcg|ml|gm)))?(?:\s+(1-0-1|1-1-1|0-0-1|1-0-0|OD|BD|TDS|QID|SOS|HS))?(?:\s+(after\s+food|before\s+food))?(?:\s+(\d+\s*days?))?/i,
+    );
+    const knownMedHit = KNOWN_MEDICINE_PURPOSES.find(([re]) => re.test(line));
+    if (rxLineMatch || knownMedHit) {
+      let medName = rxLineMatch ? rxLineMatch[1].trim() : "";
+      if (!medName && knownMedHit) {
+        const hit = line.match(knownMedHit[0]);
+        if (hit) medName = hit[0].trim();
+      }
+      if (medName.length >= 3 && !seenMeds.has(medName.toLowerCase())) {
+        seenMeds.add(medName.toLowerCase());
+        const doseMatch = line.match(/\b(\d+(?:\.\d+)?\s*(?:mg|mcg|ml|gm))\b/i);
+        const timingMatch = line.match(
+          /\b(1-0-1|1-1-1|0-0-1|1-0-0|OD|BD|TDS|after\s+food|before\s+food)\b/i,
+        );
+        const durMatch = line.match(/\b(\d+\s*days?)\b/i);
+        const purp = knownMedHit
+          ? knownMedHit[1]
+          : "Prescribed medicine; check exact use with a doctor.";
+        medicines.push({
+          name: medName,
+          dosage: doseMatch ? doseMatch[1] : "",
+          timing: timingMatch ? timingMatch[1] : "",
+          duration: durMatch ? durMatch[1] : "",
+          simple_purpose: purp,
+        });
+      }
+    }
+  }
+
+  // Extract bill items / total if bill receipt
+  const billItems: BillItem[] = [];
+  const isBillLikely =
+    /\b(invoice|bill\s*no|receipt|grand\s*total|net\s*amount|amount\s*paid|gst)\b/i.test(
+      fullLower,
+    );
+  if (isBillLikely) {
+    for (const line of lines) {
+      if (/\b(?:grand\s*total|net\s*payable|total\s*amount|amount\s*paid|^total)\b/i.test(line)) {
+        const tm = line.match(/(?:rs\.?|₹|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*$/i);
+        if (tm && !meta.total_amount) {
+          meta.total_amount = `₹${tm[1]}`;
+        }
+        continue;
+      }
+      const itemMatch = line.match(
+        /^([A-Za-z][A-Za-z0-9\s\/().,-]{2,45}?)\s+(?:rs\.?|₹|inr)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*$/i,
+      );
+      if (
+        itemMatch &&
+        !/\b(phone|mob|date|bill|invoice|pin|gst|no\.?)\b/i.test(itemMatch[1])
+      ) {
+        billItems.push({
+          description: itemMatch[1].trim(),
+          quantity: "",
+          amount: `₹${itemMatch[2]}`,
+          category: "Other",
+        });
+      }
+    }
+  }
+
+  // Infer simple conditions & diagnosis
+  const healthConditions: string[] = [];
+  if (/\b(diabet|fasting.*1[3-9]\d|hba1c)\b/i.test(fullLower)) {
+    healthConditions.push("Diabetes (High Blood Sugar)");
+  }
+  if (/\b(thyroid|tsh|hypothyroid|hyperthyroid)\b/i.test(fullLower)) {
+    healthConditions.push("Thyroid Check");
+  }
+  if (/\b(anemia|anaemia)\b/i.test(fullLower) ||
+    metrics.some((m) => /hemoglobin|\bhb\b/i.test(m.name) && m.status === "LOW")) {
+    healthConditions.push("Low Hemoglobin / Iron");
+  }
+
+  let diagnosis = "";
+  for (const line of lines) {
+    const diagM = line.match(/\b(?:diagnosis|impression|remarks)\s*[:\-]\s*(.{3,80})/i);
+    if (diagM) {
+      diagnosis = diagM[1].trim();
+      break;
+    }
+  }
+
+  const reportType = metrics.length > 0
+    ? (/thyroid|tsh/i.test(fullLower)
+        ? "Thyroid Test"
+        : /cbc|hemoglobin|platelet/i.test(fullLower)
+          ? "Blood Test"
+          : "Lab Report")
+    : medicines.length > 0
+      ? "Prescription"
+      : isBillLikely
+        ? "Hospital / Pharmacy Bill"
+        : "Medical Document";
+
+  return {
+    document_category: metrics.length > 0
+      ? "lab_report"
+      : medicines.length > 0
+        ? "prescription"
+        : isBillLikely
+          ? "bill_receipt"
+          : "medical_document",
+    report_type: reportType,
+    report_date: extractedDate,
+    document_meta: meta,
+    diagnosis,
+    health_conditions: healthConditions,
+    extracted_metrics: metrics,
+    medicines,
+    bill_items: billItems,
+    home_care_tips: [
+      "Drink plenty of clean water, eat simple healthy home meals, and rest well.",
+    ],
+    raw_text: ocrText,
   };
 }
 
@@ -507,7 +1010,13 @@ function buildStructuredPlainSummary(params: {
     }
   }
   if (itemLines.length === 0 && rawText.trim().length > 0) {
-    itemLines.push(`- ${rawText.trim().slice(0, 600)}`);
+    const cleanExcerpt = rawText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 12)
+      .join(" | ");
+    itemLines.push(`- **Text Read From Upload:** ${cleanExcerpt}`);
   }
 
   const tipsText = homeCareTips.length > 0
@@ -523,7 +1032,10 @@ function buildStructuredPlainSummary(params: {
     aiSummary &&
     aiSummary.includes("Document & Lab") &&
     aiSummary.includes("Breakdown") &&
-    (metrics.length === 0 || metrics.every((m) => aiSummary.toLowerCase().includes(m.name.toLowerCase())))
+    (metrics.length === 0 ||
+      metrics.every((m) =>
+        aiSummary.toLowerCase().includes(m.name.toLowerCase()),
+      ))
   ) {
     return aiSummary.includes("clinic:")
       ? aiSummary
@@ -532,7 +1044,7 @@ function buildStructuredPlainSummary(params: {
 
   return [
     `1. **Document & Lab / Clinic Details:** ${detailParts.join(" • ")}`,
-    `2. **Complete Test / Item Breakdown (High, Low & Normal):**\n${itemLines.length > 0 ? itemLines.join("\n") : "- Details extracted from your uploaded document are listed above."}`,
+    `2. **Complete Test / Item Breakdown (High, Low & Normal):**\n${itemLines.length > 0 ? itemLines.join("\n") : "- Details extracted from your uploaded document are shown above."}`,
     `3. **Simple Home Care & Next Steps:** ${finalNextSteps}`,
   ].join("\n\n");
 }
@@ -681,7 +1193,7 @@ Deno.serve(async (req: Request) => {
     const mimeType = normalizeMimeType(rawMime, fileName, storageBuf);
     const isImageMime = mimeType.startsWith("image/");
 
-    // Prepare signed URL upfront so it can be used for vision retry + chat bubble image preview
+    // Prepare signed URL upfront for signed-URL retries, OCR fallback, and chat bubble image preview
     let signedUrl = body.signed_url ? String(body.signed_url).trim() : "";
     try {
       const { data: signedData } = await supabaseClient.storage
@@ -695,7 +1207,7 @@ Deno.serve(async (req: Request) => {
       signedUrl = body.file_url ? String(body.file_url).trim() : storagePath;
     }
 
-    // 3. Multimodal Vision Extraction with resilient multi-model retries (`503`/`429` backoff)
+    // 3. Multi-Layer Vision + Guaranteed OCR Fallback
     const systemPrompt = `You are CareFlow AI Vision Medical Document Reader. Read EVERY visible word, number, table row, medicine, and bill item from the uploaded medical image or PDF, and explain it in warm, plain 5th-grade English.
 
 5TH-GRADE PLAIN LANGUAGE RULES (MANDATORY):
@@ -776,11 +1288,11 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
     let visionParsed: Record<string, unknown> | null = null;
     let visionModelUsed = "";
 
+    // Layer 1: Fast Gemini multimodal vision across 4 models (`800ms`, `1500ms` backoff, 21s budget)
     if (!geminiApiKey) {
       visionErrors.push("GEMINI_API_KEY secret is not configured in Supabase.");
       console.error("[careflow-analyze-report]", visionErrors[0]);
     } else {
-      // Pass 1: Direct inlineData with 4-model fallback & exponential backoff [1.2s, 2.5s, 4s]
       const pass1 = await callGeminiVisionPass({
         apiKey: geminiApiKey,
         systemPrompt,
@@ -788,67 +1300,71 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         mimeType,
         base64Data: fileBase64,
         useJsonMode: true,
-        maxBackoffRounds: 3,
       });
       visionParsed = pass1.parsed;
       visionErrors.push(...pass1.errors);
       if (visionParsed) {
-        visionModelUsed = `pass1_${pass1.modelUsed || "inline"}`;
+        visionModelUsed = `gemini_${pass1.modelUsed || "vision"}`;
       }
 
-      // Pass 2: Signed Storage URL fetch & retry (using non-JSON prose rescue if needed)
-      if (!visionParsed) {
-        console.error(
-          `[careflow-analyze-report] Pass 1 failed (${pass1.errors.length} attempt errors). Retrying with signed Storage URL bytes...`,
-        );
-
-        let retryBase64 = fileBase64;
-        let retryMime = mimeType;
-
-        if (signedUrl.startsWith("http")) {
-          try {
-            const dlRes = await fetch(signedUrl);
-            if (dlRes.ok) {
-              const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
-              if (dlBytes.byteLength > 0) {
-                retryBase64 = bytesToBase64(dlBytes);
-                const ct = dlRes.headers.get("content-type") || mimeType;
-                retryMime = normalizeMimeType(ct, fileName, dlBytes);
+      // Only retry Gemini via signed URL if failure wasn't just 503/429 overload
+      if (!visionParsed && pass1.hadPermanentError && signedUrl.startsWith("http")) {
+        try {
+          const dlRes = await fetch(signedUrl);
+          if (dlRes.ok) {
+            const dlBytes = new Uint8Array(await dlRes.arrayBuffer());
+            if (dlBytes.byteLength > 0) {
+              const retryBase64 = bytesToBase64(dlBytes);
+              const ct = dlRes.headers.get("content-type") || mimeType;
+              const retryMime = normalizeMimeType(ct, fileName, dlBytes);
+              const pass2 = await callGeminiVisionPass({
+                apiKey: geminiApiKey,
+                systemPrompt,
+                userPrompt,
+                mimeType: retryMime,
+                base64Data: retryBase64,
+                useJsonMode: false,
+              });
+              visionParsed = pass2.parsed;
+              visionErrors.push(...pass2.errors);
+              if (visionParsed) {
+                visionModelUsed = `gemini_signed_${pass2.modelUsed || "vision"}`;
+              } else if (pass2.rawText) {
+                visionParsed = {
+                  plain_summary: pass2.rawText,
+                  raw_text: pass2.rawText,
+                };
+                visionModelUsed = "gemini_prose";
               }
-            } else {
-              visionErrors.push(`Signed URL fetch HTTP ${dlRes.status}`);
             }
-          } catch (fetchErr) {
-            visionErrors.push(
-              `Signed URL fetch error: ${fetchErr instanceof Error ? fetchErr.message : String(fetchErr)}`,
-            );
           }
-        }
-
-        const pass2 = await callGeminiVisionPass({
-          apiKey: geminiApiKey,
-          systemPrompt,
-          userPrompt,
-          mimeType: retryMime,
-          base64Data: retryBase64,
-          useJsonMode: false,
-          maxBackoffRounds: 1,
-        });
-        visionParsed = pass2.parsed;
-        visionErrors.push(...pass2.errors);
-        if (visionParsed) {
-          visionModelUsed = `pass2_${pass2.modelUsed || "signed_url"}`;
-        } else if (pass2.rawText) {
-          visionParsed = {
-            plain_summary: pass2.rawText,
-            raw_text: pass2.rawText,
-          };
-          visionModelUsed = `pass2_prose_${pass2.modelUsed || "signed_url"}`;
+        } catch (fetchErr) {
+          visionErrors.push(
+            `Signed URL retry error: ${fetchErr instanceof Error ? fetchErr.message : String(fetchErr)}`,
+          );
         }
       }
     }
 
+    // Layer 2: Automatic OCR.space Fallback + Deterministic Structured Medical Parser
     const todayStr = new Date().toISOString().split("T")[0];
+    if (!visionParsed) {
+      console.log(
+        "[careflow-analyze-report] Gemini vision unavailable; invoking OCR.space fallback...",
+      );
+      const ocr = await callOcrSpaceFallback({
+        storageBuf,
+        fileName,
+        mimeType,
+        signedUrl,
+      });
+      visionErrors.push(...ocr.errors);
+      if (ocr.text && ocr.text.trim().length > 0) {
+        visionParsed = parseOcrTextToMedicalReport(ocr.text, fileName, todayStr);
+        visionModelUsed = "ocr_space_fallback";
+      }
+    }
+
     let reportDate: string =
       body.report_date && /^\d{4}-\d{2}-\d{2}$/.test(String(body.report_date).trim())
         ? String(body.report_date).trim()
@@ -999,9 +1515,19 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       flaggedFindings = Array.from(mergedFlags);
     }
 
-    const retryable = !visionParsed;
+    const hasUsefulExtraction = Boolean(
+      visionParsed &&
+        (extractedMetrics.length > 0 ||
+          medicines.length > 0 ||
+          billItems.length > 0 ||
+          rawTextOut.length >= 12 ||
+          (visionParsed.plain_summary &&
+            String(visionParsed.plain_summary).trim().length >= 20)),
+    );
+    const retryable = !hasUsefulExtraction;
+
     let plainSummary = "";
-    if (visionParsed) {
+    if (hasUsefulExtraction) {
       plainSummary = buildStructuredPlainSummary({
         fileName,
         reportType,
@@ -1013,16 +1539,15 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
         diagnosis,
         homeCareTips,
         rawText: rawTextOut,
-        aiSummary: visionParsed.plain_summary
+        aiSummary: visionParsed?.plain_summary
           ? String(visionParsed.plain_summary).trim()
           : "",
       });
     } else {
-      // Friendly 5th-grade message with ZERO raw JSON dumps when Gemini 503/429 spikes persist
       plainSummary =
         `1. **Document & Lab / Clinic Details:** "${fileName}" (${reportDate}) was saved safely in your CareFlow Storage.\n\n` +
-        `2. **Complete Test / Item Breakdown (High, Low & Normal):** Our AI reader is experiencing very high demand right now, so it could not finish reading the document yet.\n\n` +
-        `3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below in a few seconds so CareFlow AI can read it automatically, or show the saved image to a doctor at [Nearest Clinics & Hospitals](clinic:search).`;
+        `2. **Complete Test / Item Breakdown (High, Low & Normal):** Both AI Vision and OCR could not extract text from this file right now.\n\n` +
+        `3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below, or show this saved image to a doctor at [Nearest Clinics & Hospitals](clinic:search).`;
     }
 
     // 4. STAGE 4: ATOMIC / LINKED PERSISTENCE INTO POSTGRESQL
@@ -1406,7 +1931,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       structured_data: structuredData,
       extracted_data: structuredData,
       vision_diagnostics: {
-        vision_ok: Boolean(visionParsed),
+        vision_ok: !retryable,
         vision_pass: visionModelUsed || null,
         retryable,
         errors: visionErrors.slice(-6),

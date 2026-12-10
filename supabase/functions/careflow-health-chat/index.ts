@@ -3,8 +3,11 @@ import { createClient } from "supabase";
 const CHAT_GEMINI_MODELS = [
   "gemini-2.5-flash",
   "gemini-2.0-flash",
-  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
+  "gemini-1.5-flash-latest",
 ];
+const CHAT_PER_CALL_TIMEOUT_MS = 8000;
+const CHAT_TOTAL_BUDGET_MS = 20000;
 
 const VALID_MODES = new Set([
   "general_question",
@@ -279,73 +282,92 @@ function extractGeminiText(geminiData: Record<string, unknown>): string {
 }
 
 /**
- * Calls Gemini generateContent with `gemini-2.5-flash` first and falls back
- * through `gemini-2.0-flash` and `gemini-flash-latest`.
+ * Fast multi-model Gemini caller (`gemini-2.5-flash` -> `gemini-2.0-flash` ->
+ * `gemini-2.5-flash-lite` -> `gemini-1.5-flash-latest`) with 8s per-call
+ * AbortController timeout and 1 fast backoff retry on 503/429 spikes.
  */
 async function callGeminiWithFallback(
   apiKey: string,
   payload: Record<string, unknown>,
 ): Promise<Response | null> {
   let lastRes: Response | null = null;
+  const startMs = Date.now();
+  let activeModels = [...CHAT_GEMINI_MODELS];
 
-  for (const model of CHAT_GEMINI_MODELS) {
-    const baseGenConfig =
-      payload.generationConfig && typeof payload.generationConfig === "object"
-        ? (payload.generationConfig as Record<string, unknown>)
-        : {};
-    const attemptPayloads: Array<Record<string, unknown>> =
-      model.startsWith("gemini-2.5") || model === "gemini-flash-latest"
-        ? [
-            {
-              ...payload,
-              generationConfig: {
-                ...baseGenConfig,
-                maxOutputTokens: 4096,
-                thinkingConfig: { thinkingBudget: 0 },
-              },
-            },
-            {
-              ...payload,
-              generationConfig: {
-                ...baseGenConfig,
-                maxOutputTokens: 4096,
-              },
-            },
-          ]
-        : [payload];
+  for (let round = 0; round < 2 && activeModels.length > 0; round++) {
+    if (Date.now() - startMs >= CHAT_TOTAL_BUDGET_MS) break;
+    if (round === 1) {
+      await new Promise((r) => setTimeout(r, 700));
+    }
 
-    for (const attemptPayload of attemptPayloads) {
+    const nextModels: string[] = [];
+    let sawTransient = false;
+
+    for (const model of activeModels) {
+      if (Date.now() - startMs >= CHAT_TOTAL_BUDGET_MS) break;
+
+      const baseGenConfig =
+        payload.generationConfig && typeof payload.generationConfig === "object"
+          ? (payload.generationConfig as Record<string, unknown>)
+          : {};
+      const attemptPayload: Record<string, unknown> = {
+        ...payload,
+        generationConfig: {
+          ...baseGenConfig,
+          maxOutputTokens: 4096,
+          ...(model === "gemini-2.5-flash"
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : {}),
+        },
+      };
+
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(),
+        CHAT_PER_CALL_TIMEOUT_MS,
+      );
+
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
         const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify(attemptPayload),
         });
+        clearTimeout(timer);
         lastRes = res;
+
         if (res.status === 200) {
           return res;
         }
         const errBody = await res.text().catch(() => "");
         console.error(
-          `[careflow-health-chat] Gemini (${model}) returned HTTP ${res.status}:`,
-          errBody,
+          `[careflow-health-chat] Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 160)}`,
         );
         if (
-          res.status === 400 &&
-          errBody.toLowerCase().includes("thinkingconfig")
+          res.status === 429 ||
+          res.status === 500 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504
         ) {
-          continue;
+          sawTransient = true;
+          nextModels.push(model);
         }
-        break;
       } catch (err) {
+        clearTimeout(timer);
         console.error(
-          `[careflow-health-chat] Gemini (${model}) request error:`,
-          err,
+          `[careflow-health-chat] Gemini (${model}) error:`,
+          err instanceof Error ? err.message : String(err),
         );
-        break;
+        sawTransient = true;
+        nextModels.push(model);
       }
     }
+
+    if (!sawTransient) break;
+    activeModels = nextModels;
   }
 
   return lastRes;
@@ -1450,6 +1472,29 @@ async function stage2Retrieve(params: {
     return fA - fB;
   });
 
+  const mergedReports: Array<Record<string, unknown>> = [...reportExtractionsRes];
+  const seenReportIds = new Set<string>(
+    mergedReports.map((r) => String(r.report_id ?? "")).filter(Boolean),
+  );
+  for (const meta of reportsMetaRes) {
+    const rid = String(meta.id ?? "");
+    if (rid && !seenReportIds.has(rid)) {
+      seenReportIds.add(rid);
+      mergedReports.push({
+        report_id: rid,
+        file_name: meta.file_name ?? meta.title ?? "Uploaded Report",
+        report_type: meta.report_type ?? "Medical Report",
+        report_date: meta.report_date ?? "",
+        lab_name: meta.lab_name ?? "",
+        diagnosis: meta.diagnosis ?? "",
+        medicines: Array.isArray(meta.medicines) ? meta.medicines : [],
+        plain_summary: meta.summary ?? meta.description ?? "",
+        extracted_data: meta.extracted_data ?? meta.structured_data ?? {},
+        structured_data: meta.structured_data ?? meta.extracted_data ?? {},
+      });
+    }
+  }
+
   return {
     patientProfile,
     memories: aiMemoryRes,
@@ -1471,7 +1516,7 @@ async function stage2Retrieve(params: {
     adherenceLogs: adherenceRes,
     rangeAdherenceLogs: rangeAdherenceRes,
     reportsMeta: reportsMetaRes,
-    reports: reportExtractionsRes,
+    reports: mergedReports,
     rangeReports: rangeReportExtractionsRes,
     medicineMatches: medicineMatchesRes,
     recommendedDoctors: recommendedDoctors.slice(0, 5),
@@ -1939,12 +1984,27 @@ function buildFallbackResponse(params: {
     };
   }
 
-  if (
-    /\b(report|lab|blood|cbc|thyroid|prescription|bill|receipt|upload|scan)\b/.test(
+  const recentHadReportUpload = retrieved.recentLogsDesc
+    .slice(0, 3)
+    .some((l) => {
+      const tags = l.structured_tags as Record<string, unknown> | null;
+      return (
+        Boolean(tags?.report_id || tags?.extraction_id || tags?.storage_path) ||
+        /\buploaded\b.*\b(?:report|pdf|png|jpg|jpeg)\b/i.test(
+          String(l.raw_message ?? ""),
+        )
+      );
+    });
+  const isReportQuestionOrFollowUp =
+    /\b(report|lab|blood|cbc|thyroid|prescription|bill|receipt|upload|scan|result|values?|metrics?)\b/.test(
       lower,
-    ) &&
-    retrieved.reports.length > 0
-  ) {
+    ) ||
+    /\b(what\s+(?:does\s+|did\s+)?(?:it|this|that)\s+say|what\s+it\s+say|what\s+is\s+in\s+(?:it|this)|what'?s\s+in\s+(?:it|this)|read\s+(?:it|this)|explain\s+(?:it|this)|summari[sz]e(?:\s+(?:it|this))?|tell\s+me\s+about\s+(?:it|this)|anything\s+wrong|is\s+it\s+normal)\b/.test(
+      lower,
+    ) ||
+    (recentHadReportUpload && lower.length <= 65);
+
+  if (isReportQuestionOrFollowUp && retrieved.reports.length > 0) {
     const latest = retrieved.reports[0];
     const extData =
       latest.extracted_data && typeof latest.extracted_data === "object"
@@ -1969,10 +2029,14 @@ function buildFallbackResponse(params: {
 
     const metrics = Array.isArray(latest.extracted_metrics)
       ? (latest.extracted_metrics as Array<Record<string, unknown>>)
-      : [];
+      : Array.isArray(extData.extracted_metrics)
+        ? (extData.extracted_metrics as Array<Record<string, unknown>>)
+        : [];
     const meds = Array.isArray(latest.medicines)
       ? (latest.medicines as Array<Record<string, unknown>>)
-      : [];
+      : Array.isArray(extData.medicines)
+        ? (extData.medicines as Array<Record<string, unknown>>)
+        : [];
     const billItems = Array.isArray(extData.bill_items)
       ? (extData.bill_items as Array<Record<string, unknown>>)
       : [];
@@ -2005,9 +2069,13 @@ function buildFallbackResponse(params: {
       breakdownLines.push(`- **Total Paid:** ${extData.total_amount}`);
     }
 
+    const rawTextStr = String(latest.raw_text ?? extData.raw_text ?? "").trim();
+    const savedSummary = String(latest.plain_summary ?? "").trim();
     const breakdownText = breakdownLines.length > 0
       ? breakdownLines.join("\n")
-      : String(latest.plain_summary ?? "").trim();
+      : rawTextStr.length > 0
+        ? `- ${rawTextStr.slice(0, 600)}`
+        : savedSummary || "Details from your saved report are ready to review.";
 
     return {
       mode: "history_recall",

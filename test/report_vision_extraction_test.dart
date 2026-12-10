@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:careflow/repositories/ai_daily_log_repository.dart';
 import 'package:careflow/repositories/report_extraction_repository.dart';
 import 'package:careflow/services/report_analysis_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -186,6 +187,65 @@ void main() {
         expect(edgeBody?['retry_extraction_id'], equals('ext-1'));
         expect(edgeBody?['retry_log_id'], equals('log-1'));
         expect(res2['retryable'], isFalse);
+      },
+    );
+
+    test(
+      'AiDailyLogRepository.listLogs hydrates fresh signed image_url on reloaded uploaded reports',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((HttpRequest req) async {
+          await req.drain<void>();
+          req.response.headers.contentType = ContentType.json;
+          req.response.statusCode = 200;
+
+          if (req.uri.path.contains('/rest/v1/careflow_ai_daily_logs')) {
+            req.response.write(jsonEncode([
+              {
+                'id': 'log-reloaded-1',
+                'raw_message': 'Uploaded medical report: cbc.png',
+                'ai_reply': '1. **Document & Lab / Clinic Details:** City Lab',
+                'structured_tags': {
+                  'storage_path': 'pat-1/cbc.png',
+                  'mime_type': 'image/png',
+                  'file_name': 'cbc.png',
+                  'report_id': 'rep-1',
+                  'extraction_id': 'ext-1',
+                },
+                'created_at': '2026-12-10T10:00:00Z',
+              },
+            ]));
+          } else if (req.uri.path.contains('/storage/v1/object/sign/')) {
+            req.response.write(jsonEncode({
+              'signedURL': '/object/sign/careflow-reports/pat-1/cbc.png?token=fresh123',
+            }));
+          } else {
+            req.response.write(jsonEncode([]));
+          }
+          await req.response.close();
+        });
+
+        final client = SupabaseClient(
+          'http://127.0.0.1:${server.port}',
+          'sb_publishable_test_key',
+          accessToken: () async => 'user_jwt_token_123',
+        );
+        addTearDown(client.dispose);
+
+        final repo = AiDailyLogRepository(client: client);
+        final logs = await repo.listLogs(patientId: 'pat-1');
+
+        expect(logs, hasLength(1));
+        expect(
+          logs.first['image_url'].toString(),
+          contains('pat-1/cbc.png?token=fresh123'),
+        );
+        expect(
+          logs.first['structured_tags']['image_url'].toString(),
+          contains('pat-1/cbc.png?token=fresh123'),
+        );
       },
     );
   });

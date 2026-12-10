@@ -1786,10 +1786,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
         final localImageBytes = log['local_image_bytes'] is Uint8List
             ? log['local_image_bytes'] as Uint8List
             : null;
-        final uploadImageUrl =
-            (log['image_url'] ?? structuredTags?['image_url'] ?? '')
-                .toString()
-                .trim();
+        final uploadImageUrl = (log['image_url'] ??
+                structuredTags?['image_url'] ??
+                structuredTags?['file_url'] ??
+                '')
+            .toString()
+            .trim();
         final uploadMimeType =
             (log['mime_type'] ?? structuredTags?['mime_type'] ?? '')
                 .toString()
