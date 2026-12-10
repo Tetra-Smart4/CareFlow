@@ -269,21 +269,117 @@ void main() {
           expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
           expect(find.textContaining('Ref: 70-100 mg/dL'), findsOneWidget);
 
-          // Trigger image/report upload flow
-          await tester.tap(find.byKey(const Key('upload_report_btn')));
+          // Command bar & uncluttered AppBar checks
+          expect(find.byKey(const Key('ai_command_bar')), findsOneWidget);
+          expect(find.byKey(const Key('ai_chat_plus_btn')), findsOneWidget);
+          expect(find.byKey(const Key('ai_chat_input_field')), findsOneWidget);
+          expect(find.text('Ask CareFlow AI...'), findsOneWidget);
+          expect(find.byKey(const Key('ai_chat_voice_btn')), findsOneWidget);
+          expect(find.byKey(const Key('ai_chat_send_btn')), findsOneWidget);
+          expect(find.byKey(const Key('ai_appbar_menu_btn')), findsOneWidget);
+
+          // Trigger image/report upload via '+' attachment sheet
+          await tester.tap(find.byKey(const Key('ai_chat_plus_btn')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('ai_attachment_sheet')), findsOneWidget);
+          expect(find.text('Upload Medical Image / Lab Report'), findsOneWidget);
+          expect(find.text('Take Photo'), findsOneWidget);
+          expect(find.text('Upload PDF'), findsOneWidget);
+
+          await tester.tap(find.byKey(const Key('attach_upload_image_opt')));
           await tester.pumpAndSettle();
           await tester.drag(find.byType(ListView).first, const Offset(0, -600));
           await tester.pumpAndSettle();
           expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
           expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
 
-          // Delete entire chat conversation
-          await tester.tap(find.byKey(const Key('delete_chat_btn')));
+          // Delete entire chat conversation via AppBar overflow menu
+          await tester.tap(find.byKey(const Key('ai_appbar_menu_btn')));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('menu_new_chat')), findsOneWidget);
+          expect(find.byKey(const Key('menu_chat_history')), findsOneWidget);
+          expect(find.byKey(const Key('menu_delete_chat')), findsOneWidget);
+
+          await tester.tap(find.byKey(const Key('menu_delete_chat')));
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('confirm_delete_chat_btn')));
           await tester.pumpAndSettle();
           expect(find.text('I have diabetes and fever'), findsNothing);
           expect(find.text('Chat with CareFlow AI'), findsOneWidget);
+        }
+      },
+    );
+
+    testWidgets(
+      'Renders staged image preview chip inside command box and submits to analyzer on 360x800 and 1280x800',
+      (tester) async {
+        for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          final fakeService = _FakeAiHealthService();
+          await pumpSized(
+            tester,
+            AiChatScreen(
+              aiServiceForTesting: fakeService,
+              initialLoadingForTesting: false,
+              initialLogsForTesting: const [],
+              initialStagedAttachmentForTesting: const {
+                'file_name': 'thyroid_test.png',
+                'mime_type': 'image/png',
+              },
+              uploadReportForTesting: () async => const {
+                'file_name': 'thyroid_test.png',
+                'report_type': 'Blood Test',
+                'report_date': '2026-12-10',
+                'diagnosis': 'Subclinical Hypothyroidism',
+                'plain_summary':
+                    '1. **Main Finding:** TSH is elevated.\n2. **Next Step:** Discuss with doctor.',
+                'extracted_metrics': [
+                  {
+                    'name': 'TSH',
+                    'value': '6.4',
+                    'unit': 'mIU/L',
+                    'normal_range': '0.4-4.0 mIU/L',
+                    'status': 'High',
+                  },
+                ],
+                'medicines': [
+                  {'name': 'Thyronorm', 'dosage': '25 mcg'},
+                ],
+                'persistence': {
+                  'storage_saved': true,
+                  'db_saved': true,
+                  'log_id': 'log-rep-staged',
+                },
+              },
+            ),
+            size,
+          );
+
+          // Image preview chip appears above Ask CareFlow AI... inside command bar
+          expect(
+            find.byKey(const Key('attached_image_preview_chip')),
+            findsOneWidget,
+          );
+          expect(find.text('thyroid_test.png'), findsOneWidget);
+          expect(find.text('Ask CareFlow AI...'), findsOneWidget);
+
+          // Send staged attachment cleanly to analyzer
+          await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('attached_image_preview_chip')),
+            findsNothing,
+          );
+          expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
+          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
+
+          // Menu New Chat clears visible screen without deleting remote history
+          await tester.tap(find.byKey(const Key('ai_appbar_menu_btn')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('menu_new_chat')));
+          await tester.pumpAndSettle();
+          expect(find.text('Chat with CareFlow AI'), findsOneWidget);
+          expect(fakeService.chatThreadDeleted, isFalse);
         }
       },
     );

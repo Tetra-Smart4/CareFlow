@@ -10,6 +10,20 @@ import '../../../services/ai_health_service.dart';
 import '../../../services/report_analysis_service.dart';
 import 'careflow_ai_widgets.dart';
 
+class _StagedAttachment {
+  const _StagedAttachment({
+    required this.fileName,
+    required this.bytes,
+    required this.mimeType,
+    required this.isImage,
+  });
+
+  final String fileName;
+  final Uint8List bytes;
+  final String mimeType;
+  final bool isImage;
+}
+
 class AiChatScreen extends StatefulWidget {
   const AiChatScreen({
     super.key,
@@ -22,6 +36,7 @@ class AiChatScreen extends StatefulWidget {
     this.nearbyClinicsLoaderForTesting,
     this.launchUrlForTesting,
     this.uploadReportForTesting,
+    this.initialStagedAttachmentForTesting,
   });
 
   final String? initialPrompt;
@@ -34,6 +49,7 @@ class AiChatScreen extends StatefulWidget {
       nearbyClinicsLoaderForTesting;
   final Future<bool> Function(Uri uri)? launchUrlForTesting;
   final Future<Map<String, dynamic>> Function()? uploadReportForTesting;
+  final Map<String, dynamic>? initialStagedAttachmentForTesting;
 
   @override
   State<AiChatScreen> createState() => _AiChatScreenState();
@@ -52,12 +68,30 @@ class _AiChatScreenState extends State<AiChatScreen> {
   bool _sending = false;
   bool _listening = false;
   bool _argsHandled = false;
+  bool _hasTypedText = false;
+  bool _isNewChatView = false;
   DateTime? _selectedDate;
   List<Map<String, dynamic>> _logs = [];
+  _StagedAttachment? _stagedAttachment;
 
   @override
   void initState() {
     super.initState();
+    _controller.addListener(_handleControllerChanged);
+    if (widget.initialStagedAttachmentForTesting != null) {
+      final raw = widget.initialStagedAttachmentForTesting!;
+      final rawBytes = raw['bytes'];
+      final bytes = rawBytes is Uint8List
+          ? rawBytes
+          : Uint8List.fromList(<int>[137, 80, 78, 71]);
+      final mime = (raw['mime_type'] ?? 'image/png').toString();
+      _stagedAttachment = _StagedAttachment(
+        fileName: (raw['file_name'] ?? 'lab_report.png').toString(),
+        bytes: bytes,
+        mimeType: mime,
+        isImage: mime.startsWith('image/'),
+      );
+    }
     if (widget.initialLogsForTesting != null) {
       _logs = widget.initialLogsForTesting!
           .map((e) => Map<String, dynamic>.from(e))
@@ -67,6 +101,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
       _loading = false;
     } else {
       _fetchLogs();
+    }
+  }
+
+  void _handleControllerChanged() {
+    final hasText = _controller.text.trim().isNotEmpty;
+    if (hasText != _hasTypedText && mounted) {
+      setState(() => _hasTypedText = hasText);
     }
   }
 
@@ -106,6 +147,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   @override
   void dispose() {
+    _controller.removeListener(_handleControllerChanged);
     _speech.stop();
     _controller.dispose();
     _scrollController.dispose();
@@ -368,6 +410,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final nowIso = DateTime.now().toIso8601String();
     setState(() {
       _sending = true;
+      _isNewChatView = false;
       _logs.add({
         'raw_message': text,
         'ai_reply': null,
@@ -609,16 +652,205 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  Future<void> _openAttachmentSheet() async {
+    if (_sending) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (sheetCtx) => SafeArea(
+        key: const Key('ai_attachment_sheet'),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AppColors.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Analyze Image or Document',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Upload a lab report, prescription, or photo to extract structured details and save permanently.',
+                style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              ListTile(
+                key: const Key('attach_upload_image_opt'),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFEFF6FF),
+                  child: Icon(Icons.image_outlined, color: AppColors.primaryBlue),
+                ),
+                title: const Text(
+                  'Upload Medical Image / Lab Report',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                ),
+                subtitle: const Text('JPG, PNG, or scan from gallery'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _pickAttachmentOrUpload(isPdfOnly: false);
+                },
+              ),
+              ListTile(
+                key: const Key('attach_take_photo_opt'),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFF5F3FF),
+                  child: Icon(Icons.camera_alt_outlined, color: Color(0xFF7C3AED)),
+                ),
+                title: const Text(
+                  'Take Photo',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                ),
+                subtitle: const Text('Select or capture medical photo'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _pickAttachmentOrUpload(isPdfOnly: false);
+                },
+              ),
+              ListTile(
+                key: const Key('attach_upload_pdf_opt'),
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFECFDF5),
+                  child: Icon(Icons.picture_as_pdf_outlined, color: Color(0xFF047857)),
+                ),
+                title: const Text(
+                  'Upload PDF',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                ),
+                subtitle: const Text('Lab report or discharge summary PDF'),
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  _pickAttachmentOrUpload(isPdfOnly: true);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _pickAttachmentOrUpload({bool isPdfOnly = false}) async {
+    try {
+      if (widget.uploadReportForTesting != null) {
+        await _analyzeAttachment(
+          fileName: isPdfOnly ? 'lab_report.pdf' : 'lab_report.jpg',
+          bytes: Uint8List.fromList(const [1, 2, 3]),
+          mimeType: isPdfOnly ? 'application/pdf' : 'image/jpeg',
+        );
+        return;
+      }
+
+      final PlatformFile? file = await FilePicker.pickFile(
+        type: FileType.custom,
+        allowedExtensions: isPdfOnly
+            ? ['pdf']
+            : ['jpg', 'jpeg', 'png', 'webp', 'pdf'],
+      );
+      if (file == null) return;
+
+      final bytes = await file.readAsBytes();
+      if (bytes.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Could not read selected file.')),
+          );
+        }
+        return;
+      }
+
+      final rawExt = file.extension?.toLowerCase() ??
+          (file.name.contains('.')
+              ? file.name.split('.').last.toLowerCase()
+              : 'pdf');
+      final mimeType = rawExt == 'pdf'
+          ? 'application/pdf'
+          : rawExt == 'png'
+              ? 'image/png'
+              : rawExt == 'webp'
+                  ? 'image/webp'
+                  : 'image/jpeg';
+
+      if (mounted) {
+        setState(() {
+          _stagedAttachment = _StagedAttachment(
+            fileName: file.name,
+            bytes: bytes,
+            mimeType: mimeType,
+            isImage: mimeType.startsWith('image/'),
+          );
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not attach file: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _handleSendOrAnalyze() async {
+    if (_sending) return;
+    final staged = _stagedAttachment;
+    final promptText = _controller.text.trim();
+    if (staged != null) {
+      setState(() => _stagedAttachment = null);
+      await _analyzeAttachment(
+        fileName: staged.fileName,
+        bytes: staged.bytes,
+        mimeType: staged.mimeType,
+        userNote: promptText,
+      );
+      return;
+    }
+    await _sendMessage();
+  }
+
   Future<void> _pickAndUploadReport() async {
+    await _pickAttachmentOrUpload(isPdfOnly: false);
+    if (_stagedAttachment != null) {
+      await _handleSendOrAnalyze();
+    }
+  }
+
+  Future<void> _analyzeAttachment({
+    required String fileName,
+    required Uint8List bytes,
+    required String mimeType,
+    String userNote = '',
+  }) async {
     try {
       Map<String, dynamic> extraction;
-      var displayFileName = 'Uploaded image/report';
+      var displayFileName = fileName;
+      final bubbleMessage = userNote.isNotEmpty
+          ? 'Uploaded $fileName: $userNote'
+          : 'Uploaded medical report: $displayFileName';
+
+      if (userNote.isNotEmpty) {
+        _controller.clear();
+      }
 
       if (widget.uploadReportForTesting != null) {
         setState(() {
           _sending = true;
+          _isNewChatView = false;
           _logs.add({
-            'raw_message': 'Uploaded medical report: lab_report.jpg',
+            'raw_message': bubbleMessage,
             'ai_reply': null,
             'structured_tags': null,
             'saved_memories': const <Map<String, dynamic>>[],
@@ -628,44 +860,16 @@ class _AiChatScreenState extends State<AiChatScreen> {
         });
         extraction = await widget.uploadReportForTesting!();
         displayFileName =
-            (extraction['file_name'] ?? 'lab_report.jpg').toString();
+            (extraction['file_name'] ?? displayFileName).toString();
       } else {
-        final PlatformFile? file = await FilePicker.pickFile(
-          type: FileType.custom,
-          allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp'],
-        );
-        if (file == null) return;
-        displayFileName = file.name;
-
-        final Uint8List bytes = await file.readAsBytes();
-        if (bytes.isEmpty) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Could not read selected file.')),
-            );
-          }
-          return;
-        }
-
         final user = _currentUser();
         if (user == null) return;
 
-        final rawExt = file.extension?.toLowerCase() ??
-            (file.name.contains('.')
-                ? file.name.split('.').last.toLowerCase()
-                : 'pdf');
-        final mimeType = rawExt == 'pdf'
-            ? 'application/pdf'
-            : rawExt == 'png'
-                ? 'image/png'
-                : rawExt == 'webp'
-                    ? 'image/webp'
-                    : 'image/jpeg';
-
         setState(() {
           _sending = true;
+          _isNewChatView = false;
           _logs.add({
-            'raw_message': 'Uploaded medical report: $displayFileName',
+            'raw_message': bubbleMessage,
             'ai_reply': null,
             'structured_tags': null,
             'saved_memories': const <Map<String, dynamic>>[],
@@ -846,11 +1050,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       color: AppColors.textPrimary,
                     ),
                   ),
-                  const Text(
-                    'Health Profile Memory & Care Assistant',
+                  Text(
+                    _selectedDateStr != null
+                        ? 'History: $_selectedDateStr'
+                        : (_isNewChatView
+                            ? 'New Chat • Health Memory Active'
+                            : 'Online • Health Profile Memory'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
+                    style: const TextStyle(
                       fontSize: 11,
                       color: AppColors.textSecondary,
                     ),
@@ -861,28 +1069,72 @@ class _AiChatScreenState extends State<AiChatScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Filter by date',
-            icon: Icon(
-              _selectedDate != null
-                  ? Icons.event_available_rounded
-                  : Icons.calendar_today_rounded,
-              color: _selectedDate != null
-                  ? AppColors.primaryBlue
-                  : AppColors.textSecondary,
-              size: 21,
+          PopupMenuButton<String>(
+            key: const Key('ai_appbar_menu_btn'),
+            tooltip: 'Chat Options',
+            icon: const Icon(
+              Icons.more_vert_rounded,
+              color: AppColors.textPrimary,
             ),
-            onPressed: _selectDate,
-          ),
-          IconButton(
-            key: const Key('delete_chat_btn'),
-            tooltip: 'Delete Chat',
-            icon: Icon(
-              Icons.delete_sweep_rounded,
-              color: _logs.isEmpty ? AppColors.muted : AppColors.error,
-              size: 23,
-            ),
-            onPressed: _logs.isEmpty ? null : _confirmAndDeleteChat,
+            onSelected: (value) {
+              if (value == 'new_chat') {
+                setState(() {
+                  _logs.clear();
+                  _selectedDate = null;
+                  _stagedAttachment = null;
+                  _isNewChatView = true;
+                });
+              } else if (value == 'chat_history') {
+                _openChatHistoryMenu();
+              } else if (value == 'delete_chat') {
+                _confirmAndDeleteChat();
+              }
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem<String>(
+                key: Key('menu_new_chat'),
+                value: 'new_chat',
+                child: Row(
+                  children: [
+                    Icon(Icons.add_comment_outlined, size: 18, color: AppColors.primaryBlue),
+                    SizedBox(width: 10),
+                    Text('New Chat'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                key: Key('menu_chat_history'),
+                value: 'chat_history',
+                child: Row(
+                  children: [
+                    Icon(Icons.history_rounded, size: 18, color: AppColors.textPrimary),
+                    SizedBox(width: 10),
+                    Text('Chat History'),
+                  ],
+                ),
+              ),
+              PopupMenuItem<String>(
+                key: const Key('menu_delete_chat'),
+                value: 'delete_chat',
+                enabled: _logs.isNotEmpty,
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.delete_outline_rounded,
+                      size: 18,
+                      color: _logs.isEmpty ? AppColors.muted : AppColors.error,
+                    ),
+                    const SizedBox(width: 10),
+                    Text(
+                      'Delete Chat',
+                      style: TextStyle(
+                        color: _logs.isEmpty ? AppColors.muted : AppColors.error,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
           const SizedBox(width: 4),
         ],
@@ -1975,97 +2227,309 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  Future<void> _openChatHistoryMenu() async {
+    if (_selectedDate != null || _isNewChatView) {
+      await showModalBottomSheet<void>(
+        context: context,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.forum_outlined, color: AppColors.primaryBlue),
+                  title: const Text('Show Full Chat History'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    setState(() {
+                      _selectedDate = null;
+                      _isNewChatView = false;
+                    });
+                    _fetchLogs();
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.calendar_today_rounded),
+                  title: const Text('Filter History by Date'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _selectDate();
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    await _selectDate();
+  }
+
   Widget _buildInputBar() {
+    final canSend = !_sending && (_hasTypedText || _stagedAttachment != null);
+    final staged = _stagedAttachment;
+
     return Container(
-      padding: const EdgeInsets.fromLTRB(6, 8, 10, 6),
-      decoration: const BoxDecoration(
-        color: Colors.white,
-        border: Border(top: BorderSide(color: AppColors.border)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          IconButton(
-            key: const Key('upload_report_btn'),
-            icon: const Icon(
-              Icons.attach_file_rounded,
-              color: AppColors.primaryBlue,
-              size: 22,
-            ),
-            tooltip: 'Upload Report or Medical Photo',
-            onPressed: _sending ? null : _pickAndUploadReport,
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      color: const Color(0xFFF8FAFC),
+      child: Container(
+        key: const Key('ai_command_bar'),
+        padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(
+            color: _listening
+                ? AppColors.error.withValues(alpha: 0.45)
+                : AppColors.border.withValues(alpha: 0.9),
           ),
-          IconButton(
-            icon: Icon(
-              _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
-              color: _listening ? AppColors.error : AppColors.primaryBlue,
-              size: 22,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.05),
+              blurRadius: 12,
+              offset: const Offset(0, 3),
             ),
-            tooltip: _listening ? 'Stop dictation' : 'Voice input',
-            onPressed: _sending ? null : _toggleVoiceInput,
-          ),
-          Expanded(
-            child: Container(
-              decoration: BoxDecoration(
-                color: const Color(0xFFF1F5F9),
-                borderRadius: BorderRadius.circular(24),
-              ),
-              child: TextField(
-                key: const Key('ai_chat_input_field'),
-                controller: _controller,
-                focusNode: _inputFocusNode,
-                textInputAction: TextInputAction.send,
-                onSubmitted: (_) => _sendMessage(),
-                minLines: 1,
-                maxLines: 4,
-                decoration: InputDecoration(
-                  hintText: 'Ask $kAiAssistantName anything or log an update...',
-                  hintStyle: const TextStyle(
-                    fontSize: 13,
-                    color: AppColors.textSecondary,
-                  ),
-                  border: InputBorder.none,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 11,
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_listening)
+              Container(
+                key: const Key('voice_listening_indicator'),
+                margin: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: AppColors.error.withValues(alpha: 0.3),
                   ),
                 ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Container(
-            width: 42,
-            height: 42,
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              shape: BoxShape.circle,
-            ),
-            child: IconButton(
-              key: const Key('ai_send_btn'),
-              padding: EdgeInsets.zero,
-              icon: _sending
-                  ? const SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: Colors.white,
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.graphic_eq_rounded, size: 15, color: AppColors.error),
+                    SizedBox(width: 6),
+                    Text(
+                      'Listening... Speak now (tap mic to stop)',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.error,
                       ),
-                    )
-                  : const Icon(
-                      Icons.send_rounded,
-                      color: Colors.white,
-                      size: 20,
                     ),
-              onPressed: _sending ? null : () => _sendMessage(),
+                  ],
+                ),
+              ),
+            if (staged != null)
+              Container(
+                key: const Key('attached_image_preview_chip'),
+                margin: const EdgeInsets.fromLTRB(6, 2, 6, 8),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF1F5F9),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: AppColors.primaryBlue.withValues(alpha: 0.25),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: staged.isImage
+                          ? Image.memory(
+                              staged.bytes,
+                              width: 34,
+                              height: 34,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => Container(
+                                width: 34,
+                                height: 34,
+                                color: const Color(0xFFE0E7FF),
+                                child: const Icon(
+                                  Icons.image_outlined,
+                                  size: 18,
+                                  color: AppColors.primaryBlue,
+                                ),
+                              ),
+                            )
+                          : Container(
+                              width: 34,
+                              height: 34,
+                              color: const Color(0xFFECFDF5),
+                              child: const Icon(
+                                Icons.picture_as_pdf_rounded,
+                                size: 18,
+                                color: Color(0xFF047857),
+                              ),
+                            ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            staged.fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                          const Text(
+                            'Ready to analyze & save',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: Color(0xFF15803D),
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    InkWell(
+                      key: const Key('remove_staged_attachment_btn'),
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => setState(() => _stagedAttachment = null),
+                      child: const Padding(
+                        padding: EdgeInsets.all(4),
+                        child: Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Material(
+                  color: const Color(0xFFF1F5F9),
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    key: const Key('ai_chat_plus_btn'),
+                    constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(
+                      Icons.add_rounded,
+                      color: Color(0xFF0F172A),
+                      size: 22,
+                    ),
+                    tooltip: 'Attach medical image or report',
+                    onPressed: _sending ? null : _openAttachmentSheet,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    key: const Key('ai_chat_input_field'),
+                    controller: _controller,
+                    focusNode: _inputFocusNode,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _handleSendOrAnalyze(),
+                    minLines: 1,
+                    maxLines: 5,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      color: AppColors.textPrimary,
+                    ),
+                    decoration: const InputDecoration(
+                      hintText: 'Ask CareFlow AI...',
+                      hintStyle: TextStyle(
+                        fontSize: 14,
+                        color: AppColors.textSecondary,
+                      ),
+                      border: InputBorder.none,
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 9,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Material(
+                  color: _listening
+                      ? AppColors.error.withValues(alpha: 0.14)
+                      : Colors.transparent,
+                  shape: const CircleBorder(),
+                  child: IconButton(
+                    key: const Key('ai_chat_voice_btn'),
+                    constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                    padding: EdgeInsets.zero,
+                    icon: Icon(
+                      _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
+                      color: _listening
+                          ? AppColors.error
+                          : AppColors.textSecondary,
+                      size: 21,
+                    ),
+                    tooltip: _listening ? 'Stop voice input' : 'Voice input',
+                    onPressed: _sending ? null : _toggleVoiceInput,
+                  ),
+                ),
+                const SizedBox(width: 4),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    gradient: canSend
+                        ? const LinearGradient(
+                            colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                          )
+                        : null,
+                    color: canSend ? null : const Color(0xFFE2E8F0),
+                    shape: BoxShape.circle,
+                  ),
+                  child: IconButton(
+                    key: const Key('ai_chat_send_btn'),
+                    padding: EdgeInsets.zero,
+                    icon: _sending
+                        ? const SizedBox(
+                            width: 17,
+                            height: 17,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : Icon(
+                            Icons.arrow_upward_rounded,
+                            color: canSend
+                                ? Colors.white
+                                : AppColors.textSecondary,
+                            size: 20,
+                          ),
+                    onPressed: canSend ? _handleSendOrAnalyze : null,
+                  ),
+                ),
+              ],
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -2077,7 +2541,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         key: const Key('careflow_ai_disclaimer'),
         width: double.infinity,
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-        color: Colors.white,
+        color: const Color(0xFFF8FAFC),
         child: const Text(
           'CareFlow AI can make mistakes. Check important health info with a doctor.',
           textAlign: TextAlign.center,
