@@ -581,5 +581,89 @@ void main() {
       expect(recovered['persistence']['db_saved'], isTrue);
       expect(recovered['reply'].toString(), contains('Diabetes'));
     });
+
+    test(
+      'Transient 500 error retries automatically without inserting broken partial rows and persists complete saved_log on recovery',
+      () async {
+        var attempt = 0;
+        var postgrestWriteCount = 0;
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async => await server.close(force: true));
+
+        server.listen((HttpRequest request) async {
+          if (request.uri.path.contains('/functions/v1/careflow-health-chat')) {
+            attempt++;
+            if (attempt == 1) {
+              request.response.statusCode = 500;
+              request.response.headers.contentType = ContentType.json;
+              request.response.write(jsonEncode({'error': 'transient crash'}));
+              await request.response.close();
+              return;
+            }
+            request.response.statusCode = 200;
+            request.response.headers.contentType = ContentType.json;
+            request.response.write(
+              jsonEncode({
+                'is_error': false,
+                'intent': 'general_question',
+                'reply': '1. Drink warm water.\n2. Rest well.',
+                'should_log_to_timeline': true,
+                'log_date': '2026-12-11',
+                'structured_tags': {'symptoms': ['mild cough']},
+                'saved_memories': [],
+                'saved_log': {
+                  'id': 'log-retry-ok',
+                  'patient_id': 'patient-123',
+                  'log_date': '2026-12-11',
+                  'raw_message': 'I have a mild cough',
+                  'ai_reply': '1. Drink warm water.\n2. Rest well.',
+                  'structured_tags': {'symptoms': ['mild cough']},
+                },
+                'persistence': {
+                  'db_saved': true,
+                  'chat_saved': true,
+                  'log_saved': true,
+                },
+              }),
+            );
+            await request.response.close();
+            return;
+          }
+
+          if (request.uri.path.contains('/rest/v1/careflow_ai_daily_logs') &&
+              request.method != 'GET') {
+            postgrestWriteCount++;
+          }
+
+          request.response.statusCode = 200;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write('[]');
+          await request.response.close();
+        });
+
+        final client = SupabaseClient(
+          'http://127.0.0.1:${server.port}',
+          'test-anon-key',
+          accessToken: () async => 'test-access-token',
+        );
+        addTearDown(() async => await client.dispose());
+
+        final repo = AiDailyLogRepository(client: client);
+        final service = AiHealthService(repository: repo);
+
+        final res = await service.sendMessage(message: 'I have a mild cough');
+
+        expect(attempt, equals(2));
+        expect(postgrestWriteCount, equals(0));
+        expect(res['is_error'], isFalse);
+        expect(res['persistence']['db_saved'], isTrue);
+        expect(res['saved_log']['patient_id'], equals('patient-123'));
+        expect(res['saved_log']['log_date'], equals('2026-12-11'));
+        expect(res['saved_log']['raw_message'], equals('I have a mild cough'));
+        expect(res['saved_log']['ai_reply'], isNotEmpty);
+        expect(res['saved_log']['structured_tags'], isA<Map>());
+      },
+    );
   });
 }

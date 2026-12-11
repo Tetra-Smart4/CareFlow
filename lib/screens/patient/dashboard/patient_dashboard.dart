@@ -4,8 +4,10 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../repositories/emergency_repository.dart';
+import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/profile_service.dart';
 import '../../../services/report_analysis_service.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class PatientDashboard extends StatefulWidget {
   const PatientDashboard({super.key});
@@ -26,6 +28,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
   final ProfileService _profileService = ProfileService();
   final EmergencyRepository _emergencyRepo = EmergencyRepository();
   final ReportAnalysisService _reportService = ReportAnalysisService();
+  final NextGenPreventiveService _nextGenService = NextGenPreventiveService();
   final ScrollController _scrollController = ScrollController();
 
   bool _loading = true;
@@ -36,6 +39,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
   List<Map<String, dynamic>> _activeMedications = [];
   Map<String, dynamic>? _latestVitals;
   List<Map<String, dynamic>> _emergencyContacts = [];
+  List<Map<String, dynamic>> _earlyRiskAlerts = [];
 
   @override
   void initState() {
@@ -137,6 +141,13 @@ class _PatientDashboardState extends State<PatientDashboard> {
         // Live emergency contacts
         try {
           _emergencyContacts = await _emergencyRepo.list(patientId: user.id);
+        } catch (_) {}
+
+        // Early Risk Radar alerts
+        try {
+          _earlyRiskAlerts = await _nextGenService.loadActiveEarlyRiskAlerts(
+            user.id,
+          );
         } catch (_) {}
       }
     } catch (_) {
@@ -258,6 +269,14 @@ class _PatientDashboardState extends State<PatientDashboard> {
                     sliver: SliverList(
                       delegate: SliverChildListDelegate(
                         [
+                          if (_earlyRiskAlerts.isNotEmpty) ...[
+                            EarlyRiskRadarCard(
+                              alerts: _earlyRiskAlerts,
+                              onBookSpecialist: () =>
+                                  _open('/patient/doctors/search'),
+                            ),
+                            const SizedBox(height: 14),
+                          ],
                           _buildQuickActionsSection(),
                           const SizedBox(height: 16),
                           _buildCareStatusAndHealthCard(),
@@ -563,8 +582,117 @@ class _PatientDashboardState extends State<PatientDashboard> {
             ),
           ),
         ),
+        const SizedBox(height: 10),
+        Material(
+          color: AppColors.white,
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            key: const Key('patient_check_symptoms_triage_btn'),
+            borderRadius: BorderRadius.circular(14),
+            onTap: _openSymptomTriageSheet,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: AppColors.primaryGreen.withValues(alpha: 0.35),
+                ),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.health_and_safety_outlined, color: AppColors.primaryGreen, size: 20),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Check Symptoms Before Booking',
+                      style: TextStyle(
+                        color: AppColors.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  Icon(Icons.chevron_right_rounded, color: AppColors.textSecondary, size: 20),
+                ],
+              ),
+            ),
+          ),
+        ),
       ],
     );
+  }
+
+  void _openSymptomTriageSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (_) => const PreVisitSymptomTriageSheet(),
+    );
+  }
+
+  Future<void> _handleOneTapReschedule() async {
+    final appt = _upcomingAppointment;
+    final apptId = appt?['id']?.toString() ?? '';
+    if (apptId.isEmpty) return;
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Smart Reschedule / Free Slot'),
+        content: const Text(
+          'Reschedule this visit to tomorrow or free the slot so the next waiting patient is automatically notified.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          OutlinedButton(
+            onPressed: () => Navigator.pop(ctx, 'free_slot'),
+            child: const Text('Free Slot for Waitlist'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'reschedule'),
+            child: const Text('Move to Tomorrow'),
+          ),
+        ],
+      ),
+    );
+    if (action == null || !mounted) return;
+
+    try {
+      final res = await _nextGenService.rescheduleOrFreeSlot(
+        appointmentId: apptId,
+        newDate: action == 'reschedule'
+            ? DateTime.now().add(const Duration(days: 1))
+            : null,
+        freeSlot: action == 'free_slot',
+      );
+      if (!mounted) return;
+      final filled = res['waitlist_filled'] == true;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            filled
+                ? 'Updated! Next patient on the waitlist was automatically assigned your slot.'
+                : (action == 'free_slot'
+                    ? 'Slot freed for other patients.'
+                    : 'Appointment moved to tomorrow.'),
+          ),
+        ),
+      );
+      _loadPatient();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Reschedule notice: $e')),
+        );
+      }
+    }
   }
 
   Widget _quickActionTile({
@@ -722,6 +850,19 @@ class _PatientDashboardState extends State<PatientDashboard> {
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      key: const Key('smart_reschedule_btn'),
+                      onPressed: _handleOneTapReschedule,
+                      icon: const Icon(Icons.event_repeat_rounded, size: 16),
+                      label: const Text(
+                        'Reschedule / Free Slot',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
                   ),
                 ],
               ],

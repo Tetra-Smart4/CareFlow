@@ -6,7 +6,9 @@ import '../../../repositories/clinic_repository.dart';
 import '../../../repositories/doctor_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../services/auth_service.dart';
+import '../../../services/nextgen_preventive_service.dart';
 import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class PlatformAdminDashboard extends StatefulWidget {
   final bool? skipInitialLoadForTesting;
@@ -32,11 +34,19 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
   final ClinicRepository _clinicRepo = ClinicRepository();
   final DoctorRepository _doctorRepo = DoctorRepository();
   final PatientRepository _patientRepo = PatientRepository();
+  final NextGenPreventiveService _nextGenService = NextGenPreventiveService();
 
   late TabController _tabController;
 
   bool _isLoading = true;
   bool _actionInProgress = false;
+  ClinicImpactMetrics _impactMetrics = const ClinicImpactMetrics(
+    totalQrCheckIns: 0,
+    receptionMinutesSaved: 0,
+    medicationAdherencePercent: 0,
+    earlyRiskAlertsFlagged: 0,
+    waitlistSlotsRefilled: 0,
+  );
   Map<String, int> _stats = {
     'pendingApprovals': 0,
     'pendingClinics': 0,
@@ -101,6 +111,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
         _doctorRepo.list(),
         _patientRepo.list(),
         _clinicRepo.getPendingClinicNotifications(),
+        _nextGenService.loadClinicImpactMetrics(),
       ]);
 
       final stats = results[0] as Map<String, int>;
@@ -109,6 +120,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
       final doctors = results[3] as List<Map<String, dynamic>>;
       final patients = results[4] as List<Map<String, dynamic>>;
       final notifications = results[5] as List<Map<String, dynamic>>;
+      final impact = results[6] as ClinicImpactMetrics;
 
       final pendingDoctors = doctors.where((d) {
         final s = (d['approval_status'] ?? d['link_status'] ?? d['status'] ?? '')
@@ -136,6 +148,7 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
           _pendingDoctors = pendingDoctors;
           _patients = patients;
           _notifications = notifications;
+          _impactMetrics = impact;
           _isLoading = false;
         });
       }
@@ -693,6 +706,8 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
         padding: const EdgeInsets.all(16),
         children: [
           _buildPendingClinicNotificationBanner(),
+          ClinicImpactDashboardCard(metrics: _impactMetrics),
+          const SizedBox(height: 14),
           const Text(
             'Platform Control Summary',
             style: TextStyle(

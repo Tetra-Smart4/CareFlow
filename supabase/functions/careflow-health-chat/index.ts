@@ -1356,9 +1356,7 @@ async function stage2Retrieve(params: {
       "careflow_patient_medical_history",
       supabaseClient
         .from("careflow_patient_medical_history")
-        .select(
-          "questionnaire_data, status, completion_percentage, last_reviewed_at",
-        )
+        .select("*")
         .eq("patient_id", patientId)
         .maybeSingle(),
     ),
@@ -1480,7 +1478,8 @@ async function stage2Retrieve(params: {
         .from("careflow_medication_adherence")
         .select("*")
         .eq("patient_id", patientId)
-        .order("recorded_at", { ascending: false })
+        .order("scheduled_time", { ascending: false })
+        .order("created_at", { ascending: false })
         .limit(30),
     ),
     rangeStartIso && rangeEndIso
@@ -1490,9 +1489,9 @@ async function stage2Retrieve(params: {
             .from("careflow_medication_adherence")
             .select("*")
             .eq("patient_id", patientId)
-            .gte("recorded_at", rangeStartIso)
-            .lte("recorded_at", rangeEndIso)
-            .order("recorded_at", { ascending: false })
+            .gte("scheduled_time", rangeStartIso)
+            .lte("scheduled_time", rangeEndIso)
+            .order("scheduled_time", { ascending: false })
             .limit(40),
         )
       : Promise.resolve([]),
@@ -1908,6 +1907,7 @@ async function stage2Retrieve(params: {
     return true;
   };
 
+  const recentLogsDesc = recentLogsRes;
   const firstPersonLogsDesc = recentLogsRes.filter(isPersonalTimelineLog);
   const firstPersonSymptomLogs = firstPersonLogsDesc.filter((log) => {
     const tags =
@@ -3351,8 +3351,285 @@ Deno.serve(async (req: Request) => {
 
     // Parse body
     const body = await req.json().catch(() => ({}));
-    const message = (body.message || "").toString().trim();
+    const actionMode = String(body.action ?? body.mode ?? "").trim().toLowerCase();
+    const message = (
+      body.message ||
+      body.symptoms ||
+      body.dictated_notes ||
+      ""
+    ).toString().trim();
     parsedRequestMessage = message;
+
+    // ── MODE A: PRE-VISIT SYMPTOM TRIAGE ───────────────────────────────────────
+    if (actionMode === "symptom_triage") {
+      const symptomsInput = (body.symptoms ?? message).toString().trim();
+      const bodyArea = (body.body_area ?? "General").toString().trim() || "General";
+      const dependentId = body.dependent_id ? String(body.dependent_id) : null;
+      const triageUnderstand = stage1Understand({
+        message: `${bodyArea} ${symptomsInput}`,
+        explicitTargetDate: null,
+        explicitStartDate: null,
+        explicitEndDate: null,
+        locationBody: body.location,
+        now: new Date(),
+      });
+
+      const isRedFlag =
+        triageUnderstand.hasRedFlagTerms ||
+        /\b(chest pain|shortness of breath|trouble breathing|difficulty breathing|unconscious|severe bleeding|stroke|slurred speech|face droop|seizure|not breathing)\b/i.test(
+          symptomsInput,
+        );
+      const specialty =
+        triageUnderstand.specialtyHint ||
+        (/chest|heart/i.test(bodyArea)
+          ? "Cardiology"
+          : /skin/i.test(bodyArea)
+            ? "Dermatology"
+            : /joint|bone|back|leg|arm/i.test(bodyArea)
+              ? "Orthopedics"
+              : /ear|nose|throat|head/i.test(bodyArea)
+                ? "ENT"
+                : /stomach|abdomen|digest/i.test(bodyArea)
+                  ? "Gastroenterology"
+                  : "General Physician");
+
+      const triageSteps = isRedFlag
+        ? [
+            "1. Call Emergency Ambulance 108 or 112 right away and alert your emergency contact.",
+            "2. Sit or lie down calmly in a safe spot and do not drive yourself to the hospital.",
+            "3. Keep your phone nearby and head to the nearest emergency hospital listed below.",
+          ]
+        : [
+            `1. Your ${bodyArea.toLowerCase()} symptoms fit an in-person checkup with a ${specialty} doctor.`,
+            "2. Drink clean water, rest well, and avoid taking unprescribed painkillers before your visit.",
+            "3. Tap one of the nearby approved clinics below to book an in-clinic visit.",
+          ];
+
+      // Geo-match nearby approved physical clinics
+      const clinicsRows = await safeQueryRows(
+        "clinics",
+        supabaseClient
+          .from("clinics")
+          .select("id, name, address, city, phone, clinic_type, latitude, longitude, rating, status, is_approved")
+          .or("status.eq.approved,is_approved.eq.true")
+          .limit(30),
+      );
+
+      const uLat = Number(body.location?.latitude ?? NaN);
+      const uLng = Number(body.location?.longitude ?? NaN);
+      const uCity = String(body.location?.city ?? "").trim().toLowerCase();
+
+      const matchedClinics = clinicsRows
+        .map((c) => {
+          const cLat = Number(c.latitude ?? NaN);
+          const cLng = Number(c.longitude ?? NaN);
+          const distKm =
+            Number.isFinite(uLat) &&
+            Number.isFinite(uLng) &&
+            Number.isFinite(cLat) &&
+            Number.isFinite(cLng)
+              ? Math.round(
+                  (6371 *
+                    2 *
+                    Math.asin(
+                      Math.sqrt(
+                        Math.sin(((cLat - uLat) * Math.PI) / 360) ** 2 +
+                          Math.cos((uLat * Math.PI) / 180) *
+                            Math.cos((cLat * Math.PI) / 180) *
+                            Math.sin(((cLng - uLng) * Math.PI) / 360) ** 2,
+                      ),
+                    )) *
+                    10,
+                ) / 10
+              : null;
+          return {
+            id: c.id,
+            name: c.name ?? "CareFlow Clinic",
+            address: c.address ?? "",
+            city: c.city ?? "",
+            phone: c.phone ?? "",
+            clinic_type: c.clinic_type ?? "",
+            distance_km: distKm,
+            rating: c.rating ?? 0,
+            _cityMatch:
+              uCity.length > 0 &&
+              String(c.city ?? "").toLowerCase().includes(uCity)
+                ? 0
+                : 1,
+          };
+        })
+        .sort((a, b) => {
+          if (a.distance_km != null && b.distance_km != null) {
+            return a.distance_km - b.distance_km;
+          }
+          if (a.distance_km != null) return -1;
+          if (b.distance_km != null) return 1;
+          return a._cityMatch - b._cityMatch;
+        })
+        .slice(0, 5);
+
+      let triageLogId: string | null = null;
+      try {
+        const { data: savedTriage } = await supabaseClient
+          .from("symptom_triage_logs")
+          .insert({
+            patient_id: patientId,
+            dependent_id: dependentId,
+            symptoms_input: symptomsInput,
+            body_area: bodyArea,
+            is_red_flag: isRedFlag,
+            recommended_specialty: specialty,
+            triage_steps: triageSteps,
+            matched_clinic_ids: matchedClinics.map((c) => c.id),
+          })
+          .select("id")
+          .maybeSingle();
+        if (savedTriage?.id) triageLogId = String(savedTriage.id);
+      } catch (triageErr) {
+        console.error("[careflow-health-chat] Triage log insert note:", triageErr);
+      }
+
+      return jsonResponse({
+        is_error: false,
+        mode: "symptom_triage",
+        is_red_flag: isRedFlag,
+        body_area: bodyArea,
+        recommended_specialty: specialty,
+        triage_steps: triageSteps,
+        matched_clinics: matchedClinics,
+        nearby_hospitals: matchedClinics,
+        log_id: triageLogId,
+        response: triageSteps.join("\n"),
+      });
+    }
+
+    // ── MODE B: DOCTOR SPEAK-TO-PRESCRIBE STRUCTURING ──────────────────────────
+    if (actionMode === "speak_to_prescribe") {
+      const dictatedNotes = (body.dictated_notes ?? message).toString().trim();
+      if (!dictatedNotes) {
+        return jsonResponse({ error: "dictated_notes is required." }, 400);
+      }
+
+      const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
+      let structuredMeds: Array<Record<string, string>> = [];
+      let patientCareSteps: string[] = [];
+      let parsedDiagnosis = String(body.diagnosis ?? "").trim();
+
+      if (geminiApiKey) {
+        try {
+          const spPrompt =
+            "Convert a doctor's raw dictated clinical notes into strict JSON with: " +
+            '{"diagnosis": "...", "structured_medicines": [{"medicine_name": "...", "dosage": "...", "frequency": "1-0-1", "timing": "After Food", "duration": "5 Days", "instructions": "..."}], ' +
+            '"patient_numbered_care_steps": ["1. Plain 5th-grade home-care step...", "2. ..."]}. ' +
+            "Use simple everyday English in patient_numbered_care_steps with zero medical jargon.";
+          const gRes = await callGeminiWithFallback(
+            geminiApiKey,
+            {
+              systemInstruction: { parts: [{ text: spPrompt }] },
+              contents: [{ role: "user", parts: [{ text: dictatedNotes }] }],
+              generationConfig: {
+                responseMimeType: "application/json",
+                temperature: 0.2,
+              },
+            },
+            {
+              maxAttempts: 1,
+              perCallTimeoutMs: 4500,
+              deadlineMs: Date.now() + 5000,
+            },
+          );
+          if (gRes && gRes.status === 200) {
+            const gJson = (await gRes.json()) as Record<string, unknown>;
+            const txt = extractGeminiText(gJson);
+            if (txt) {
+              const p = JSON.parse(stripJsonFences(String(txt)));
+              if (Array.isArray(p.structured_medicines)) {
+                structuredMeds = p.structured_medicines.map(
+                  (m: Record<string, unknown>) => ({
+                    medicine_name: String(m.medicine_name ?? "").trim(),
+                    dosage: String(m.dosage ?? "1 tablet").trim(),
+                    frequency: String(m.frequency ?? "1-0-1").trim(),
+                    timing: String(m.timing ?? "After Food").trim(),
+                    duration: String(m.duration ?? "5 Days").trim(),
+                    instructions: String(m.instructions ?? "Take after food").trim(),
+                  }),
+                ).filter((m: Record<string, string>) => m.medicine_name.length > 0);
+              }
+              if (Array.isArray(p.patient_numbered_care_steps)) {
+                patientCareSteps = p.patient_numbered_care_steps
+                  .map((s: unknown) => String(s ?? "").trim())
+                  .filter(Boolean);
+              }
+              if (!parsedDiagnosis && p.diagnosis) {
+                parsedDiagnosis = String(p.diagnosis).trim();
+              }
+            }
+          }
+        } catch (spErr) {
+          console.error("[careflow-health-chat] Speak-to-prescribe fallback:", spErr);
+        }
+      }
+
+      // Deterministic parser fallback if Gemini is unavailable or returned partial output
+      if (structuredMeds.length === 0) {
+        const clauses = dictatedNotes
+          .split(/[.;\n]+|\band\b/i)
+          .map((c) => c.trim())
+          .filter(Boolean);
+        for (const clause of clauses) {
+          const medMatch = clause.match(
+            /(?:prescribe|give|take|start|tab(?:let)?\.?|cap(?:sule)?\.?|syp\.?)?\s*([A-Z][A-Za-z0-9-]+(?:\s+\d+(?:\s*mg|\s*ml)?)?)/i,
+          );
+          const candidate = medMatch?.[1]?.trim() ?? "";
+          if (
+            candidate.length >= 3 &&
+            !/^(rest|drink|avoid|warm|gargle|steam|follow|review|patient|has|with)$/i.test(
+              candidate.split(" ")[0],
+            )
+          ) {
+            const freq = /thrice|three times|1-1-1|tid/i.test(clause)
+              ? "1-1-1"
+              : /once|1-0-0|0-0-1|od|night|bedtime/i.test(clause)
+                ? (/night|bedtime/i.test(clause) ? "0-0-1" : "1-0-0")
+                : "1-0-1";
+            const timing = /before\s+food|empty\s+stomach/i.test(clause)
+              ? "Before Food"
+              : "After Food";
+            const durMatch = clause.match(/(\d+)\s*(day|days|week|weeks)/i);
+            const duration = durMatch
+              ? `${durMatch[1]} ${durMatch[2].toLowerCase().startsWith("w") ? "Weeks" : "Days"}`
+              : "5 Days";
+            const doseMatch = clause.match(/(\d+\s*(?:mg|ml|mcg|g))/i);
+            structuredMeds.push({
+              medicine_name: candidate,
+              dosage: doseMatch ? doseMatch[1] : "1 tablet",
+              frequency: freq,
+              timing,
+              duration,
+              instructions: `${freq} • ${timing} • ${duration}`,
+            });
+          }
+        }
+      }
+
+      if (patientCareSteps.length === 0) {
+        patientCareSteps = [
+          "1. Take every prescribed medicine on time as written, without skipping doses.",
+          "2. Drink plenty of clean water and eat warm, simple home-cooked meals.",
+          "3. Rest well and contact your clinic if symptoms worsen or do not improve.",
+        ];
+      }
+
+      return jsonResponse({
+        is_error: false,
+        mode: "speak_to_prescribe",
+        dictated_notes: dictatedNotes,
+        diagnosis: parsedDiagnosis,
+        structured_medicines: structuredMeds,
+        patient_numbered_care_steps: patientCareSteps,
+        response: patientCareSteps.join("\n"),
+      });
+    }
     const explicitTargetDate = body.target_date
       ? body.target_date.toString().trim()
       : null;
@@ -3560,7 +3837,7 @@ SAFETY & PERSISTENCE RULES:
       { isPersonalSummary: understand.isPersonalHealthSummaryIntent },
     );
 
-    const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
+    const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
     if (!geminiApiKey) {
       console.error(
         "[careflow-health-chat] GEMINI_API_KEY is missing from environment secrets.",

@@ -261,6 +261,8 @@ void main() {
           await tester.pumpAndSettle();
           expect(fakeService.deletedMessages, contains('log-1:ai'));
           expect(find.textContaining('Updated Diabetes Care'), findsNothing);
+          await tester.drag(find.byType(ListView).first, const Offset(0, 300));
+          await tester.pumpAndSettle();
           expect(find.text('I have diabetes and fever'), findsOneWidget);
 
           // Scroll down to verify uploaded lab report accordion is collapsed by default & expands cleanly

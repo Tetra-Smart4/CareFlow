@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/clinic_repository.dart';
+import '../../../services/nextgen_preventive_service.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class AnalyticsDashboard extends StatefulWidget {
   const AnalyticsDashboard({super.key});
@@ -12,9 +14,17 @@ class AnalyticsDashboard extends StatefulWidget {
 
 class _AnalyticsDashboardState extends State<AnalyticsDashboard> {
   final _clinicRepo = ClinicRepository();
+  final _nextGenService = NextGenPreventiveService();
 
   bool _loading = true;
   String _selectedRange = 'today'; // 'today', '7_days', 'month'
+  ClinicImpactMetrics _impactMetrics = const ClinicImpactMetrics(
+    totalQrCheckIns: 0,
+    receptionMinutesSaved: 0,
+    medicationAdherencePercent: 0,
+    earlyRiskAlertsFlagged: 0,
+    waitlistSlotsRefilled: 0,
+  );
 
   // Operational metrics
   int _scheduledCount = 0;
@@ -130,8 +140,14 @@ class _AnalyticsDashboardState extends State<AnalyticsDashboard> {
         }
       } catch (_) {}
 
+      // 4. Fetch Live Clinic Impact metrics
+      final impact = await _nextGenService.loadClinicImpactMetrics(
+        clinicId: clinicId,
+      );
+
       if (mounted) {
         setState(() {
+          _impactMetrics = impact;
           _scheduledCount = scheduled + checkedIn + completed;
           _checkedInCount = checkedIn;
           _completedCount = completed;
@@ -261,6 +277,9 @@ class _AnalyticsDashboardState extends State<AnalyticsDashboard> {
                 ),
               )
             else ...[
+              ClinicImpactDashboardCard(metrics: _impactMetrics),
+              const SizedBox(height: 16),
+
               // Operational Metrics
               const Text(
                 'Clinical Operations',

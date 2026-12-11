@@ -97,6 +97,28 @@ class AiDailyLogRepository {
     };
   }
 
+  Future<Session?> _ensureFreshSession() async {
+    if (client.accessToken != null) {
+      return null;
+    }
+    var session = client.auth.currentSession;
+    if (session == null) return null;
+    final expiresAtMs =
+        session.expiresAt != null ? session.expiresAt! * 1000 : null;
+    final aboutToExpire = expiresAtMs != null &&
+        DateTime.fromMillisecondsSinceEpoch(expiresAtMs)
+            .isBefore(DateTime.now().add(const Duration(seconds: 30)));
+    if ((session.isExpired || aboutToExpire) && session.refreshToken != null) {
+      try {
+        final refreshed = await client.auth.refreshSession();
+        session = refreshed.session ?? session;
+      } catch (e) {
+        _logError('[AiDailyLogRepository] refreshSession failed: $e');
+      }
+    }
+    return session;
+  }
+
   /// Loads daily logs from `careflow_ai_daily_logs`.
   /// Can be filtered by [patientId] and [logDate] (YYYY-MM-DD).
   Future<List<Map<String, dynamic>>> listLogs({
@@ -104,6 +126,7 @@ class AiDailyLogRepository {
     String? logDate,
   }) async {
     try {
+      await _ensureFreshSession();
       var query = client
           .from('careflow_ai_daily_logs')
           .select()
@@ -196,7 +219,7 @@ class AiDailyLogRepository {
       // if no session exists; verify and refresh the user JWT upfront so
       // careflow-health-chat receives a valid Authorization token.
       if (client.accessToken == null) {
-        var session = client.auth.currentSession;
+        final session = await _ensureFreshSession();
         if (session == null) {
           const msg = 'No active Supabase auth session for careflow-health-chat';
           _logError(
@@ -209,11 +232,6 @@ class AiDailyLogRepository {
             errorType: 'AuthSessionMissingException',
             errorMessage: msg,
           );
-        }
-
-        if (session.isExpired && session.refreshToken != null) {
-          final refreshed = await client.auth.refreshSession();
-          session = refreshed.session ?? session;
         }
 
         invokeHeaders = {
@@ -813,6 +831,7 @@ class AiDailyLogRepository {
   }) async {
     final trimmed = newMessage.trim();
     if (trimmed.isEmpty) return false;
+    await _ensureFreshSession();
     try {
       final res = await client.rpc(
         'careflow_edit_ai_chat_message',
@@ -843,6 +862,7 @@ class AiDailyLogRepository {
     required String logId,
     String target = 'both',
   }) async {
+    await _ensureFreshSession();
     try {
       final res = await client.rpc(
         'careflow_delete_ai_chat_message',
@@ -879,6 +899,7 @@ class AiDailyLogRepository {
     String? logDate,
     String? conversationId,
   }) async {
+    await _ensureFreshSession();
     try {
       final res = await client.rpc(
         'careflow_delete_ai_chat_thread',

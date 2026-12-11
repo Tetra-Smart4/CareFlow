@@ -56,6 +56,251 @@ interface DocumentMeta {
   total_amount: string;
 }
 
+interface EarlyRiskComparisonItem {
+  marker: string;
+  previous_value: string;
+  current_value: string;
+  unit: string;
+  trend: "up" | "down" | "abnormal";
+  previous_date: string;
+  current_date: string;
+}
+
+interface EarlyRiskAlertPayload {
+  id?: string;
+  risk_category: string;
+  risk_level: "low" | "moderate" | "high";
+  recommended_specialty: string;
+  marker_comparison: EarlyRiskComparisonItem[];
+  plain_summary: string;
+  numbered_actions: string[];
+}
+
+function parseNumericMarker(raw: string): number | null {
+  const cleaned = String(raw ?? "").replace(/,/g, "");
+  const m = cleaned.match(/-?\d+(?:\.\d+)?/);
+  if (!m) return null;
+  const val = Number(m[0]);
+  return Number.isFinite(val) ? val : null;
+}
+
+function normalizeMarkerCategory(name: string): {
+  key: string;
+  label: string;
+  category: string;
+  specialty: string;
+  direction: "up_bad" | "down_bad";
+} | null {
+  const n = name.toLowerCase();
+  if (/hba1c|a1c/i.test(n)) {
+    return {
+      key: "hba1c",
+      label: "HbA1c",
+      category: "Metabolic/Diabetes",
+      specialty: "Endocrinology",
+      direction: "up_bad",
+    };
+  }
+  if (/fasting.*(sugar|glucose)|fbs|blood sugar|glucose/i.test(n)) {
+    return {
+      key: "blood_glucose",
+      label: /fasting/i.test(n) ? "Fasting Blood Sugar" : "Blood Sugar",
+      category: "Metabolic/Diabetes",
+      specialty: "Endocrinology",
+      direction: "up_bad",
+    };
+  }
+  if (/ldl|triglyceride|total cholesterol|cholesterol/i.test(n)) {
+    return {
+      key: /ldl/i.test(n) ? "ldl" : /triglyceride/i.test(n) ? "triglycerides" : "cholesterol",
+      label: /ldl/i.test(n) ? "LDL Cholesterol" : /triglyceride/i.test(n) ? "Triglycerides" : "Total Cholesterol",
+      category: "Cardiac",
+      specialty: "Cardiology",
+      direction: "up_bad",
+    };
+  }
+  if (/creatinine|urea|bun/i.test(n)) {
+    return {
+      key: /urea|bun/i.test(n) ? "urea" : "creatinine",
+      label: /urea|bun/i.test(n) ? "Blood Urea" : "Serum Creatinine",
+      category: "Renal",
+      specialty: "Nephrology",
+      direction: "up_bad",
+    };
+  }
+  if (/hemoglobin|hb\b/i.test(n)) {
+    return {
+      key: "hemoglobin",
+      label: "Hemoglobin",
+      category: "Hematology",
+      specialty: "General Physician",
+      direction: "down_bad",
+    };
+  }
+  if (/platelet/i.test(n)) {
+    return {
+      key: "platelets",
+      label: "Platelets",
+      category: "Hematology",
+      specialty: "General Physician",
+      direction: "down_bad",
+    };
+  }
+  if (/tsh|thyroid/i.test(n)) {
+    return {
+      key: "tsh",
+      label: "TSH (Thyroid)",
+      category: "Thyroid",
+      specialty: "Endocrinology",
+      direction: "up_bad",
+    };
+  }
+  if (/sgpt|alt|sgot|ast/i.test(n)) {
+    return {
+      key: "liver_enzyme",
+      label: name.trim(),
+      category: "Liver",
+      specialty: "Gastroenterology",
+      direction: "up_bad",
+    };
+  }
+  return null;
+}
+
+function buildEarlyRiskAlertFromHistory(params: {
+  currentMetrics: ExtractedMetric[];
+  currentDate: string;
+  priorExtractions: Array<Record<string, unknown>>;
+}): EarlyRiskAlertPayload | null {
+  const { currentMetrics, currentDate, priorExtractions } = params;
+  if (!Array.isArray(currentMetrics) || currentMetrics.length === 0) return null;
+
+  const priorByKey = new Map<
+    string,
+    { value: number; rawValue: string; unit: string; date: string }
+  >();
+
+  for (const prev of priorExtractions) {
+    const prevDate = String(prev.report_date ?? prev.created_at ?? "").slice(0, 10);
+    const prevList = Array.isArray(prev.extracted_metrics)
+      ? prev.extracted_metrics
+      : [];
+    for (const item of prevList) {
+      if (!item || typeof item !== "object") continue;
+      const m = item as Record<string, unknown>;
+      const rawName = String(m.name ?? m.test_name ?? "").trim();
+      const rawVal = String(m.value ?? m.result ?? "").trim();
+      const spec = normalizeMarkerCategory(rawName);
+      const numVal = parseNumericMarker(rawVal);
+      if (!spec || numVal == null || priorByKey.has(spec.key)) continue;
+      priorByKey.set(spec.key, {
+        value: numVal,
+        rawValue: rawVal,
+        unit: String(m.unit ?? "").trim(),
+        date: prevDate,
+      });
+    }
+  }
+
+  const comparisons: EarlyRiskComparisonItem[] = [];
+  let primaryCategory = "General";
+  let primarySpecialty = "General Physician";
+  let trendWorsenedCount = 0;
+  let highFlagCount = 0;
+
+  for (const m of currentMetrics) {
+    const spec = normalizeMarkerCategory(m.name);
+    const currNum = parseNumericMarker(m.value);
+    const statusUpper = String(m.status ?? "").toUpperCase();
+    const isAbnormal = statusUpper === "HIGH" || statusUpper === "LOW";
+
+    if (spec && currNum != null) {
+      const prior = priorByKey.get(spec.key);
+      if (prior && prior.value > 0) {
+        const pctChange = (currNum - prior.value) / prior.value;
+        const worsenedUp = spec.direction === "up_bad" && pctChange >= 0.08;
+        const worsenedDown = spec.direction === "down_bad" && pctChange <= -0.08;
+        if (worsenedUp || worsenedDown) {
+          trendWorsenedCount++;
+          if (primaryCategory === "General") {
+            primaryCategory = spec.category;
+            primarySpecialty = spec.specialty;
+          }
+          comparisons.push({
+            marker: spec.label,
+            previous_value: prior.rawValue,
+            current_value: m.value,
+            unit: m.unit || prior.unit,
+            trend: worsenedUp ? "up" : "down",
+            previous_date: prior.date,
+            current_date: currentDate,
+          });
+          continue;
+        }
+      }
+
+      if (isAbnormal) {
+        highFlagCount++;
+        if (primaryCategory === "General") {
+          primaryCategory = spec.category;
+          primarySpecialty = spec.specialty;
+        }
+        comparisons.push({
+          marker: spec.label,
+          previous_value: prior?.rawValue ?? "Normal",
+          current_value: m.value,
+          unit: m.unit,
+          trend: "abnormal",
+          previous_date: prior?.date ?? "",
+          current_date: currentDate,
+        });
+      }
+    } else if (isAbnormal) {
+      highFlagCount++;
+      comparisons.push({
+        marker: m.name,
+        previous_value: "Normal",
+        current_value: m.value,
+        unit: m.unit,
+        trend: "abnormal",
+        previous_date: "",
+        current_date: currentDate,
+      });
+    }
+  }
+
+  if (comparisons.length === 0) return null;
+
+  const riskLevel: "low" | "moderate" | "high" =
+    trendWorsenedCount >= 2 || (trendWorsenedCount >= 1 && highFlagCount >= 1) || highFlagCount >= 3
+      ? "high"
+      : "moderate";
+
+  const top = comparisons[0];
+  const unitSuffix = top.unit ? ` ${top.unit}` : "";
+  const headline =
+    top.trend === "up"
+      ? `${top.marker} rose from ${top.previous_value} to ${top.current_value}${unitSuffix}.`
+      : top.trend === "down"
+        ? `${top.marker} dropped from ${top.previous_value} to ${top.current_value}${unitSuffix}.`
+        : `${top.marker} is outside normal range (${top.current_value}${unitSuffix}).`;
+
+  const numberedActions = [
+    `1. What changed: ${headline}`,
+    `2. Simple daily care: Drink 8 glasses of clean water, eat fresh home-cooked meals, and avoid excess sugar, fried snacks, or extra salt.`,
+    `3. Next step: Book an in-person checkup with a nearby ${primarySpecialty} doctor to catch this early before it becomes serious.`,
+  ];
+
+  return {
+    risk_category: primaryCategory,
+    risk_level: riskLevel,
+    recommended_specialty: primarySpecialty,
+    marker_comparison: comparisons.slice(0, 5),
+    plain_summary: headline,
+    numbered_actions: numberedActions,
+  };
+}
+
 function jsonResponse(
   body: Record<string, unknown>,
   status = 200,
@@ -1352,7 +1597,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       ? `Read EVERY visible line carefully from "${fileName}" and answer the user's question: "${userNote}". Populate all fields of the JSON schema thoroughly.`
       : `Read EVERY visible line carefully from "${fileName}" (whether lab report, prescription, medicine strip, or bill) and populate all fields of the JSON schema thoroughly.`;
 
-    const geminiApiKey = Deno.env.get("GEMINI_API_KEY");
+    const geminiApiKey = Deno.env.get("GEMINI_API_KEY")?.trim();
     const visionErrors: string[] = [];
     let visionParsed: Record<string, unknown> | null = null;
     let visionModelUsed = "";
@@ -1789,6 +2034,58 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       .update({ extraction_id: savedExtraction.id })
       .eq("id", savedReport.id);
 
+    // Compare biomarkers against prior saved reports to flag Early Risk Alerts
+    let earlyRiskAlert: EarlyRiskAlertPayload | null = null;
+    if (!isThirdPerson && extractedMetrics.length > 0) {
+      try {
+        const { data: priorRows } = await supabaseClient
+          .from("careflow_report_extractions")
+          .select("id, report_date, created_at, extracted_metrics")
+          .eq("patient_id", patientId)
+          .neq("id", savedExtraction.id)
+          .order("report_date", { ascending: false })
+          .limit(8);
+
+        const candidate = buildEarlyRiskAlertFromHistory({
+          currentMetrics: extractedMetrics,
+          currentDate: reportDate,
+          priorExtractions: Array.isArray(priorRows)
+            ? (priorRows as Array<Record<string, unknown>>)
+            : [],
+        });
+
+        if (candidate) {
+          const { data: savedAlert } = await supabaseClient
+            .from("early_risk_alerts")
+            .insert({
+              patient_id: patientId,
+              dependent_id: body.dependent_id ?? null,
+              report_id: savedReport.id,
+              risk_category: candidate.risk_category,
+              risk_level: candidate.risk_level,
+              marker_comparison: candidate.marker_comparison,
+              plain_summary: candidate.plain_summary,
+              numbered_actions: candidate.numbered_actions,
+              recommended_specialty: candidate.recommended_specialty,
+            })
+            .select("id")
+            .maybeSingle();
+
+          earlyRiskAlert = {
+            ...candidate,
+            ...(savedAlert?.id ? { id: String(savedAlert.id) } : {}),
+          };
+
+          plainSummary =
+            `${plainSummary}\n\n` +
+            `4. **Early Risk Alert (${candidate.risk_level.toUpperCase()} • ${candidate.risk_category}):**\n` +
+            candidate.numbered_actions.join("\n");
+        }
+      } catch (riskErr) {
+        console.error("[careflow-analyze-report] Early risk check skipped:", riskErr);
+      }
+    }
+
     // Sync detected conditions & HIGH/LOW findings into permanent health memory ONLY for first-person reports
     const memoryEntries = new Map<
       string,
@@ -2008,6 +2305,7 @@ OUTPUT STRICTLY VALID JSON MATCHING THIS SCHEMA:
       },
       structured_data: structuredData,
       extracted_data: structuredData,
+      early_risk_alert: earlyRiskAlert,
       vision_diagnostics: {
         vision_ok: !retryable,
         vision_pass: visionModelUsed || null,

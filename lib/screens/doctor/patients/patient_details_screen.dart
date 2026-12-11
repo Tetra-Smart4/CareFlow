@@ -4,19 +4,25 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/encounter_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
+import '../../../services/nextgen_preventive_service.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 import 'doctor_patient_action_helper.dart';
 
 class PatientDetailsScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
   final Map<String, dynamic>? initialPatientForTesting;
   final bool? hasActiveAccessForTesting;
+  final List<Map<String, dynamic>>? initialEarlyRiskAlertsForTesting;
+  final List<Map<String, dynamic>>? initialTriageLogsForTesting;
 
   const PatientDetailsScreen({
     super.key,
     this.initialLoadingForTesting,
     this.initialPatientForTesting,
     this.hasActiveAccessForTesting,
+    this.initialEarlyRiskAlertsForTesting,
+    this.initialTriageLogsForTesting,
   });
 
   @override
@@ -27,6 +33,7 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   final EncounterRepository _encounterRepo = EncounterRepository();
   final PrescriptionRepository _rxRepo = PrescriptionRepository();
   final PatientRepository _patientRepo = PatientRepository();
+  final NextGenPreventiveService _nextGenService = NextGenPreventiveService();
 
   String _patientId = '';
   String _patientName = 'Patient';
@@ -45,6 +52,8 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   List<Map<String, dynamic>> _allergies = [];
   List<Map<String, dynamic>> _reports = [];
   List<Map<String, dynamic>> _reportExtractions = [];
+  List<Map<String, dynamic>> _earlyRiskAlerts = [];
+  List<Map<String, dynamic>> _triageLogs = [];
   Map<String, dynamic>? _patientHealthProfile;
   bool _hasActiveAccess = true;
   bool _loading = true;
@@ -53,6 +62,16 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
   @override
   void initState() {
     super.initState();
+    if (widget.initialEarlyRiskAlertsForTesting != null) {
+      _earlyRiskAlerts = List<Map<String, dynamic>>.from(
+        widget.initialEarlyRiskAlertsForTesting!,
+      );
+    }
+    if (widget.initialTriageLogsForTesting != null) {
+      _triageLogs = List<Map<String, dynamic>>.from(
+        widget.initialTriageLogsForTesting!,
+      );
+    }
     if (widget.initialPatientForTesting != null) {
       _applyMap(widget.initialPatientForTesting!);
       _loading = widget.initialLoadingForTesting ?? false;
@@ -163,6 +182,12 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
           _patientRepo
               .loadActivePatientClinicalContext(_patientId)
               .catchError((_) => <String, dynamic>{}),
+          _nextGenService
+              .loadActiveEarlyRiskAlerts(_patientId)
+              .catchError((_) => <Map<String, dynamic>>[]),
+          _nextGenService
+              .loadRecentTriageLogs(_patientId)
+              .catchError((_) => <Map<String, dynamic>>[]),
         ]);
 
         final contacts = results[0] as List<Map<String, dynamic>>;
@@ -180,6 +205,8 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
         _recentPrescriptions = results[3] as List<Map<String, dynamic>>;
 
         final ctx = results[4] as Map<String, dynamic>;
+        _earlyRiskAlerts = results[5] as List<Map<String, dynamic>>;
+        _triageLogs = results[6] as List<Map<String, dynamic>>;
         if (ctx.isNotEmpty && ctx['has_access'] != false) {
           _patientHealthProfile = ctx['patient_profile'] is Map
               ? Map<String, dynamic>.from(ctx['patient_profile'] as Map)
@@ -344,6 +371,77 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (_earlyRiskAlerts.isNotEmpty) ...[
+            EarlyRiskRadarCard(
+              alerts: _earlyRiskAlerts,
+              isDoctorView: true,
+              onMarkReviewed: (alertId) async {
+                try {
+                  final docId = Supabase.instance.client.auth.currentUser?.id;
+                  await Supabase.instance.client
+                      .from('early_risk_alerts')
+                      .update({
+                        'doctor_reviewed': true,
+                        'reviewed_by': ?docId,
+                        'reviewed_at': DateTime.now().toUtc().toIso8601String(),
+                      })
+                      .eq('id', alertId);
+                  if (mounted) _initData();
+                } catch (_) {}
+              },
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (_triageLogs.isNotEmpty) ...[
+            Container(
+              key: const Key('doctor_qr_triage_card'),
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _triageLogs.first['is_red_flag'] == true
+                      ? ColorTokens.error
+                      : ColorTokens.primaryBlue.withValues(alpha: 0.3),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        _triageLogs.first['is_red_flag'] == true
+                            ? Icons.emergency_rounded
+                            : Icons.fact_check_outlined,
+                        color: _triageLogs.first['is_red_flag'] == true
+                            ? ColorTokens.error
+                            : ColorTokens.primaryBlue,
+                        size: 19,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Pre-Visit Triage • ${_triageLogs.first['body_area'] ?? 'General'} (${_triageLogs.first['recommended_specialty'] ?? 'General Physician'})',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13.5,
+                            color: ColorTokens.darkNavy,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    (_triageLogs.first['symptoms_input'] ?? '').toString(),
+                    style: const TextStyle(fontSize: 12.5, color: ColorTokens.darkNavy),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           if (_bookedReason.isNotEmpty) ...[
             Container(
               padding: const EdgeInsets.all(14),

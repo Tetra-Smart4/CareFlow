@@ -105,6 +105,7 @@ void main() {
         expect(find.text('Step 3 of 4 • Prescription'), findsOneWidget);
         await tester.tap(find.byKey(const Key('catalog_med_chip_Dolo 650')));
         await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(const Key('freq_chip_1-0-1')));
         await tester.tap(find.byKey(const Key('freq_chip_1-0-1')));
         await tester.ensureVisible(
           find.byKey(const Key('timing_chip_After Food')),

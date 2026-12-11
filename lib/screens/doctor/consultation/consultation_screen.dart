@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/color_tokens.dart';
@@ -10,6 +11,7 @@ import '../../../repositories/notification_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/consultation_service.dart';
+import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/queue_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
@@ -45,6 +47,8 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final QueueService _queueService = QueueService();
   final ReportAnalysisService _reportService = ReportAnalysisService();
   final PatientRepository _patientRepo = PatientRepository();
+  final NextGenPreventiveService _nextGenService = NextGenPreventiveService();
+  final SpeechToText _speech = SpeechToText();
 
   int _step = 0;
   bool _saving = false;
@@ -89,6 +93,11 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final List<Map<String, dynamic>> _medicines = [];
   List<Map<String, String>> _catalogMedicines = [];
   String _medSearchFilter = '';
+  final _dictationCtrl = TextEditingController();
+  bool _listeningDictation = false;
+  bool _convertingDictation = false;
+  bool _createdViaVoice = false;
+  List<String> _patientNumberedCareSteps = [];
 
   // Step 4: Lab Tests, Follow-up & Summary
   final _labTestsCtrl = TextEditingController();
@@ -338,12 +347,102 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
     _medFrequencyCtrl.dispose();
     _medDurationCtrl.dispose();
     _medInstructionsCtrl.dispose();
+    _dictationCtrl.dispose();
     _caretakerNameCtrl.dispose();
     _caretakerPhoneCtrl.dispose();
     _labTestsCtrl.dispose();
     _followUpDateCtrl.dispose();
     _followUpReasonCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _toggleSpeakToPrescribeMic() async {
+    if (_listeningDictation) {
+      await _speech.stop();
+      if (mounted) setState(() => _listeningDictation = false);
+      return;
+    }
+    try {
+      final ok = await _speech.initialize(
+        onStatus: (status) {
+          if ((status == 'done' || status == 'notListening') && mounted) {
+            setState(() => _listeningDictation = false);
+          }
+        },
+        onError: (_) {
+          if (mounted) setState(() => _listeningDictation = false);
+        },
+      );
+      if (!ok || !mounted) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Microphone unavailable. Type your notes directly below.'),
+            ),
+          );
+        }
+        return;
+      }
+      setState(() => _listeningDictation = true);
+      await _speech.listen(
+        onResult: (res) {
+          if (mounted && res.recognizedWords.trim().isNotEmpty) {
+            setState(() {
+              _dictationCtrl.text = res.recognizedWords.trim();
+            });
+          }
+        },
+      );
+    } catch (_) {
+      if (mounted) setState(() => _listeningDictation = false);
+    }
+  }
+
+  Future<void> _convertDictatedNotes() async {
+    final notes = _dictationCtrl.text.trim();
+    if (notes.isEmpty || _convertingDictation) return;
+    setState(() => _convertingDictation = true);
+    try {
+      final parsed = await _nextGenService.structureSpokenPrescription(
+        dictatedNotes: notes,
+        patientName: _patientName,
+        diagnosis: _diagnosisCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _convertingDictation = false;
+        _createdViaVoice = true;
+        for (final m in parsed.medicines) {
+          final name = (m['medicine_name'] ?? '').toString().trim();
+          if (name.isEmpty) continue;
+          final freq = (m['frequency'] ?? '1-0-1').toString();
+          final timing = (m['timing'] ?? 'After Food').toString();
+          final dur = (m['duration'] ?? '5 Days').toString();
+          _medicines.add({
+            'medicine_name': name,
+            'dosage': (m['dosage'] ?? '1 Tablet').toString(),
+            'frequency': freq,
+            'timing': timing,
+            'duration': dur,
+            'instructions': (m['instructions'] ?? '$freq • $timing • $dur').toString(),
+            'administration_times': _inferAdminTimes(freq),
+          });
+        }
+        if (parsed.patientNumberedCareSteps.isNotEmpty) {
+          _patientNumberedCareSteps = parsed.patientNumberedCareSteps;
+          if (_clinicalNotesCtrl.text.trim().isEmpty) {
+            _clinicalNotesCtrl.text =
+                parsed.patientNumberedCareSteps.join('\n');
+          }
+        }
+        if (_diagnosisCtrl.text.trim().isEmpty &&
+            parsed.diagnosis.trim().isNotEmpty) {
+          _diagnosisCtrl.text = parsed.diagnosis.trim();
+        }
+      });
+    } catch (_) {
+      if (mounted) setState(() => _convertingDictation = false);
+    }
   }
 
   List<String> _parseCommaTokens(String text) {
@@ -501,6 +600,9 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
           'exam_findings': _examFindingsCtrl.text.trim(),
           'advice': adviceText,
           'medicines': List<Map<String, dynamic>>.from(_medicines),
+          'dictated_notes': _dictationCtrl.text.trim(),
+          'patient_numbered_care_steps': List<String>.from(_patientNumberedCareSteps),
+          'created_via_voice': _createdViaVoice,
           'lab_tests': labTestsText,
           if (hasFollowUp) 'follow_up_date': followUpDateText,
           'follow_up_priority': _followUpPriority,
@@ -683,6 +785,11 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
           if (caretakerName.isNotEmpty) 'emergency_contact_name': caretakerName,
           if (caretakerPhone.isNotEmpty)
             'emergency_contact_phone': caretakerPhone,
+          if (_dictationCtrl.text.trim().isNotEmpty)
+            'dictated_notes': _dictationCtrl.text.trim(),
+          if (_patientNumberedCareSteps.isNotEmpty)
+            'patient_numbered_care_steps': _patientNumberedCareSteps,
+          'created_via_voice': _createdViaVoice,
           'medicines': [med],
           'status': 'active',
         };
@@ -1434,7 +1541,115 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
           'Prescription',
           style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
+
+        // Speak-to-Prescribe Assistant
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: ColorTokens.lightBlue.withValues(alpha: 0.45),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: ColorTokens.primaryBlue.withValues(alpha: 0.25),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(
+                    Icons.mic_none_rounded,
+                    color: ColorTokens.primaryBlue,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Text(
+                      'Speak-to-Prescribe Assistant',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13.5,
+                        color: ColorTokens.darkNavy,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('speak_to_prescribe_mic_btn'),
+                    tooltip: _listeningDictation ? 'Stop Dictation' : 'Start Mic',
+                    onPressed: _toggleSpeakToPrescribeMic,
+                    icon: Icon(
+                      _listeningDictation ? Icons.stop_circle : Icons.mic,
+                      color: _listeningDictation
+                          ? ColorTokens.error
+                          : ColorTokens.primaryBlue,
+                    ),
+                  ),
+                ],
+              ),
+              TextField(
+                key: const Key('speak_to_prescribe_input_field'),
+                controller: _dictationCtrl,
+                maxLines: 2,
+                decoration: InputDecoration(
+                  filled: true,
+                  fillColor: Colors.white,
+                  isDense: true,
+                  hintText:
+                      'Dictate or type notes: e.g. Dolo 650 twice daily after food for 5 days and rest well',
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FilledButton.icon(
+                  key: const Key('speak_to_prescribe_convert_btn'),
+                  onPressed: _convertingDictation ? null : _convertDictatedNotes,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: ColorTokens.primaryBlue,
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: _convertingDictation
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.auto_fix_high_rounded, size: 16),
+                  label: Text(
+                    _convertingDictation ? 'Converting...' : 'Auto-Fill Prescription',
+                  ),
+                ),
+              ),
+              if (_patientNumberedCareSteps.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Patient Home-Care Steps (Plain Language):',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12,
+                    color: ColorTokens.darkNavy,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                ..._patientNumberedCareSteps.map(
+                  (s) => Text(
+                    s,
+                    style: const TextStyle(fontSize: 12, height: 1.35),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+
         const Text(
           'Pick from Clinic / Medicine Catalog or enter custom medicine',
           style: TextStyle(fontSize: 12, color: ColorTokens.textSecondary),
