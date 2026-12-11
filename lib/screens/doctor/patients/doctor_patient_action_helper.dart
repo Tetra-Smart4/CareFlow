@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
@@ -6,6 +8,7 @@ import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/notification_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
+import '../../../repositories/report_repository.dart';
 import '../../../services/consultation_service.dart';
 import '../../../services/queue_service.dart';
 
@@ -536,6 +539,26 @@ Future<void> showDoctorPatientPlusMenu({
                 onTap: () async {
                   Navigator.pop(sheetCtx);
                   final ok = await showDoctorAddVitalsDialog(
+                    context: context,
+                    patientId: patientId,
+                    patientName: patientName,
+                    clinicId: clinicId,
+                    appointmentId: appointmentId,
+                  );
+                  if (ok) onSaved?.call();
+                },
+              ),
+              const SizedBox(height: 8),
+              _DoctorPlusOptionTile(
+                key: const Key('doctor_plus_upload_report'),
+                icon: Icons.upload_file_rounded,
+                title: 'Upload Report / Record',
+                subtitle: 'Attach lab report, scan, or clinical document',
+                color: ColorTokens.primaryBlue,
+                bgColor: ColorTokens.lightBlue,
+                onTap: () async {
+                  Navigator.pop(sheetCtx);
+                  final ok = await showDoctorUploadReportDialog(
                     context: context,
                     patientId: patientId,
                     patientName: patientName,
@@ -1304,6 +1327,185 @@ Future<bool> showDoctorScheduleFollowUpDialog({
 
   dateCtrl.dispose();
   reasonCtrl.dispose();
+  return saved;
+}
+
+/// Dialog allowing a doctor to upload a lab report, scan, or clinical document
+/// anytime for [patientId], tagged with `uploaded_by_role = 'doctor'` so patients
+/// cannot delete doctor-uploaded records.
+Future<bool> showDoctorUploadReportDialog({
+  required BuildContext context,
+  required String patientId,
+  required String patientName,
+  String? clinicId,
+  String? appointmentId,
+}) async {
+  final titleCtrl = TextEditingController();
+  final conditionCtrl = TextEditingController();
+  final notesCtrl = TextEditingController();
+  String reportType = 'Lab Report';
+  PlatformFile? pickedFile;
+  Uint8List? pickedBytes;
+  var saving = false;
+  var saved = false;
+
+  await showDialog<void>(
+    context: context,
+    builder: (dialogCtx) => StatefulBuilder(
+      builder: (ctx, setStateDialog) => AlertDialog(
+        title: Text('Upload Report • $patientName'),
+        content: SingleChildScrollView(
+          child: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: titleCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Report Title *',
+                    hintText: 'e.g., Complete Blood Count (CBC)',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  initialValue: reportType,
+                  decoration: const InputDecoration(labelText: 'Report Type'),
+                  items: const [
+                    'Lab Report',
+                    'Blood Test',
+                    'Radiology / Scan',
+                    'Clinical Note',
+                    'Discharge Summary',
+                  ]
+                      .map((t) => DropdownMenuItem(value: t, child: Text(t)))
+                      .toList(),
+                  onChanged: (val) {
+                    if (val != null) setStateDialog(() => reportType = val);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: conditionCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Condition Tag (optional)',
+                    hintText: 'e.g., Fever, Diabetes, Routine Check',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: notesCtrl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Doctor Notes / Summary (optional)',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: saving
+                      ? null
+                      : () async {
+                          final file = await FilePicker.pickFile(
+                            type: FileType.custom,
+                            allowedExtensions: ['pdf', 'png', 'jpg', 'jpeg'],
+                          );
+                          if (file != null) {
+                            final bytes = await file.readAsBytes();
+                            if (bytes.isNotEmpty) {
+                              setStateDialog(() {
+                                pickedFile = file;
+                                pickedBytes = bytes;
+                                if (titleCtrl.text.trim().isEmpty) {
+                                  titleCtrl.text = file.name;
+                                }
+                              });
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.attach_file_rounded, size: 18),
+                  label: Text(
+                    pickedFile == null
+                        ? 'Choose PDF or Image *'
+                        : pickedFile!.name,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: saving ? null : () => Navigator.pop(dialogCtx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: saving
+                ? null
+                : () async {
+                    if (titleCtrl.text.trim().isEmpty ||
+                        pickedFile == null ||
+                        pickedBytes == null) {
+                      return;
+                    }
+                    setStateDialog(() => saving = true);
+                    try {
+                      final client = Supabase.instance.client;
+                      final doctorId = client.auth.currentUser?.id;
+                      String? doctorName;
+                      if (doctorId != null && doctorId.isNotEmpty) {
+                        try {
+                          final prof = await client
+                              .from('profiles')
+                              .select('full_name')
+                              .eq('id', doctorId)
+                              .maybeSingle();
+                          doctorName = prof?['full_name']?.toString().trim();
+                        } catch (_) {}
+                      }
+                      final today =
+                          DateTime.now().toIso8601String().split('T').first;
+                      await ReportRepository().uploadAndCreateReport(
+                        patientId: patientId,
+                        title: titleCtrl.text.trim(),
+                        reportType: reportType,
+                        reportDate: today,
+                        description: notesCtrl.text.trim(),
+                        clinicId: clinicId,
+                        doctorId: doctorId,
+                        doctorName: doctorName,
+                        conditionTag: conditionCtrl.text.trim(),
+                        uploadedByRole: 'doctor',
+                        appointmentId: appointmentId,
+                        fileBytes: pickedBytes!,
+                        fileName: pickedFile!.name,
+                      );
+                      saved = true;
+                      if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                    } catch (_) {
+                      if (ctx.mounted) setStateDialog(() => saving = false);
+                    }
+                  },
+            child: saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Text('Upload Report'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  titleCtrl.dispose();
+  conditionCtrl.dispose();
+  notesCtrl.dispose();
   return saved;
 }
 

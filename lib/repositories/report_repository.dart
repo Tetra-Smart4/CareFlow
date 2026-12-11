@@ -84,6 +84,10 @@ class ReportRepository {
     String? description,
     String? clinicId,
     String? doctorId,
+    String? doctorName,
+    String? conditionTag,
+    Map<String, dynamic>? structuredData,
+    String? uploadedByRole,
     String? appointmentId,
     String? consultationId,
     String? mimeType,
@@ -117,6 +121,10 @@ class ReportRepository {
         await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
     final fileSizeKb = '${(fileBytes.lengthInBytes / 1024).toStringAsFixed(1)} KB';
 
+    final isDocUpload = (uploadedByRole?.toLowerCase() == 'doctor') ||
+        (doctorId != null && doctorId.isNotEmpty);
+    final resolvedRole = isDocUpload ? 'doctor' : 'patient';
+
     // 2. Insert metadata record into careflow_reports
     final inserted = await client
         .from('careflow_reports')
@@ -124,6 +132,15 @@ class ReportRepository {
           'patient_id': patientId,
           if (clinicId != null && clinicId.isNotEmpty) 'clinic_id': clinicId,
           if (doctorId != null && doctorId.isNotEmpty) 'doctor_id': doctorId,
+          if (isDocUpload && doctorId != null && doctorId.isNotEmpty)
+            'uploaded_by_doctor_id': doctorId,
+          'uploaded_by_role': resolvedRole,
+          if (doctorName != null && doctorName.trim().isNotEmpty)
+            'doctor_name': doctorName.trim(),
+          if (conditionTag != null && conditionTag.trim().isNotEmpty)
+            'condition_tag': conditionTag.trim(),
+          if (structuredData != null && structuredData.isNotEmpty)
+            'structured_data': structuredData,
           if (appointmentId != null && appointmentId.isNotEmpty)
             'appointment_id': appointmentId,
           if (consultationId != null && consultationId.isNotEmpty)
@@ -152,5 +169,30 @@ class ReportRepository {
     );
 
     return Report.fromJson(inserted);
+  }
+
+  Future<void> updateReportMetadata({
+    required String reportId,
+    required String title,
+    String? conditionTag,
+    String? description,
+  }) async {
+    await client.from('careflow_reports').update({
+      'title': title.trim(),
+      'condition_tag': conditionTag?.trim(),
+      'description': description?.trim(),
+    }).eq('id', reportId);
+  }
+
+  Future<void> deleteReport({
+    required String reportId,
+    String? storagePath,
+  }) async {
+    await client.from('careflow_reports').delete().eq('id', reportId);
+    if (storagePath != null && storagePath.isNotEmpty) {
+      try {
+        await client.storage.from(bucketName).remove([storagePath]);
+      } catch (_) {}
+    }
   }
 }

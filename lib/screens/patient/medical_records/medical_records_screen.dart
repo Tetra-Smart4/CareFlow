@@ -4,10 +4,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/constants/app_constants.dart';
-import '../../../repositories/encounter_repository.dart';
-import '../../../repositories/medical_record_repository.dart';
-import '../../../repositories/prescription_repository.dart';
-import '../../../services/ai_health_service.dart';
+import '../../../models/report.dart';
+import '../../../repositories/report_repository.dart';
 import '../../../services/report_analysis_service.dart';
 
 class MedicalRecordsScreen extends StatefulWidget {
@@ -26,33 +24,23 @@ class MedicalRecordsScreen extends StatefulWidget {
   State<MedicalRecordsScreen> createState() => _MedicalRecordsScreenState();
 }
 
-class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
-    with SingleTickerProviderStateMixin {
-  final MedicalRecordRepository _recordRepo = MedicalRecordRepository();
-  final EncounterRepository _encounterRepo = EncounterRepository();
-  final PrescriptionRepository _rxRepo = PrescriptionRepository();
-  final AiHealthService _aiService = AiHealthService();
+class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
+  final ReportRepository _reportRepo = ReportRepository();
   final ReportAnalysisService _reportService = ReportAnalysisService();
   final TextEditingController _searchCtrl = TextEditingController();
 
-  late TabController _tabController;
   bool _loading = true;
   bool _uploading = false;
   String _searchQuery = '';
   DateTime? _filterDate;
 
   List<Map<String, dynamic>> _reports = [];
-  List<Map<String, dynamic>> _encounters = [];
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
     if (widget.initialReportsForTesting != null) {
       _reports = List<Map<String, dynamic>>.from(widget.initialReportsForTesting!);
-    }
-    if (widget.initialEncountersForTesting != null) {
-      _encounters = List<Map<String, dynamic>>.from(widget.initialEncountersForTesting!);
     }
     if (widget.initialLoadingForTesting == false) {
       _loading = false;
@@ -63,7 +51,6 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
 
   @override
   void dispose() {
-    _tabController.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -84,23 +71,6 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
         r['title'],
         r['plain_summary'],
       ].map((e) => (e ?? '').toString().toLowerCase()).join(' ');
-      return hay.contains(q);
-    }).toList();
-  }
-
-  List<Map<String, dynamic>> get _filteredEncounters {
-    final q = _searchQuery.trim().toLowerCase();
-    final d = _filterDateStr;
-    return _encounters.where((e) {
-      final date = (e['date'] ?? e['created_at'] ?? '').toString();
-      if (d != null && !date.startsWith(d)) return false;
-      if (q.isEmpty) return true;
-      final hay = [
-        e['title'],
-        e['diagnosis'],
-        e['notes'],
-        e['source'],
-      ].map((v) => (v ?? '').toString().toLowerCase()).join(' ');
       return hay.contains(q);
     }).toList();
   }
@@ -132,69 +102,57 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
         _reportService
             .loadPatientReports(patientId: user.id)
             .catchError((_) => <Map<String, dynamic>>[]),
-        _encounterRepo
-            .list(patientId: user.id)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        _aiService
-            .loadLogs(patientId: user.id)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        _recordRepo
-            .list(patientId: user.id)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        _rxRepo
-            .list(patientId: user.id)
-            .catchError((_) => <Map<String, dynamic>>[]),
+        _reportRepo
+            .listForPatient(user.id)
+            .catchError((_) => <Report>[]),
       ]);
 
-      final rxList = results[4];
-      final timeline = <Map<String, dynamic>>[];
-      for (final c in results[1]) {
-        final cid = c['id']?.toString() ?? '';
-        final linkedRx = rxList
-            .where((rx) => rx['consultation_id']?.toString() == cid)
-            .toList();
-        timeline.add({
-          ...c,
-          'source': 'Doctor Consultation',
-          'date': (c['consultation_date'] ?? c['created_at'] ?? '')
-              .toString()
-              .split('T')
-              .first,
-          'title': c['diagnosis'] ?? c['chief_complaint'] ?? 'Consultation',
-          if (linkedRx.isNotEmpty) 'prescriptions': linkedRx,
+      final extractions = List<Map<String, dynamic>>.from(results[0] as List);
+      final rawReports = results[1] as List;
+      final byReportId = <String, Map<String, dynamic>>{};
+
+      for (final ex in extractions) {
+        final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
+        if (rid.isNotEmpty) byReportId[rid] = Map<String, dynamic>.from(ex);
+      }
+
+      final mergedReports = <Map<String, dynamic>>[];
+      final seenIds = <String>{};
+      for (final r in rawReports) {
+        final rMap = r.toJson() as Map<String, dynamic>;
+        final rid = (rMap['id'] ?? '').toString();
+        final ext = byReportId[rid];
+        seenIds.add(rid);
+        mergedReports.add({
+          ...?ext,
+          ...rMap,
+          'report_id': rid,
+          'signed_url': rMap['file_url'] ?? ext?['signed_url'],
+          'plain_summary': ext?['plain_summary'] ??
+              rMap['structured_data']?['plain_summary'] ??
+              rMap['description'] ??
+              '',
+          'extracted_metrics': ext?['extracted_metrics'] ??
+              rMap['structured_data']?['extracted_metrics'] ??
+              const <Map<String, dynamic>>[],
+          'flagged_findings': ext?['flagged_findings'] ??
+              rMap['structured_data']?['flagged_findings'] ??
+              const <String>[],
+          'numbered_steps': rMap['structured_data']?['numbered_steps'] ??
+              ext?['numbered_steps'] ??
+              const <String>[],
         });
       }
-      for (final l in results[2]) {
-        timeline.add({
-          ...l,
-          'source': 'Patient Health Log',
-          'date': (l['log_date'] ?? l['created_at'] ?? '')
-              .toString()
-              .split('T')
-              .first,
-          'title': l['raw_message'] ?? 'Daily Check-in',
-          'notes': l['ai_reply'] ?? '',
-        });
+      for (final ex in extractions) {
+        final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
+        if (!seenIds.contains(rid)) {
+          mergedReports.add(ex);
+        }
       }
-      for (final mh in results[3]) {
-        timeline.add({
-          ...mh,
-          'source': 'Medical Profile',
-          'date': (mh['last_reviewed_at'] ?? mh['created_at'] ?? '')
-              .toString()
-              .split('T')
-              .first,
-          'title': 'Structured Medical History',
-        });
-      }
-      timeline.sort(
-        (a, b) => (b['date'] ?? '').toString().compareTo((a['date'] ?? '').toString()),
-      );
 
       if (mounted) {
         setState(() {
-          _reports = results[0];
-          _encounters = timeline;
+          _reports = mergedReports;
           _loading = false;
         });
       }
@@ -267,242 +225,409 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     }
   }
 
+  bool _isDoctorUploadedReport(Map<String, dynamic> report) {
+    final role = (report['uploaded_by_role'] ?? '').toString().toLowerCase();
+    final docId =
+        (report['uploaded_by_doctor_id'] ?? report['doctor_id'] ?? '')
+            .toString()
+            .trim();
+    return role == 'doctor' || docId.isNotEmpty;
+  }
+
+  void _continueWithCareFlowAi(Map<String, dynamic> report) {
+    final title = (report['title'] ??
+            report['file_name'] ??
+            report['report_type'] ??
+            'Medical Report')
+        .toString();
+    final date = (report['report_date'] ?? '').toString();
+    final summary = (report['plain_summary'] ??
+            report['summary'] ??
+            report['description'] ??
+            '')
+        .toString()
+        .trim();
+    final metrics = report['extracted_metrics'] is List
+        ? List<Map<String, dynamic>>.from(report['extracted_metrics'])
+        : <Map<String, dynamic>>[];
+    final metricStr = metrics
+        .take(6)
+        .map((m) =>
+            '${m['name'] ?? m['test_name']}: ${m['value'] ?? m['result']} ${m['unit'] ?? ''} (${m['status'] ?? m['flag'] ?? 'Normal'})')
+        .join('; ');
+    final prompt = [
+      'Please explain my report "$title"${date.isNotEmpty ? ' ($date)' : ''} in very simple words.',
+      if (summary.isNotEmpty) 'Report summary: $summary',
+      if (metricStr.isNotEmpty) 'Key values: $metricStr',
+    ].join('\n');
+
+    Navigator.pushNamed(
+      context,
+      '/patient/ai-chat',
+      arguments: {
+        'initial_prompt': prompt,
+        'report_context': report,
+      },
+    );
+  }
+
+  Future<void> _editPatientReport(Map<String, dynamic> report) async {
+    final reportId = (report['report_id'] ?? report['id'] ?? '').toString();
+    if (reportId.isEmpty || _isDoctorUploadedReport(report)) return;
+    final titleCtrl = TextEditingController(
+      text: (report['title'] ?? report['file_name'] ?? '').toString(),
+    );
+    final condCtrl = TextEditingController(
+      text: (report['condition_tag'] ?? '').toString(),
+    );
+    final descCtrl = TextEditingController(
+      text: (report['description'] ?? report['plain_summary'] ?? '').toString(),
+    );
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Edit Report Details'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleCtrl,
+              decoration: const InputDecoration(labelText: 'Report Title'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: condCtrl,
+              decoration: const InputDecoration(labelText: 'Condition Tag'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: descCtrl,
+              maxLines: 2,
+              decoration: const InputDecoration(labelText: 'Notes'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+
+    if (ok == true) {
+      try {
+        await _reportRepo.updateReportMetadata(
+          reportId: reportId,
+          title: titleCtrl.text,
+          conditionTag: condCtrl.text,
+          description: descCtrl.text,
+        );
+        await _loadData();
+      } catch (_) {}
+    }
+    titleCtrl.dispose();
+    condCtrl.dispose();
+    descCtrl.dispose();
+  }
+
+  Future<void> _deletePatientReport(Map<String, dynamic> report) async {
+    final reportId = (report['report_id'] ?? report['id'] ?? '').toString();
+    if (reportId.isEmpty || _isDoctorUploadedReport(report)) return;
+    try {
+      await _reportRepo.deleteReport(
+        reportId: reportId,
+        storagePath: report['storage_path']?.toString(),
+      );
+      if (mounted) {
+        setState(() {
+          _reports.removeWhere(
+            (r) => (r['report_id'] ?? r['id'] ?? '').toString() == reportId,
+          );
+        });
+      }
+    } catch (_) {}
+  }
+
   void _showExtractionDialog(Map<String, dynamic> report) {
-    final title = report['report_type'] ?? 'Report Analysis';
-    final date = report['report_date'] ?? '';
-    final summary = report['plain_summary'] ?? 'Report extracted successfully.';
+    final title = (report['title'] ??
+            report['file_name'] ??
+            report['report_type'] ??
+            'Report Summary')
+        .toString();
+    final summary = (report['plain_summary'] ??
+            report['summary'] ??
+            report['description'] ??
+            'Uploaded medical report.')
+        .toString();
+    final date = (report['report_date'] ?? '').toString();
     final metrics = report['extracted_metrics'] is List
         ? List<Map<String, dynamic>>.from(report['extracted_metrics'])
         : <Map<String, dynamic>>[];
     final flagged = report['flagged_findings'] is List
         ? List<String>.from(report['flagged_findings'])
         : <String>[];
+    final steps = report['numbered_steps'] is List
+        ? List<String>.from(report['numbered_steps'].map((e) => e.toString()))
+        : <String>[];
+    final fileUrl =
+        (report['signed_url'] ?? report['file_url'] ?? '').toString();
+    final mime = (report['mime_type'] ?? '').toString().toLowerCase();
+    final isImage = mime.startsWith('image/') ||
+        RegExp(r'\.(png|jpe?g|webp)', caseSensitive: false).hasMatch(fileUrl);
+    final zoomCtrl = TransformationController();
 
-    showModalBottomSheet(
+    showDialog<void>(
       context: context,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) {
-        return DraggableScrollableSheet(
-          initialChildSize: 0.7,
-          minChildSize: 0.4,
-          maxChildSize: 0.92,
-          expand: false,
-          builder: (_, controller) {
-            return Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-              child: ListView(
-                controller: controller,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 40,
-                      height: 4,
-                      decoration: BoxDecoration(
-                        color: Colors.grey.shade300,
-                        borderRadius: BorderRadius.circular(2),
+      builder: (ctx) => Dialog.fullscreen(
+        child: Scaffold(
+          backgroundColor: const Color(0xFFF8FAFC),
+          appBar: AppBar(
+            title: Text(title, overflow: TextOverflow.ellipsis),
+            leading: IconButton(
+              icon: const Icon(Icons.close_rounded),
+              onPressed: () => Navigator.pop(ctx),
+            ),
+            actions: [
+              IconButton(
+                key: const Key('report_zoom_in_btn'),
+                tooltip: 'Zoom In',
+                icon: const Icon(Icons.zoom_in_rounded),
+                onPressed: () {
+                  zoomCtrl.value = zoomCtrl.value.clone()
+                    ..scaleByDouble(1.25, 1.25, 1.0, 1.0);
+                },
+              ),
+              IconButton(
+                key: const Key('report_zoom_out_btn'),
+                tooltip: 'Zoom Out',
+                icon: const Icon(Icons.zoom_out_rounded),
+                onPressed: () {
+                  zoomCtrl.value = zoomCtrl.value.clone()
+                    ..scaleByDouble(0.8, 0.8, 1.0, 1.0);
+                },
+              ),
+              IconButton(
+                key: const Key('report_zoom_reset_btn'),
+                tooltip: 'Reset Zoom',
+                icon: const Icon(Icons.restart_alt_rounded),
+                onPressed: () {
+                  zoomCtrl.value = Matrix4.identity();
+                },
+              ),
+            ],
+          ),
+          body: SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (date.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Text(
+                      'Report Date: $date',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.textSecondary,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFF3E8FF),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: const Icon(
-                          Icons.auto_awesome_rounded,
-                          color: Color(0xFF7C3AED),
-                          size: 20,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              title,
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                            if (date.isNotEmpty)
-                              Text(
-                                'Report Date: $date',
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  color: AppColors.textSecondary,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Plain-Language Summary',
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.primaryBlue,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
+                if (fileUrl.startsWith('http') && isImage)
                   Container(
-                    padding: const EdgeInsets.all(12),
+                    height: 260,
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 14),
                     decoration: BoxDecoration(
-                      color: const Color(0xFFF8FAFC),
+                      color: Colors.black87,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InteractiveViewer(
+                      key: const Key('report_interactive_viewer'),
+                      transformationController: zoomCtrl,
+                      minScale: 0.7,
+                      maxScale: 4.5,
+                      child: Image.network(
+                        fileUrl,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, _, _) => const Center(
+                          child: Icon(Icons.broken_image_outlined,
+                              color: Colors.white54, size: 42),
+                        ),
+                      ),
+                    ),
+                  ),
+                const Text(
+                  'Simple Summary',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.primaryBlue,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                InteractiveViewer(
+                  minScale: 0.9,
+                  maxScale: 3.0,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(color: AppColors.border),
                     ),
                     child: Text(
                       summary,
-                      style: const TextStyle(fontSize: 13.5, height: 1.4),
+                      style: const TextStyle(fontSize: 13.5, height: 1.45),
                     ),
                   ),
-                  if (flagged.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Flagged Values to Discuss',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.error,
-                      ),
+                ),
+                if (flagged.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Values That Need Attention',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.error,
                     ),
-                    const SizedBox(height: 6),
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFFFF0F2),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: AppColors.error.withValues(alpha: 0.2),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: flagged
-                            .map(
-                              (f) => Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
-                                child: Row(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    const Text('• ',
-                                        style: TextStyle(
-                                            color: AppColors.error,
-                                            fontWeight: FontWeight.bold)),
-                                    Expanded(
-                                      child: Text(
-                                        f,
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          color: AppColors.textPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            )
-                            .toList(),
-                      ),
+                  ),
+                  const SizedBox(height: 6),
+                  ...flagged.map(
+                    (f) => Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text('• $f', style: const TextStyle(fontSize: 13)),
                     ),
-                  ],
-                  if (metrics.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Extracted Test Metrics',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    ...metrics.map((m) {
-                      final status = (m['status'] ?? 'Normal').toString();
-                      final isAbnormal =
-                          status == 'High' || status == 'Low';
-
-                      return Container(
-                        margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 9,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: isAbnormal
-                                ? Colors.orange.withValues(alpha: 0.5)
-                                : AppColors.border,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                m['name']?.toString() ?? 'Test',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              '${m['value'] ?? ''} ${m['unit'] ?? ''}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13,
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            _statusChip(status),
-                          ],
-                        ),
-                      );
-                    }),
-                  ],
-                  if ((report['signed_url'] ?? '').toString().startsWith('http')) ...[
-                    const SizedBox(height: 18),
-                    SizedBox(
-                      width: double.infinity,
-                      child: ElevatedButton.icon(
-                        onPressed: () {
-                          Navigator.pop(ctx);
-                          Navigator.pushNamed(
-                            context,
-                            '/shared/pdf',
-                            arguments: {
-                              'url': report['signed_url'],
-                              'title': report['file_name'] ?? title,
-                              'summary': summary,
-                              'mime_type': report['mime_type'],
-                            },
-                          );
-                        },
-                        icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                        label: const Text('View Original File'),
-                      ),
-                    ),
-                  ],
+                  ),
                 ],
-              ),
-            );
-          },
-        );
-      },
+                if (metrics.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Structured Test Values',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ...metrics.map((m) {
+                    final status =
+                        (m['status'] ?? m['flag'] ?? 'Normal').toString();
+                    final range =
+                        (m['reference_range'] ?? m['normal_range'] ?? '')
+                            .toString();
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  (m['name'] ?? m['test_name'] ?? 'Test')
+                                      .toString(),
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 13),
+                                ),
+                                if (range.isNotEmpty)
+                                  Text(
+                                    'Normal: $range',
+                                    style: const TextStyle(
+                                        fontSize: 11,
+                                        color: AppColors.textSecondary),
+                                  ),
+                              ],
+                            ),
+                          ),
+                          Text(
+                            '${m['value'] ?? m['result'] ?? ''} ${m['unit'] ?? ''}',
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w800, fontSize: 13),
+                          ),
+                          const SizedBox(width: 8),
+                          _statusChip(status),
+                        ],
+                      ),
+                    );
+                  }),
+                ],
+                if (steps.isNotEmpty) ...[
+                  const SizedBox(height: 14),
+                  const Text(
+                    'Simple Next Steps',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.primaryGreen,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  ...steps.asMap().entries.map(
+                        (e) => Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: Text('${e.key + 1}. ${e.value}',
+                              style: const TextStyle(fontSize: 13)),
+                        ),
+                      ),
+                ],
+                const SizedBox(height: 18),
+                SizedBox(
+                  width: double.infinity,
+                  child: ElevatedButton.icon(
+                    key: const Key('viewer_continue_with_careflow_ai_btn'),
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _continueWithCareFlowAi(report);
+                    },
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 18),
+                    label: const Text('Continue with CareFlow AI'),
+                  ),
+                ),
+                if (fileUrl.startsWith('http') && !isImage) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        Navigator.pushNamed(
+                          context,
+                          '/shared/pdf',
+                          arguments: {
+                            'url': fileUrl,
+                            'title': report['file_name'] ?? title,
+                            'summary': summary,
+                            'mime_type': report['mime_type'],
+                          },
+                        );
+                      },
+                      icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                      label: const Text('Open PDF Document'),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -545,7 +670,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Health History & Reports'),
+        title: const Text('Reports'),
         actions: [
           IconButton(
             tooltip: 'Filter by Date',
@@ -567,40 +692,6 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
             onPressed: _loadData,
           ),
         ],
-        bottom: TabBar(
-          controller: _tabController,
-          labelColor: AppColors.primaryBlue,
-          unselectedLabelColor: AppColors.textSecondary,
-          indicatorColor: AppColors.primaryBlue,
-          tabs: [
-            Tab(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.timeline_rounded, size: 17),
-                    const SizedBox(width: 6),
-                    Text('Reports (${_filteredReports.length})'),
-                  ],
-                ),
-              ),
-            ),
-            Tab(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.medical_information_outlined, size: 17),
-                    const SizedBox(width: 6),
-                    Text('Date History (${_filteredEncounters.length})'),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
       ),
       body: Stack(
         children: [
@@ -652,13 +743,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               Expanded(
                 child: _loading
                     ? const Center(child: CircularProgressIndicator())
-                    : TabBarView(
-                        controller: _tabController,
-                        children: [
-                          _buildReportTimelineTab(),
-                          _buildEncountersTab(),
-                        ],
-                      ),
+                    : _buildReportTimelineTab(),
               ),
             ],
           ),
@@ -800,10 +885,19 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
   }
 
   Widget _buildReportTimelineCard(Map<String, dynamic> report) {
-    final type = report['report_type'] ?? 'Medical Report';
-    final date = report['report_date'] ?? '';
-    final fileName = report['file_name'] ?? 'Report';
-    final summary = report['plain_summary'] ?? '';
+    final reportId = (report['report_id'] ?? report['id'] ?? '').toString();
+    final type =
+        (report['title'] ?? report['report_type'] ?? 'Medical Report')
+            .toString();
+    final date = (report['report_date'] ?? '').toString();
+    final fileName = (report['file_name'] ?? 'Report').toString();
+    final summary =
+        (report['plain_summary'] ?? report['description'] ?? '').toString();
+    final isDoctorUpload = _isDoctorUploadedReport(report);
+    final doctorNameRaw = (report['doctor_name'] ?? '').toString().trim();
+    final doctorBadgeLabel = doctorNameRaw.isNotEmpty
+        ? 'Uploaded by ${doctorNameRaw.toLowerCase().startsWith('dr.') ? doctorNameRaw : 'Dr. $doctorNameRaw'}'
+        : 'Uploaded by Doctor';
     final flagged = report['flagged_findings'] is List
         ? List<String>.from(report['flagged_findings'])
         : <String>[];
@@ -861,9 +955,50 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
                     ),
                   ),
                   const Icon(
-                    Icons.chevron_right_rounded,
-                    color: AppColors.textSecondary,
+                    Icons.zoom_in_rounded,
+                    color: AppColors.primaryBlue,
                   ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  if (isDoctorUpload)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: AppColors.lightBlue,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        doctorBadgeLabel,
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.primaryBlue,
+                        ),
+                      ),
+                    )
+                  else
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: AppColors.lightGreen,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Text(
+                        'Uploaded by You',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.primaryGreen,
+                        ),
+                      ),
+                    ),
                 ],
               ),
               if (summary.isNotEmpty) ...[
@@ -878,7 +1013,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
               if (flagged.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   decoration: BoxDecoration(
                     color: const Color(0xFFFFF0F2),
                     borderRadius: BorderRadius.circular(8),
@@ -910,11 +1046,44 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
                   spacing: 6,
                   runSpacing: 4,
                   children: metrics.take(3).map((m) {
-                    final status = (m['status'] ?? 'Normal').toString();
-                    return _statusChip('${m['name']}: ${m['value']} ($status)');
+                    final status =
+                        (m['status'] ?? m['flag'] ?? 'Normal').toString();
+                    return _statusChip(
+                        '${m['name'] ?? m['test_name']}: ${m['value'] ?? m['result']} ($status)');
                   }).toList(),
                 ),
               ],
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  OutlinedButton.icon(
+                    key: Key('continue_with_careflow_ai_$reportId'),
+                    onPressed: () => _continueWithCareFlowAi(report),
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 15),
+                    label: const Text('Continue with CareFlow AI',
+                        style: TextStyle(fontSize: 12)),
+                  ),
+                  if (!isDoctorUpload) ...[
+                    TextButton.icon(
+                      key: Key('edit_patient_report_$reportId'),
+                      onPressed: () => _editPatientReport(report),
+                      icon: const Icon(Icons.edit_outlined, size: 15),
+                      label: const Text('Edit', style: TextStyle(fontSize: 12)),
+                    ),
+                    TextButton.icon(
+                      key: Key('delete_patient_report_$reportId'),
+                      onPressed: () => _deletePatientReport(report),
+                      icon: const Icon(Icons.delete_outline_rounded,
+                          size: 15, color: AppColors.error),
+                      label: const Text('Delete',
+                          style:
+                              TextStyle(fontSize: 12, color: AppColors.error)),
+                    ),
+                  ],
+                ],
+              ),
             ],
           ),
         ),
@@ -922,78 +1091,4 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen>
     );
   }
 
-  Widget _buildEncountersTab() {
-    final visibleTimeline = _filteredEncounters;
-    if (visibleTimeline.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.folder_open_outlined, size: 56, color: Colors.grey),
-              SizedBox(height: 16),
-              Text(
-                'No Matching Timeline Entries',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              SizedBox(height: 8),
-              Text(
-                'Consultations, clinical notes, and AI health check-ins will appear here in chronological order.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.grey),
-              ),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
-      itemCount: visibleTimeline.length,
-      itemBuilder: (context, index) {
-        final item = visibleTimeline[index];
-        final date = (item['date'] ??
-                item['created_at']?.toString().split('T').first ??
-                '')
-            .toString();
-        final title = (item['title'] ?? item['diagnosis'] ?? 'Clinical Event')
-            .toString();
-        final source = (item['source'] ?? 'Record').toString();
-        final doctorName = (item['doctor_name'] ?? '').toString().trim();
-        final followUpDate = (item['follow_up_date'] ?? '').toString().trim();
-        final subParts = [
-          if (date.isNotEmpty) date,
-          source,
-          if (doctorName.isNotEmpty)
-            doctorName.toLowerCase().startsWith('dr.')
-                ? doctorName
-                : 'Dr. $doctorName',
-          if (followUpDate.isNotEmpty) 'Follow-up: $followUpDate',
-        ];
-
-        return Card(
-          margin: const EdgeInsets.only(bottom: 10),
-          child: ListTile(
-            leading: CircleAvatar(
-              child: Icon(
-                source.contains('Consultation')
-                    ? Icons.medical_services_outlined
-                    : Icons.timeline_rounded,
-              ),
-            ),
-            title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text(subParts.join(' • ')),
-            trailing: const Icon(Icons.chevron_right_rounded),
-            onTap: () => Navigator.pushNamed(
-              context,
-              '/patient/records/detail',
-              arguments: item,
-            ),
-          ),
-        );
-      },
-    );
-  }
 }

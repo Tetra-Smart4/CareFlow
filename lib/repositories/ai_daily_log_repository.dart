@@ -939,7 +939,7 @@ class AiDailyLogRepository {
       final res = await client
           .from('clinics')
           .select(
-            'id, name, address, city, state, pincode, phone, clinic_type, latitude, longitude, rating, status, is_approved',
+            'id, name, address, city, state, pincode, phone, contact_number, clinic_type, latitude, longitude, rating, status, is_approved',
           )
           .or('status.eq.approved,is_approved.eq.true')
           .limit(limit);
@@ -947,7 +947,61 @@ class AiDailyLogRepository {
         final st = (c['status'] ?? '').toString().toLowerCase();
         if (st == 'rejected' || st == 'suspended') return false;
         return st == 'approved' || c['is_approved'] == true;
+      }).map((c) {
+        final bestPhone =
+            (c['contact_number'] ?? c['phone'] ?? '').toString().trim();
+        return {
+          ...c,
+          if (bestPhone.isNotEmpty) 'phone': bestPhone,
+        };
       }).toList();
+
+      // Attach primary doctor contact info per clinic (best-effort)
+      final clinicIds =
+          list.map((c) => (c['id'] ?? '').toString()).where((id) => id.isNotEmpty).toList();
+      if (clinicIds.isNotEmpty) {
+        try {
+          final links = await client
+              .from('clinic_doctors')
+              .select('clinic_id, doctor_id')
+              .inFilter('clinic_id', clinicIds);
+          final linkRows = List<Map<String, dynamic>>.from(links);
+          final docIds = linkRows
+              .map((l) => (l['doctor_id'] ?? '').toString())
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList();
+          if (docIds.isNotEmpty) {
+            final profs = await client
+                .from('profiles')
+                .select('id, full_name, phone')
+                .inFilter('id', docIds);
+            final profMap = <String, Map<String, dynamic>>{
+              for (final p in List<Map<String, dynamic>>.from(profs))
+                p['id'].toString(): p,
+            };
+            final docByClinic = <String, Map<String, dynamic>>{};
+            for (final l in linkRows) {
+              final cid = (l['clinic_id'] ?? '').toString();
+              final did = (l['doctor_id'] ?? '').toString();
+              if (!docByClinic.containsKey(cid) && profMap.containsKey(did)) {
+                docByClinic[cid] = profMap[did]!;
+              }
+            }
+            for (var i = 0; i < list.length; i++) {
+              final cid = (list[i]['id'] ?? '').toString();
+              final doc = docByClinic[cid];
+              if (doc != null) {
+                list[i] = {
+                  ...list[i],
+                  'doctor_name': (doc['full_name'] ?? '').toString().trim(),
+                  'doctor_phone': (doc['phone'] ?? '').toString().trim(),
+                };
+              }
+            }
+          }
+        } catch (_) {}
+      }
       if (specialtyHint != null && specialtyHint.trim().isNotEmpty) {
         final hint = specialtyHint.trim().toLowerCase();
         list.sort((a, b) {

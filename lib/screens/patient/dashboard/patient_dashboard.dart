@@ -1,16 +1,29 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../repositories/emergency_repository.dart';
+import '../../../repositories/prescription_repository.dart';
 import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/profile_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class PatientDashboard extends StatefulWidget {
-  const PatientDashboard({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialUpcomingVisitsForTesting;
+  final List<Map<String, dynamic>>? initialPastHistoryForTesting;
+  final List<Map<String, dynamic>>? initialMedicationsForTesting;
+
+  const PatientDashboard({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialUpcomingVisitsForTesting,
+    this.initialPastHistoryForTesting,
+    this.initialMedicationsForTesting,
+  });
 
   @override
   State<PatientDashboard> createState() => _PatientDashboardState();
@@ -36,15 +49,38 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
   String _patientName = 'Patient';
   Map<String, dynamic>? _upcomingAppointment;
+  List<Map<String, dynamic>> _upcomingAppointments = [];
+  List<Map<String, dynamic>> _pastVisits = [];
   List<Map<String, dynamic>> _activeMedications = [];
-  Map<String, dynamic>? _latestVitals;
   List<Map<String, dynamic>> _emergencyContacts = [];
   List<Map<String, dynamic>> _earlyRiskAlerts = [];
 
   @override
   void initState() {
     super.initState();
-    _loadPatient();
+    if (widget.initialUpcomingVisitsForTesting != null) {
+      _upcomingAppointments = List<Map<String, dynamic>>.from(
+        widget.initialUpcomingVisitsForTesting!,
+      );
+      if (_upcomingAppointments.isNotEmpty) {
+        _upcomingAppointment = _upcomingAppointments.first;
+      }
+    }
+    if (widget.initialPastHistoryForTesting != null) {
+      _pastVisits = List<Map<String, dynamic>>.from(
+        widget.initialPastHistoryForTesting!,
+      );
+    }
+    if (widget.initialMedicationsForTesting != null) {
+      _activeMedications = List<Map<String, dynamic>>.from(
+        widget.initialMedicationsForTesting!,
+      );
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _loadPatient();
+    }
   }
 
   @override
@@ -66,8 +102,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
       if (client != null && user != null) {
         _upcomingAppointment = null;
+        _upcomingAppointments = [];
+        _pastVisits = [];
         _activeMedications = [];
-        _latestVitals = null;
         _emergencyContacts = [];
 
         final profile = await _profileService.getCurrentProfile();
@@ -89,53 +126,207 @@ class _PatientDashboardState extends State<PatientDashboard> {
           }
         }
 
-        // Live appointment status
+        // Live upcoming & past clinic visits
         try {
           final appts = await client
               .from('careflow_appointments')
               .select()
               .eq('patient_id', user.id)
-              .inFilter('status', ['confirmed', 'scheduled', 'checked_in', 'called'])
-              .order('appointment_date', ascending: true)
-              .limit(1);
-          if (appts.isNotEmpty) {
-            _upcomingAppointment = appts.first;
-          }
-        } catch (_) {}
+              .order('appointment_date', ascending: false)
+              .limit(20);
+          final apptRows = List<Map<String, dynamic>>.from(appts);
 
-        // Live medications (scheduled doses first, fallback to active prescriptions)
-        try {
-          final doses = await client
-              .from('careflow_scheduled_doses')
-              .select()
-              .eq('patient_id', user.id)
-              .inFilter('status', ['pending', 'scheduled'])
-              .order('scheduled_time', ascending: true)
-              .limit(3);
-          if (doses.isNotEmpty) {
-            _activeMedications = List<Map<String, dynamic>>.from(doses);
-          } else {
-            final prescriptions = await client
-                .from('careflow_prescriptions')
-                .select()
-                .eq('patient_id', user.id)
-                .order('created_at', ascending: false)
-                .limit(3);
-            _activeMedications = List<Map<String, dynamic>>.from(prescriptions);
-          }
-        } catch (_) {}
+          final docIds = apptRows
+              .map((a) => (a['doctor_id'] ?? '').toString())
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList();
+          final clinicIds = apptRows
+              .map((a) => (a['clinic_id'] ?? '').toString())
+              .where((id) => id.isNotEmpty)
+              .toSet()
+              .toList();
 
-        // Live latest vitals
-        try {
-          final vitals = await client
-              .from('careflow_consultation_vitals')
+          final docNames = <String, String>{};
+          final docSpecs = <String, String>{};
+          if (docIds.isNotEmpty) {
+            try {
+              final profs = await client
+                  .from('profiles')
+                  .select('id, full_name')
+                  .inFilter('id', docIds);
+              for (final p in List<Map<String, dynamic>>.from(profs)) {
+                docNames[p['id'].toString()] =
+                    (p['full_name'] ?? '').toString().trim();
+              }
+            } catch (_) {}
+            try {
+              final docs = await client
+                  .from('doctors')
+                  .select('id, specialization')
+                  .inFilter('id', docIds);
+              for (final d in List<Map<String, dynamic>>.from(docs)) {
+                docSpecs[d['id'].toString()] =
+                    (d['specialization'] ?? '').toString().trim();
+              }
+            } catch (_) {}
+          }
+
+          final clinicNames = <String, String>{};
+          final clinicPhones = <String, String>{};
+          if (clinicIds.isNotEmpty) {
+            try {
+              final clins = await client
+                  .from('clinics')
+                  .select('id, name, phone, contact_number')
+                  .inFilter('id', clinicIds);
+              for (final c in List<Map<String, dynamic>>.from(clins)) {
+                final cid = c['id'].toString();
+                clinicNames[cid] = (c['name'] ?? '').toString().trim();
+                clinicPhones[cid] =
+                    (c['contact_number'] ?? c['phone'] ?? '').toString().trim();
+              }
+            } catch (_) {}
+          }
+
+          final enriched = apptRows.map((a) {
+            final did = (a['doctor_id'] ?? '').toString();
+            final cid = (a['clinic_id'] ?? '').toString();
+            return {
+              ...a,
+              if ((a['doctor_name'] ?? '').toString().trim().isEmpty &&
+                  (docNames[did] ?? '').isNotEmpty)
+                'doctor_name': docNames[did],
+              if ((a['specialty'] ?? '').toString().trim().isEmpty &&
+                  (docSpecs[did] ?? '').isNotEmpty)
+                'specialty': docSpecs[did],
+              if ((a['clinic_name'] ?? '').toString().trim().isEmpty &&
+                  (clinicNames[cid] ?? '').isNotEmpty)
+                'clinic_name': clinicNames[cid],
+              if ((a['clinic_phone'] ?? '').toString().trim().isEmpty &&
+                  (clinicPhones[cid] ?? '').isNotEmpty)
+                'clinic_phone': clinicPhones[cid],
+            };
+          }).toList();
+
+          final upcoming = enriched.where((a) {
+            final s = (a['status'] ?? '').toString().toLowerCase();
+            return s == 'confirmed' ||
+                s == 'scheduled' ||
+                s == 'checked_in' ||
+                s == 'called' ||
+                s == 'in_consultation';
+          }).toList()
+            ..sort((a, b) => (a['appointment_date'] ?? '')
+                .toString()
+                .compareTo((b['appointment_date'] ?? '').toString()));
+          _upcomingAppointments = upcoming;
+          if (upcoming.isNotEmpty) {
+            _upcomingAppointment = upcoming.first;
+          }
+
+          final pastAppts = enriched.where((a) {
+            final s = (a['status'] ?? '').toString().toLowerCase();
+            return s == 'completed' || s == 'visited';
+          }).toList();
+
+          final consultations = await client
+              .from('careflow_consultations')
               .select()
               .eq('patient_id', user.id)
               .order('created_at', ascending: false)
-              .limit(1);
-          if (vitals.isNotEmpty) {
-            _latestVitals = vitals.first;
+              .limit(10);
+          final pastList = <Map<String, dynamic>>[];
+          final seenApptIds = <String>{};
+          for (final c in List<Map<String, dynamic>>.from(consultations)) {
+            final aid = (c['appointment_id'] ?? '').toString();
+            if (aid.isNotEmpty) seenApptIds.add(aid);
+            final did = (c['doctor_id'] ?? '').toString();
+            final cid = (c['clinic_id'] ?? '').toString();
+            pastList.add({
+              ...c,
+              'doctor_name':
+                  (c['doctor_name'] ?? docNames[did] ?? 'CareFlow Doctor')
+                      .toString(),
+              'clinic_name':
+                  (c['clinic_name'] ?? clinicNames[cid] ?? 'CareFlow Clinic')
+                      .toString(),
+              'condition': (c['diagnosis'] ??
+                      c['chief_complaint'] ??
+                      'Consultation')
+                  .toString(),
+              'visit_date': (c['consultation_date'] ?? c['created_at'] ?? '')
+                  .toString(),
+            });
           }
+          for (final a in pastAppts) {
+            final aid = (a['id'] ?? '').toString();
+            if (seenApptIds.contains(aid)) continue;
+            pastList.add({
+              ...a,
+              'condition':
+                  (a['reason'] ?? a['notes'] ?? 'Clinic Visit').toString(),
+              'visit_date':
+                  '${a['appointment_date'] ?? ''} ${a['time_slot'] ?? ''}'
+                      .trim(),
+            });
+          }
+          _pastVisits = pastList;
+        } catch (_) {}
+
+        // Live medications: load 100% of doctor prescriptions first, then merge pending doses
+        try {
+          final prescriptions = await PrescriptionRepository().list(
+            patientId: user.id,
+          );
+          final expanded = <Map<String, dynamic>>[];
+          final seenMedKeys = <String>{};
+          for (final rx in prescriptions) {
+            final meds = rx['medicines'];
+            if (meds is List && meds.isNotEmpty) {
+              for (final m in meds) {
+                if (m is Map) {
+                  final medMap = Map<String, dynamic>.from(m);
+                  final name =
+                      (medMap['medicine_name'] ?? medMap['name'] ?? '')
+                          .toString()
+                          .trim();
+                  if (name.isEmpty) continue;
+                  seenMedKeys.add(name.toLowerCase());
+                  expanded.add({
+                    ...rx,
+                    ...medMap,
+                    'medicine_name': name,
+                  });
+                }
+              }
+            } else {
+              final name =
+                  (rx['medicine_name'] ?? rx['name'] ?? '').toString().trim();
+              if (name.isNotEmpty) seenMedKeys.add(name.toLowerCase());
+              expanded.add(rx);
+            }
+          }
+
+          try {
+            final doses = await client
+                .from('careflow_scheduled_doses')
+                .select()
+                .eq('patient_id', user.id)
+                .inFilter('status', ['pending', 'scheduled'])
+                .order('scheduled_time', ascending: true)
+                .limit(10);
+            for (final d in List<Map<String, dynamic>>.from(doses)) {
+              final name =
+                  (d['medicine_name'] ?? '').toString().trim().toLowerCase();
+              if (name.isNotEmpty && !seenMedKeys.contains(name)) {
+                seenMedKeys.add(name);
+                expanded.add(d);
+              }
+            }
+          } catch (_) {}
+
+          _activeMedications = expanded;
         } catch (_) {}
 
         // Live emergency contacts
@@ -279,9 +470,11 @@ class _PatientDashboardState extends State<PatientDashboard> {
                           ],
                           _buildQuickActionsSection(),
                           const SizedBox(height: 16),
-                          _buildCareStatusAndHealthCard(),
+                          _buildUpcomingClinicVisitsCard(),
                           const SizedBox(height: 16),
                           _buildMedicationCard(),
+                          const SizedBox(height: 16),
+                          _buildPastHistoryCard(),
                           const SizedBox(height: 16),
                           _buildEmergencyContactsCard(),
                           const SizedBox(height: 12),
@@ -745,12 +938,12 @@ class _PatientDashboardState extends State<PatientDashboard> {
     );
   }
 
-  Widget _buildCareStatusAndHealthCard() {
+  Widget _buildUpcomingClinicVisitsCard() {
     return _sectionCard(
-      title: 'Current Care Status & Health Overview',
-      icon: Icons.monitor_heart_outlined,
+      title: 'Upcoming Clinic Visits',
+      icon: Icons.event_available_rounded,
       trailing: TextButton(
-        onPressed: () => _open('/patient/health/metrics'),
+        onPressed: () => _open('/patient/appointments'),
         child: const Text(
           'View all',
           style: TextStyle(
@@ -760,291 +953,473 @@ class _PatientDashboardState extends State<PatientDashboard> {
           ),
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: const Color(0xFFF3F8FF),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: AppColors.primaryBlue.withValues(alpha: 0.14),
+      child: _upcomingAppointments.isEmpty
+          ? Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF3F8FF),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: AppColors.primaryBlue.withValues(alpha: 0.14),
+                ),
               ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Icon(
-                      Icons.event_available_rounded,
-                      color: AppColors.primaryBlue,
-                      size: 18,
+              child: const Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'No upcoming clinic visit',
+                    style: TextStyle(
+                      color: AppColors.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _upcomingAppointment != null
-                            ? (_upcomingAppointment!['doctor_name'] ??
-                                    _upcomingAppointment!['doctor']?['full_name'] ??
-                                    'Upcoming Doctor Visit')
-                                .toString()
-                            : 'No upcoming clinic visit',
-                        style: const TextStyle(
-                          color: AppColors.textPrimary,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    _statusPill(
-                      label: _upcomingAppointment != null
-                          ? (_upcomingAppointment!['status'] ?? 'Scheduled')
-                              .toString()
-                              .toUpperCase()
-                          : 'CLEAR',
-                      color: _upcomingAppointment != null
-                          ? AppColors.primaryBlue
-                          : AppColors.primaryGreen,
-                      background: AppColors.white,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _upcomingAppointment != null
-                      ? '${_upcomingAppointment!['appointment_date'] ?? ''} • ${_upcomingAppointment!['appointment_time'] ?? ''}${_upcomingAppointment!['token_number'] != null ? ' • Token #${_upcomingAppointment!['token_number']}' : ''}'
-                      : 'Book a clinic visit anytime or ask CareFlow AI for everyday guidance.',
-                  style: const TextStyle(
-                    color: AppColors.textSecondary,
-                    fontSize: 12,
                   ),
-                ),
-                if (_upcomingAppointment != null) ...[
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: () => _open(
-                            '/patient/appointments/detail',
-                            arguments: _upcomingAppointment,
-                          ),
-                          icon: const Icon(Icons.qr_code_rounded, size: 16),
-                          label: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text('Ticket & QR', style: TextStyle(fontSize: 12)),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () => _open('/patient/queue/live'),
-                          child: const FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Text('Live Queue', style: TextStyle(fontSize: 12)),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      key: const Key('smart_reschedule_btn'),
-                      onPressed: _handleOneTapReschedule,
-                      icon: const Icon(Icons.event_repeat_rounded, size: 16),
-                      label: const Text(
-                        'Reschedule / Free Slot',
-                        style: TextStyle(fontSize: 12),
-                      ),
+                  SizedBox(height: 4),
+                  Text(
+                    'Book a nearby clinic visit anytime or ask CareFlow AI for simple guidance.',
+                    style: TextStyle(
+                      color: AppColors.textSecondary,
+                      fontSize: 12,
                     ),
                   ),
                 ],
-              ],
+              ),
+            )
+          : Column(
+              children: _upcomingAppointments.take(3).map((appt) {
+                final docName = (appt['doctor_name'] ??
+                        appt['doctor']?['full_name'] ??
+                        'CareFlow Doctor')
+                    .toString();
+                final specialty =
+                    (appt['specialty'] ?? appt['specialization'] ?? 'Specialist')
+                        .toString();
+                final clinicName =
+                    (appt['clinic_name'] ?? 'CareFlow Clinic').toString();
+                final clinicPhone =
+                    (appt['clinic_phone'] ?? appt['phone'] ?? '')
+                        .toString()
+                        .trim();
+                final dateStr = (appt['appointment_date'] ?? '').toString();
+                final timeStr =
+                    (appt['time_slot'] ?? appt['appointment_time'] ?? '')
+                        .toString();
+                final statusStr =
+                    (appt['status'] ?? 'Scheduled').toString().toUpperCase();
+
+                return Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF3F8FF),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: AppColors.primaryBlue.withValues(alpha: 0.14),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.local_hospital_outlined,
+                            color: AppColors.primaryBlue,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              docName.toLowerCase().startsWith('dr.')
+                                  ? docName
+                                  : 'Dr. $docName',
+                              style: const TextStyle(
+                                color: AppColors.textPrimary,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          _statusPill(
+                            label: statusStr,
+                            color: AppColors.primaryBlue,
+                            background: AppColors.white,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '$specialty • $clinicName',
+                        style: const TextStyle(
+                          color: AppColors.textSecondary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '$dateStr${timeStr.isNotEmpty ? ' • $timeStr' : ''}${appt['token_number'] != null ? ' • Token #${appt['token_number']}' : ''}',
+                        style: const TextStyle(
+                          color: AppColors.textPrimary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      if (clinicPhone.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        InkWell(
+                          onTap: () =>
+                              launchUrl(Uri.parse('tel:$clinicPhone')),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.call_rounded,
+                                size: 14,
+                                color: AppColors.primaryGreen,
+                              ),
+                              const SizedBox(width: 5),
+                              Flexible(
+                                child: Text(
+                                  'Hospital Contact: $clinicPhone',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppColors.primaryGreen,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: () => _open(
+                                '/patient/appointments/detail',
+                                arguments: appt,
+                              ),
+                              icon: const Icon(Icons.qr_code_rounded, size: 16),
+                              label: const FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('Ticket & QR',
+                                    style: TextStyle(fontSize: 12)),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: () => _open('/patient/queue/live'),
+                              child: const FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text('Live Queue',
+                                    style: TextStyle(fontSize: 12)),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (appt['id'] == _upcomingAppointment?['id']) ...[
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            key: const Key('smart_reschedule_btn'),
+                            onPressed: _handleOneTapReschedule,
+                            icon: const Icon(Icons.event_repeat_rounded,
+                                size: 16),
+                            label: const Text(
+                              'Reschedule / Free Slot',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+    );
+  }
+
+  Widget _buildPastHistoryCard() {
+    return _sectionCard(
+      title: 'Past History',
+      icon: Icons.history_rounded,
+      trailing: TextButton(
+        onPressed: () => _open('/patient/records'),
+        child: const Text(
+          'Records',
+          style: TextStyle(
+            color: AppColors.primaryBlue,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+      child: _pastVisits.isEmpty
+          ? Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Text(
+                'Past doctor visits, diagnoses, and linked prescriptions will appear here.',
+                style: TextStyle(
+                  color: AppColors.textSecondary,
+                  fontSize: 12,
+                ),
+              ),
+            )
+          : Column(
+              children: _pastVisits.take(5).map((visit) {
+                final docRaw = (visit['doctor_name'] ?? 'Doctor').toString();
+                final docLabel = docRaw.toLowerCase().startsWith('dr.')
+                    ? docRaw
+                    : 'Dr. $docRaw';
+                final rawDate = (visit['visit_date'] ??
+                        visit['consultation_date'] ??
+                        visit['created_at'] ??
+                        '')
+                    .toString();
+                final parsed = DateTime.tryParse(rawDate);
+                String dateFormatted;
+                if (parsed != null) {
+                  const months = [
+                    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+                  ];
+                  final local = parsed.toLocal();
+                  final hour12 = local.hour % 12 == 0 ? 12 : local.hour % 12;
+                  final min = local.minute.toString().padLeft(2, '0');
+                  final amPm = local.hour >= 12 ? 'PM' : 'AM';
+                  dateFormatted =
+                      '${local.day} ${months[local.month - 1]} ${local.year}, $hour12:$min $amPm';
+                } else {
+                  dateFormatted = rawDate.isNotEmpty ? rawDate : 'Previous Visit';
+                }
+                final condition = (visit['condition'] ??
+                        visit['diagnosis'] ??
+                        visit['chief_complaint'] ??
+                        'Consultation')
+                    .toString();
+                final clinic =
+                    (visit['clinic_name'] ?? 'CareFlow Clinic').toString();
+
+                return Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppColors.background,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: InkWell(
+                    onTap: () => _open('/patient/prescriptions'),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '$docLabel — $dateFormatted ($condition)',
+                          style: const TextStyle(
+                            color: AppColors.textPrimary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '$clinic • Tap to view prescriptions & reports',
+                          style: const TextStyle(
+                            color: AppColors.textSecondary,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+    );
+  }
+
+
+
+  void _openMedicationZoomViewer(Map<String, dynamic> med) {
+    final name =
+        (med['medicine_name'] ?? med['name'] ?? 'Prescribed Medicine')
+            .toString();
+    final dosage = (med['dosage'] ?? med['strength'] ?? '').toString().trim();
+    final frequency =
+        (med['frequency'] ?? med['schedule'] ?? 'Morning • Night')
+            .toString()
+            .trim();
+    final mealTiming =
+        (med['meal_timing'] ?? med['timing'] ?? 'After Food').toString().trim();
+    final duration = (med['duration'] ?? '5 days').toString().trim();
+    final doctor = (med['doctor_name'] ?? 'CareFlow Doctor').toString().trim();
+    final dateStr =
+        (med['start_date'] ?? med['created_at'] ?? '').toString().split('T').first;
+    final instructions =
+        (med['instructions'] ?? med['notes'] ?? 'Take on time with clean water.')
+            .toString()
+            .trim();
+
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog.fullscreen(
+        child: Scaffold(
+          backgroundColor: AppColors.background,
+          appBar: AppBar(
+            title: Text(name),
+            leading: IconButton(
+              icon: const Icon(Icons.close_rounded),
+              onPressed: () => Navigator.pop(ctx),
             ),
           ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              _healthMetric(
-                icon: Icons.favorite_outline_rounded,
-                label: 'Heart Rate',
-                value: _latestVitals != null
-                    ? (_latestVitals!['pulse_rate']?.toString() ??
-                        _latestVitals!['heart_rate']?.toString() ??
-                        '--')
-                    : '--',
-                unit: 'bpm',
-                color: AppColors.error,
-                background: const Color(0xFFFFEFF1),
+          body: InteractiveViewer(
+            minScale: 0.8,
+            maxScale: 4.0,
+            child: Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(20),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 560),
+                  child: Card(
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(18),
+                      side: const BorderSide(color: AppColors.border),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const CircleAvatar(
+                                backgroundColor: AppColors.lightGreen,
+                                child: Icon(
+                                  Icons.medication_rounded,
+                                  color: AppColors.primaryGreen,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      dosage.isNotEmpty ? '$name • $dosage' : name,
+                                      style: const TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    Text(
+                                      'Pinch or scroll to zoom • Prescribed by ${doctor.toLowerCase().startsWith('dr.') ? doctor : 'Dr. $doctor'}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const Divider(height: 24),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              _medBadge(Icons.schedule_rounded, frequency,
+                                  AppColors.lightBlue, AppColors.primaryBlue),
+                              _medBadge(Icons.restaurant_rounded, mealTiming,
+                                  AppColors.lightGreen, AppColors.primaryGreen),
+                              _medBadge(Icons.calendar_today_rounded, duration,
+                                  const Color(0xFFFFF7E6), const Color(0xFFB45309)),
+                            ],
+                          ),
+                          const SizedBox(height: 16),
+                          const Text(
+                            'Simple Instructions',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            instructions,
+                            style: const TextStyle(fontSize: 14, height: 1.45),
+                          ),
+                          if (dateStr.isNotEmpty) ...[
+                            const SizedBox(height: 14),
+                            Text(
+                              'Issued on: $dateStr',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
-              const SizedBox(width: 8),
-              _healthMetric(
-                icon: Icons.water_drop_outlined,
-                label: 'Blood Pressure',
-                value: _latestVitals != null
-                    ? (_latestVitals!['blood_pressure']?.toString() ??
-                        (_latestVitals!['systolic_bp'] != null
-                            ? '${_latestVitals!['systolic_bp']}/${_latestVitals!['diastolic_bp']}'
-                            : '--/--'))
-                    : '--/--',
-                unit: 'mmHg',
-                color: AppColors.primaryBlue,
-                background: AppColors.lightBlue,
-              ),
-              const SizedBox(width: 8),
-              _healthMetric(
-                icon: Icons.air_rounded,
-                label: 'SpO₂',
-                value: _latestVitals != null
-                    ? (_latestVitals!['spo2']?.toString() ??
-                        _latestVitals!['oxygen_saturation']?.toString() ??
-                        '--')
-                    : '--',
-                unit: '%',
-                color: AppColors.primaryGreen,
-                background: AppColors.lightGreen,
-              ),
-            ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _medBadge(IconData icon, String label, Color bg, Color fg) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: fg),
+          const SizedBox(width: 5),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: fg,
+            ),
           ),
         ],
       ),
     );
   }
 
-
-
-  Widget _healthMetric({
-
-    required IconData icon,
-
-    required String label,
-
-    required String value,
-
-    required String unit,
-
-    required Color color,
-
-    required Color background,
-
-  }) {
-
-    return Expanded(
-
-      child: Container(
-
-        padding: const EdgeInsets.symmetric(
-
-          horizontal: 8,
-
-          vertical: 12,
-
-        ),
-
-        decoration: BoxDecoration(
-
-          color: background,
-
-          borderRadius: BorderRadius.circular(14),
-
-        ),
-
-        child: Column(
-
-          children: [
-
-            Icon(
-
-              icon,
-
-              color: color,
-
-              size: 20,
-
-            ),
-
-            const SizedBox(height: 7),
-
-            Text(
-
-              value,
-
-              style: const TextStyle(
-
-                color: AppColors.textPrimary,
-
-                fontSize: 15,
-
-                fontWeight: FontWeight.w800,
-
-              ),
-
-            ),
-
-            const SizedBox(height: 2),
-
-            Text(
-
-              unit,
-
-              style: const TextStyle(
-
-                color: AppColors.textSecondary,
-
-                fontSize: 9,
-
-              ),
-
-            ),
-
-            const SizedBox(height: 6),
-
-            Text(
-
-              label,
-
-              textAlign: TextAlign.center,
-
-              maxLines: 2,
-
-              overflow: TextOverflow.ellipsis,
-
-              style: const TextStyle(
-
-                color: AppColors.textSecondary,
-
-                fontSize: 9.5,
-
-                fontWeight: FontWeight.w500,
-
-              ),
-
-            ),
-
-          ],
-
-        ),
-
-      ),
-
-    );
-
-  }
-
-
-
   Widget _buildMedicationCard() {
     return _sectionCard(
       title: 'Medications',
       icon: Icons.medication_outlined,
       trailing: TextButton(
-        onPressed: () => _open('/patient/medications/history'),
+        onPressed: () => _open('/patient/medications/reminder'),
         child: const Text(
           'View all',
           style: TextStyle(
@@ -1118,54 +1493,117 @@ class _PatientDashboardState extends State<PatientDashboard> {
                 final name =
                     (med['medicine_name'] ?? med['name'] ?? 'Prescribed Medicine')
                         .toString();
-                final dosage = (med['dosage'] ?? '').toString().trim();
-                final time = (med['scheduled_time'] ?? med['frequency'] ?? '')
+                final dosage =
+                    (med['dosage'] ?? med['strength'] ?? '').toString().trim();
+                final schedule =
+                    (med['frequency'] ?? med['scheduled_time'] ?? 'Morning • Night')
+                        .toString()
+                        .trim();
+                final mealTiming =
+                    (med['meal_timing'] ?? med['timing'] ?? 'After Food')
+                        .toString()
+                        .trim();
+                final duration = (med['duration'] ?? '5 days').toString().trim();
+                final doctor =
+                    (med['doctor_name'] ?? '').toString().trim();
+                final dateStr = (med['start_date'] ?? med['created_at'] ?? '')
                     .toString()
-                    .trim();
-                final sub = [
-                  if (dosage.isNotEmpty) dosage,
-                  if (time.isNotEmpty) time,
-                ].join(' • ');
+                    .split('T')
+                    .first;
+                final instructions =
+                    (med['instructions'] ?? med['notes'] ?? 'Follow prescribed dose')
+                        .toString()
+                        .trim();
 
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  decoration: BoxDecoration(
-                    color: AppColors.background,
-                    borderRadius: BorderRadius.circular(13),
-                  ),
-                  child: ListTile(
-                    dense: true,
-                    onTap: () => _open('/patient/medications/reminder'),
-                    leading: const CircleAvatar(
-                      radius: 18,
-                      backgroundColor: AppColors.white,
-                      child: Icon(
-                        Icons.medication_outlined,
-                        color: AppColors.primaryGreen,
-                        size: 19,
-                      ),
+                return InkWell(
+                  borderRadius: BorderRadius.circular(13),
+                  onTap: () => _openMedicationZoomViewer(med),
+                  child: Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppColors.background,
+                      borderRadius: BorderRadius.circular(13),
+                      border: Border.all(color: AppColors.border),
                     ),
-                    title: Text(
-                      name,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.textPrimary,
-                      ),
-                    ),
-                    subtitle: Text(
-                      sub.isNotEmpty ? sub : 'Follow prescribed instructions',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: AppColors.textSecondary,
-                      ),
-                    ),
-                    trailing: const Icon(
-                      Icons.chevron_right_rounded,
-                      size: 20,
-                      color: AppColors.textSecondary,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const CircleAvatar(
+                              radius: 17,
+                              backgroundColor: AppColors.white,
+                              child: Icon(
+                                Icons.medication_outlined,
+                                color: AppColors.primaryGreen,
+                                size: 18,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    dosage.isNotEmpty ? '$name • $dosage' : name,
+                                    style: const TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                  if (doctor.isNotEmpty || dateStr.isNotEmpty)
+                                    Text(
+                                      [
+                                        if (doctor.isNotEmpty)
+                                          doctor.toLowerCase().startsWith('dr.')
+                                              ? doctor
+                                              : 'Dr. $doctor',
+                                        if (dateStr.isNotEmpty) dateStr,
+                                      ].join(' • '),
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        color: AppColors.textSecondary,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            const Icon(
+                              Icons.zoom_in_rounded,
+                              size: 18,
+                              color: AppColors.primaryBlue,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            _medBadge(Icons.schedule_rounded, schedule,
+                                AppColors.lightBlue, AppColors.primaryBlue),
+                            _medBadge(Icons.restaurant_rounded, mealTiming,
+                                AppColors.lightGreen, AppColors.primaryGreen),
+                            _medBadge(Icons.timelapse_rounded, duration,
+                                AppColors.white, AppColors.textPrimary),
+                          ],
+                        ),
+                        if (instructions.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            instructions,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 );
@@ -1487,7 +1925,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
               ),
               _bottomItem(
                 icon: Icons.description_outlined,
-                label: 'History & Reports',
+                label: 'Reports',
                 selected: false,
                 onTap: () => _open('/patient/records'),
               ),

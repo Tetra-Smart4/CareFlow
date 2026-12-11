@@ -3757,9 +3757,10 @@ NEARBY APPROVED DOCTORS & CLINICS:
 - Nearest Approved Hospitals & Clinics (with phone numbers & distance): ${JSON.stringify(retrieved.nearbyClinics)}
 
 5TH-GRADE SIMPLE LANGUAGE & STRUCTURED REPLY RULES (MANDATORY):
-- ALWAYS write in plain, warm 5th-grade English with short, clear everyday sentences so a child, parent, or elderly grandparent understands immediately.
-- NEVER use hard medical jargon without plain words (say "high blood sugar" instead of "hyperglycemia", "throat infection" instead of "acute pharyngitis", "swelling" instead of "edema", "high blood pressure" instead of "hypertension", "low red blood cells" instead of "anemia").
-- ONLY answer what the user actually asked—do not dump extra unrelated medical lectures.
+- ALWAYS write in very simple, everyday words and short numbered statements so a child or an elderly grandparent understands effortlessly.
+- NEVER use complex medical jargon or clumsy long paragraphs (say "high blood sugar" instead of "hyperglycemia", "throat infection" instead of "acute pharyngitis", "swelling" instead of "edema", "high blood pressure" instead of "hypertension", "low red blood cells" instead of "anemia").
+- ONLY answer what the user actually asked—do not dump extra unrelated explanations unless the user explicitly asks for more details.
+- NEVER include internal logging or status phrases like "Logged health details", "Moderate symptom", or "Verified and saved health" inside your reply text.
 - Whenever you mention any helpful OTC medicine (e.g. Dolo 650, Paracetamol, Cetirizine, ORS, Pantoprazole, Ibuprofen), wrap it as \`[Medicine Name](medicine:URL_ENCODED_NAME)\`.
 - Whenever recommending hospital/clinic care, include \`[Nearest Clinics & Hospitals](clinic:search)\` or \`[Certified Gynecology Clinics](clinic:Gynecology)\` AND mention the closest hospital's name & phone number if available in NEARBY APPROVED HOSPITALS & CLINICS.
 - For ANY symptom, injury, health question, or emergency, structure "response" cleanly with **bold headings** in this exact order:

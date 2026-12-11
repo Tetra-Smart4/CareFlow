@@ -1909,13 +1909,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
         final structuredTags = log['structured_tags'] is Map
             ? Map<String, dynamic>.from(log['structured_tags'] as Map)
             : null;
-        final rawMemories = log['saved_memories'];
-        final savedMemories = rawMemories is List
-            ? rawMemories
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList()
-            : <Map<String, dynamic>>[];
         final persistence = log['persistence'] is Map
             ? Map<String, dynamic>.from(log['persistence'] as Map)
             : null;
@@ -2381,11 +2374,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                   },
                               imageUrl: generatedImageUrl,
                             ),
-                          if (structuredTags != null) ...[
+                          if (structuredTags != null)
                             _buildReportExtractionCard(structuredTags),
-                            if (!isThirdPerson)
-                              _buildStructuredTags(structuredTags),
-                          ],
                           if (isRetryableReport) ...[
                             const SizedBox(height: 10),
                             FilledButton.icon(
@@ -2429,8 +2419,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     if (medInfo.isNotEmpty) _buildMedicineCards(medInfo),
                     if (recDoctors.isNotEmpty)
                       _buildRecommendedDoctorCards(recDoctors),
-                    if (savedMemories.isNotEmpty && !isThirdPerson)
-                      _buildSavedMemoriesBadges(savedMemories),
                     if (timeLabel.isNotEmpty)
                       Padding(
                         padding:
@@ -2516,176 +2504,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
         .toList();
   }
 
-  Widget _buildStructuredTags(Map<String, dynamic> tags) {
-    final symptoms = _cleanList(tags['symptoms']);
-    final triggers = _cleanList(tags['triggers']);
-    final meds = _cleanList(tags['meds_mentioned']);
-    final severity = tags['severity']?.toString().trim() ?? '';
-
-    final hasSymptoms = symptoms.isNotEmpty;
-    final hasTriggers = triggers.isNotEmpty;
-    final hasMeds = meds.isNotEmpty;
-
-    if (!hasSymptoms && !hasTriggers && !hasMeds) {
-      return const SizedBox.shrink();
-    }
-
-    final hasSeverity = hasSymptoms &&
-        severity.isNotEmpty &&
-        severity.toLowerCase() != 'none';
-
-    return Container(
-      margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: const Color(0xFFF1F5F9),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Row(
-            children: [
-              Icon(
-                Icons.bookmark_added_rounded,
-                size: 14,
-                color: AppColors.primaryBlue,
-              ),
-              SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  'Logged Health Details',
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.primaryBlue,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: [
-              if (hasSeverity)
-                _tagPill(
-                  'Severity: $severity',
-                  severity.toLowerCase() == 'severe'
-                      ? AppColors.error
-                      : severity.toLowerCase() == 'moderate'
-                          ? Colors.orange
-                          : AppColors.primaryGreen,
-                ),
-              ...symptoms.map(
-                (s) => _tagPill('Symptom: $s', AppColors.primaryBlue),
-              ),
-              ...triggers.map(
-                (t) => _tagPill('Trigger: $t', const Color(0xFF7C3AED)),
-              ),
-              ...meds.map(
-                (m) => _tagPill('Med: $m', const Color(0xFF0D9488)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _formatFactKey(String rawKey) {
-    final words = rawKey
-        .trim()
-        .split(RegExp(r'[_\s]+'))
-        .where((w) => w.isNotEmpty)
-        .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
-        .toList();
-    return words.isEmpty ? 'Fact' : words.join(' ');
-  }
-
-  Widget _buildSavedMemoriesBadges(List<Map<String, dynamic>> memories) {
-    final valid = memories.where((m) {
-      final k = (m['fact_key'] ?? m['condition_key'] ?? '').toString().trim();
-      final v = (m['fact_value'] ?? m['condition_label'] ?? '').toString().trim();
-      return k.isNotEmpty && v.isNotEmpty;
-    }).toList();
-
-    if (valid.isEmpty) return const SizedBox.shrink();
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 6, right: 24),
-      child: Wrap(
-        spacing: 6,
-        runSpacing: 6,
-        children: valid.map((m) {
-          final keyLabel = _formatFactKey(
-            (m['fact_key'] ?? m['condition_key']).toString(),
-          );
-          final valLabel =
-              (m['fact_value'] ?? m['condition_label']).toString().trim();
-          return Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-            decoration: BoxDecoration(
-              color: const Color(0xFFEEF2FF),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: const Color(0xFFC7D2FE)),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.psychology_rounded,
-                  size: 13,
-                  color: Color(0xFF4F46E5),
-                ),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    'Saved to health profile: $keyLabel ($valLabel)',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF4338CA),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        }).toList(),
-      ),
-    );
-  }
-
-  Widget _tagPill(String label, Color color) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        label,
-        style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w600,
-          color: color,
-        ),
-      ),
-    );
-  }
-
   Widget _buildPersistenceBadge(
     Map<String, dynamic> persistence, {
     bool suppressHealthTimelineBadge = false,
     Key? retryButtonKey,
     VoidCallback? onRetry,
   }) {
-    final storageSaved = persistence['storage_saved'] == true;
     final dbSaved = persistence['db_saved'] == true;
-    final logSaved = persistence['log_saved'] == true;
-    final memoryCount = (persistence['memory_count'] as num?)?.toInt() ?? 0;
 
     if (!dbSaved) {
       return Padding(
@@ -2732,40 +2557,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
       );
     }
 
-    if (!storageSaved && !logSaved && memoryCount == 0) {
-      return const SizedBox.shrink();
-    }
-
-    if (suppressHealthTimelineBadge && !storageSaved) {
-      return const SizedBox.shrink();
-    }
-
-    final label = storageSaved
-        ? 'Verified & Saved to Storage & Records'
-        : logSaved
-            ? 'Verified & Saved to Health Timeline'
-            : 'Saved Permanently to Health Profile';
-
-    return Padding(
-      padding: const EdgeInsets.only(top: 10),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const Icon(Icons.verified_rounded, size: 14, color: Color(0xFF15803D)),
-          const SizedBox(width: 5),
-          Flexible(
-            child: Text(
-              label,
-              style: const TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                color: Color(0xFF15803D),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
+    return const SizedBox.shrink();
   }
 
   Widget _buildMedicineCards(List<Map<String, dynamic>> meds) {

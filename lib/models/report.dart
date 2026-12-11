@@ -15,6 +15,11 @@ class Report {
   final String? mimeType;
   final String? extractionId;
   final String? consultationId;
+  final String uploadedByRole;
+  final String? uploadedByDoctorId;
+  final String? doctorName;
+  final String? conditionTag;
+  final Map<String, dynamic> structuredData;
   final DateTime? createdAt;
 
   Report({
@@ -34,10 +39,30 @@ class Report {
     this.mimeType,
     this.extractionId,
     this.consultationId,
+    this.uploadedByRole = 'patient',
+    this.uploadedByDoctorId,
+    this.doctorName,
+    this.conditionTag,
+    this.structuredData = const <String, dynamic>{},
     this.createdAt,
   });
 
+  bool get isUploadedByDoctor =>
+      uploadedByRole.toLowerCase() == 'doctor' ||
+      (uploadedByDoctorId != null && uploadedByDoctorId!.isNotEmpty);
+
   factory Report.fromJson(Map<String, dynamic> json) {
+    final rawDoctorId = json['uploaded_by_doctor_id']?.toString() ??
+        json['doctor_id']?.toString();
+    final rawRole = (json['uploaded_by_role'] ?? '').toString().trim();
+    final resolvedRole = rawRole.isNotEmpty
+        ? rawRole.toLowerCase()
+        : (rawDoctorId != null && rawDoctorId.isNotEmpty ? 'doctor' : 'patient');
+    final rawStruct = json['structured_data'] ?? json['extracted_data'];
+    final structMap = rawStruct is Map
+        ? Map<String, dynamic>.from(rawStruct)
+        : <String, dynamic>{};
+
     return Report(
       id: (json['id'] ?? '').toString(),
       patientId: (json['patient_id'] ?? '').toString(),
@@ -55,6 +80,12 @@ class Report {
       mimeType: json['mime_type']?.toString(),
       extractionId: json['extraction_id']?.toString(),
       consultationId: json['consultation_id']?.toString(),
+      uploadedByRole: resolvedRole,
+      uploadedByDoctorId: json['uploaded_by_doctor_id']?.toString() ??
+          (resolvedRole == 'doctor' ? json['doctor_id']?.toString() : null),
+      doctorName: json['doctor_name']?.toString(),
+      conditionTag: json['condition_tag']?.toString(),
+      structuredData: structMap,
       createdAt: json['created_at'] != null ? DateTime.tryParse(json['created_at'].toString()) : null,
     );
   }
@@ -77,6 +108,12 @@ class Report {
       if (mimeType != null) 'mime_type': mimeType,
       if (extractionId != null) 'extraction_id': extractionId,
       if (consultationId != null) 'consultation_id': consultationId,
+      'uploaded_by_role': uploadedByRole,
+      if (uploadedByDoctorId != null)
+        'uploaded_by_doctor_id': uploadedByDoctorId,
+      if (doctorName != null) 'doctor_name': doctorName,
+      if (conditionTag != null) 'condition_tag': conditionTag,
+      if (structuredData.isNotEmpty) 'structured_data': structuredData,
     };
   }
 }

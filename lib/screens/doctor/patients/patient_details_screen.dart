@@ -4,6 +4,7 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/encounter_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
+import '../../../repositories/report_repository.dart';
 import '../../../services/nextgen_preventive_service.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
@@ -15,6 +16,8 @@ class PatientDetailsScreen extends StatefulWidget {
   final bool? hasActiveAccessForTesting;
   final List<Map<String, dynamic>>? initialEarlyRiskAlertsForTesting;
   final List<Map<String, dynamic>>? initialTriageLogsForTesting;
+  final List<Map<String, dynamic>>? initialReportsForTesting;
+  final String? currentDoctorIdForTesting;
 
   const PatientDetailsScreen({
     super.key,
@@ -23,6 +26,8 @@ class PatientDetailsScreen extends StatefulWidget {
     this.hasActiveAccessForTesting,
     this.initialEarlyRiskAlertsForTesting,
     this.initialTriageLogsForTesting,
+    this.initialReportsForTesting,
+    this.currentDoctorIdForTesting,
   });
 
   @override
@@ -70,6 +75,11 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
     if (widget.initialTriageLogsForTesting != null) {
       _triageLogs = List<Map<String, dynamic>>.from(
         widget.initialTriageLogsForTesting!,
+      );
+    }
+    if (widget.initialReportsForTesting != null) {
+      _reports = List<Map<String, dynamic>>.from(
+        widget.initialReportsForTesting!,
       );
     }
     if (widget.initialPatientForTesting != null) {
@@ -535,6 +545,57 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
               ),
             ],
           ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('doctor_upload_report_anytime_btn'),
+                onPressed: _patientId.isEmpty
+                    ? null
+                    : () async {
+                        final ok = await showDoctorUploadReportDialog(
+                          context: context,
+                          patientId: _patientId,
+                          patientName: _patientName,
+                          clinicId: _clinicId.isEmpty ? null : _clinicId,
+                          appointmentId:
+                              _appointmentId.isEmpty ? null : _appointmentId,
+                        );
+                        if (ok && mounted) _initData();
+                      },
+                icon: const Icon(Icons.upload_file_rounded, size: 17),
+                label: const Text('Upload Report / Record'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: ColorTokens.primaryBlue,
+                  side: const BorderSide(color: ColorTokens.primaryBlue),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const Key('doctor_add_prescription_anytime_btn'),
+                onPressed: _patientId.isEmpty
+                    ? null
+                    : () async {
+                        final ok = await showDoctorAddPrescriptionDialog(
+                          context: context,
+                          patientId: _patientId,
+                          patientName: _patientName,
+                          clinicId: _clinicId.isEmpty ? null : _clinicId,
+                          appointmentId:
+                              _appointmentId.isEmpty ? null : _appointmentId,
+                        );
+                        if (ok && mounted) _initData();
+                      },
+                icon: const Icon(Icons.medication_rounded, size: 17),
+                label: const Text('Add Prescription'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: ColorTokens.careGreen,
+                  side: const BorderSide(color: ColorTokens.careGreen),
+                ),
+              ),
+            ],
+          ),
           const SizedBox(height: 14),
 
           if (_patientId.isNotEmpty)
@@ -670,6 +731,27 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
                               .toString()
                               .split('T')
                               .first;
+                      final reportId = (rep['id'] ?? '').toString();
+                      final uploadedRole =
+                          (rep['uploaded_by_role'] ?? '').toString().toLowerCase();
+                      final uploadedDocId =
+                          (rep['uploaded_by_doctor_id'] ?? rep['doctor_id'] ?? '')
+                              .toString();
+                      String? currentDocId = widget.currentDoctorIdForTesting;
+                      if (currentDocId == null) {
+                        try {
+                          currentDocId =
+                              Supabase.instance.client.auth.currentUser?.id;
+                        } catch (_) {}
+                      }
+                      final canDoctorDelete = reportId.isNotEmpty &&
+                          uploadedRole == 'doctor' &&
+                          currentDocId != null &&
+                          currentDocId.isNotEmpty &&
+                          uploadedDocId == currentDocId;
+                      final sourceBadge = uploadedRole == 'doctor'
+                          ? 'Doctor Upload'
+                          : 'Patient Upload';
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 8),
                         child: Container(
@@ -682,12 +764,63 @@ class _PatientDetailsScreenState extends State<PatientDetailsScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                dateStr.isNotEmpty ? '$title • $dateStr' : title,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 13,
-                                ),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      dateStr.isNotEmpty
+                                          ? '$title • $dateStr'
+                                          : title,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: uploadedRole == 'doctor'
+                                          ? ColorTokens.lightBlue
+                                          : ColorTokens.lightGreen,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      sourceBadge,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: uploadedRole == 'doctor'
+                                            ? ColorTokens.primaryBlue
+                                            : ColorTokens.careGreen,
+                                      ),
+                                    ),
+                                  ),
+                                  if (canDoctorDelete)
+                                    IconButton(
+                                      key: Key('doctor_delete_report_$reportId'),
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                        color: ColorTokens.error,
+                                      ),
+                                      tooltip: 'Delete doctor-uploaded report',
+                                      visualDensity: VisualDensity.compact,
+                                      onPressed: () async {
+                                        try {
+                                          await ReportRepository().deleteReport(
+                                            reportId: reportId,
+                                            storagePath:
+                                                rep['storage_path']?.toString(),
+                                          );
+                                          if (mounted) _initData();
+                                        } catch (_) {}
+                                      },
+                                    ),
+                                ],
                               ),
                               if (summary.isNotEmpty) ...[
                                 const SizedBox(height: 3),

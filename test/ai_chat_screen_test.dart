@@ -919,8 +919,8 @@ void main() {
           expect(find.textContaining('Saved to health profile:'), findsNothing);
           expect(tester.takeException(), isNull);
 
-          // 2. First-person health report ("I have cold and fever today") saves permanently
-          // and displays Logged Health Details + Verified & Saved to Health Timeline.
+          // 2. First-person health report ("I have cold and fever today") keeps chat UI clean
+          // without technical status badges like Logged Health Details or Verified & Saved.
           await tester.enterText(
             find.byKey(const Key('ai_chat_input_field')),
             'I have cold and fever today',
@@ -932,9 +932,9 @@ void main() {
           await tester.drag(find.byType(ListView).first, const Offset(0, -500));
           await tester.pumpAndSettle();
 
-          expect(find.text('Logged Health Details'), findsOneWidget);
-          expect(find.text('Verified & Saved to Health Timeline'), findsOneWidget);
-          expect(find.textContaining('Saved to health profile:'), findsWidgets);
+          expect(find.text('Logged Health Details'), findsNothing);
+          expect(find.text('Verified & Saved to Health Timeline'), findsNothing);
+          expect(find.textContaining('Saved to health profile:'), findsNothing);
           expect(tester.takeException(), isNull);
 
           // 3. Holistic personal summary ("say what about me") synthesizes all 4 sections

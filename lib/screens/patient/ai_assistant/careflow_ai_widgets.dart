@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../core/theme/app_colors.dart';
 
@@ -952,7 +953,10 @@ class CareFlowNearestHospitalsCard extends StatelessWidget {
             final idx = entry.key;
             final h = entry.value;
             final name = (h['name'] ?? 'Approved Clinic').toString();
-            final phone = (h['phone'] ?? '').toString().trim();
+            final phone =
+                (h['contact_number'] ?? h['phone'] ?? '').toString().trim();
+            final doctorName = (h['doctor_name'] ?? '').toString().trim();
+            final doctorPhone = (h['doctor_phone'] ?? '').toString().trim();
             final city = (h['city'] ?? '').toString().trim();
             final dist = h['distance_km'];
 
@@ -979,12 +983,25 @@ class CareFlowNearestHospitalsCard extends StatelessWidget {
                       color: Color(0xFF0F172A),
                     ),
                   ),
+                  if (doctorName.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text(
+                      doctorPhone.isNotEmpty
+                          ? 'Doctor: $doctorName ($doctorPhone)'
+                          : 'Doctor: $doctorName',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFF475569),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
                     children: [
-                      if (phone.isNotEmpty)
+                      if (phone.isNotEmpty) ...[
                         FilledButton.icon(
                           key: Key('hospital_call_btn_$idx'),
                           onPressed: () => CareFlowAiEmergencyHelper.launchTel(
@@ -1003,6 +1020,52 @@ class CareFlowNearestHospitalsCard extends StatelessWidget {
                           icon: const Icon(Icons.call_rounded, size: 14),
                           label: Text(
                             phone,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                        OutlinedButton.icon(
+                          key: Key('hospital_copy_btn_$idx'),
+                          onPressed: () async {
+                            await Clipboard.setData(ClipboardData(text: phone));
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Copied $phone')),
+                              );
+                            }
+                          },
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.copy_rounded, size: 13),
+                          label: const Text(
+                            'Copy',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                      ],
+                      if (doctorPhone.isNotEmpty && doctorPhone != phone)
+                        FilledButton.icon(
+                          key: Key('doctor_call_btn_$idx'),
+                          onPressed: () => CareFlowAiEmergencyHelper.launchTel(
+                            doctorPhone,
+                            context: context,
+                            launchUrlCallback: launchUrlCallback,
+                          ),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: AppColors.primaryBlue,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.person_rounded, size: 14),
+                          label: Text(
+                            'Dr: $doctorPhone',
                             style: const TextStyle(fontSize: 11.5),
                           ),
                         ),

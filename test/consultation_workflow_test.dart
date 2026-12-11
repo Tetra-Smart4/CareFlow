@@ -219,12 +219,7 @@ void main() {
 
       expect(find.text('Blood Test Report'), findsOneWidget);
       expect(find.text('Consultation Summary'), findsOneWidget);
-
-      await tester.tap(find.text('Date History (1)'));
-      await tester.pumpAndSettle();
-      expect(find.text('Viral Upper Respiratory Infection'), findsOneWidget);
-      expect(find.textContaining('Dr. Venkat'), findsOneWidget);
-      expect(find.textContaining('Follow-up: 2026-12-14'), findsOneWidget);
+      expect(find.textContaining('Date History'), findsNothing);
       expect(tester.takeException(), isNull);
 
       // 2. Patient Record Details Screen

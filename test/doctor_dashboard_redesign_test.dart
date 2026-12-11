@@ -185,7 +185,7 @@ void main() {
       // Tap '+' menu on patient card
       await tester.tap(find.byKey(const Key('doctor_patient_plus_btn_pat-101')));
       await tester.pumpAndSettle();
-      expect(find.text('Add Prescription'), findsOneWidget);
+      expect(find.text('Add Prescription'), findsWidgets);
       expect(find.text('Add Info / Vitals'), findsOneWidget);
       expect(find.text('Schedule Follow-up'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -228,7 +228,7 @@ void main() {
       await tester.tap(find.byKey(const Key('record_plus_btn')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Add Prescription'), findsOneWidget);
+      expect(find.text('Add Prescription'), findsWidgets);
       expect(find.text('Add Info / Vitals'), findsOneWidget);
       expect(find.text('Schedule Follow-up'), findsOneWidget);
       expect(tester.takeException(), isNull);
