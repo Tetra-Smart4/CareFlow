@@ -11,29 +11,33 @@ class ScannerScreen extends StatefulWidget {
 class _ScannerScreenState extends State<ScannerScreen> {
   final MobileScannerController cameraController = MobileScannerController(
     autoStart: false,
+    facing: CameraFacing.back,
     detectionSpeed: DetectionSpeed.noDuplicates,
-    formats: const [BarcodeFormat.qrCode],
   );
   bool _isProcessing = false;
+  bool _cameraStarted = false;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
       if (!mounted) return;
-      cameraController.start().catchError((_) {});
+      try {
+        await cameraController.start();
+        if (mounted) setState(() => _cameraStarted = true);
+      } catch (_) {}
     });
   }
 
   void _onDetect(BarcodeCapture capture) {
     if (_isProcessing) return;
-
-    final List<Barcode> barcodes = capture.barcodes;
-    if (barcodes.isNotEmpty) {
-      final String? code = barcodes.first.rawValue?.trim();
+    for (final barcode in capture.barcodes) {
+      final code = barcode.rawValue?.trim();
       if (code != null && code.isNotEmpty) {
         _isProcessing = true;
         Navigator.pop(context, code);
+        return;
       }
     }
   }
@@ -86,6 +90,12 @@ class _ScannerScreenState extends State<ScannerScreen> {
       appBar: AppBar(
         title: const Text('Scan Patient QR'),
         actions: [
+          if (_cameraStarted)
+            IconButton(
+              tooltip: 'Switch Camera',
+              icon: const Icon(Icons.cameraswitch_rounded),
+              onPressed: () => cameraController.switchCamera().catchError((_) {}),
+            ),
           IconButton(
             tooltip: 'Enter Code Manually',
             icon: const Icon(Icons.keyboard_rounded),
@@ -194,4 +204,3 @@ class _ScannerScreenState extends State<ScannerScreen> {
     );
   }
 }
-
