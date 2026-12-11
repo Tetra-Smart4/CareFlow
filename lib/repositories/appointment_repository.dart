@@ -89,10 +89,10 @@ class AppointmentRepository {
         final tokenNumber = a['token_number'] ?? a['token_no'];
         return {
           ...a,
-          if (fee != null) 'fee': fee,
+          'fee': ?fee,
           if (fee != null && a['approved_fee'] == null) 'approved_fee': fee,
           if (reasonText != null && reasonText.isNotEmpty) 'reason': reasonText,
-          if (tokenNumber != null) 'token_number': tokenNumber,
+          'token_number': ?tokenNumber,
           if ((a['patient_name'] ?? '').toString().trim().isEmpty &&
               p?['full_name'] != null)
             'patient_name': p!['full_name'].toString(),
