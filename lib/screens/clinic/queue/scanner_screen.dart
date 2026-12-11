@@ -1,5 +1,7 @@
-﻿import 'package:flutter/material.dart';
+﻿import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'web_qr_file_scanner.dart';
 
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({super.key});
@@ -21,7 +23,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
       if (!mounted) return;
       try {
         await cameraController.start();
@@ -39,6 +41,22 @@ class _ScannerScreenState extends State<ScannerScreen> {
         Navigator.pop(context, code);
         return;
       }
+    }
+  }
+
+  Future<void> _scanWithNativeCamera() async {
+    if (_isProcessing) return;
+    final code = await scanQrViaNativeCameraFile();
+    if (!mounted) return;
+    if (code != null && code.isNotEmpty && !_isProcessing) {
+      _isProcessing = true;
+      Navigator.pop(context, code);
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No QR code detected in photo. Try again or enter code manually.'),
+        ),
+      );
     }
   }
 
@@ -116,31 +134,35 @@ class _ScannerScreenState extends State<ScannerScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const Icon(
-                        Icons.videocam_off_rounded,
+                        Icons.qr_code_scanner_rounded,
                         color: Colors.white70,
-                        size: 48,
+                        size: 52,
                       ),
                       const SizedBox(height: 12),
                       const Text(
-                        'Camera unavailable in this browser',
+                        'Live stream blocked by browser',
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: Colors.white,
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
                       const SizedBox(height: 6),
-                      Text(
-                        error.errorDetails?.message ??
-                            'Allow camera permission or enter the QR code manually.',
+                      const Text(
+                        'Use Camera Photo Scan or enter the patient QR token below.',
                         textAlign: TextAlign.center,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 13,
-                        ),
+                        style: TextStyle(color: Colors.white70, fontSize: 13),
                       ),
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 20),
+                      if (kIsWeb) ...[
+                        ElevatedButton.icon(
+                          onPressed: _scanWithNativeCamera,
+                          icon: const Icon(Icons.camera_alt_rounded, size: 20),
+                          label: const Text('Capture QR with Camera'),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
                       Wrap(
                         spacing: 12,
                         runSpacing: 8,
@@ -153,7 +175,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
                               side: const BorderSide(color: Colors.white54),
                             ),
                             icon: const Icon(Icons.refresh_rounded, size: 18),
-                            label: const Text('Retry Camera'),
+                            label: const Text('Retry Live Stream'),
                           ),
                           ElevatedButton.icon(
                             onPressed: _showManualCodeDialog,
@@ -169,32 +191,45 @@ class _ScannerScreenState extends State<ScannerScreen> {
             },
           ),
           Positioned(
-            bottom: 36,
+            bottom: 32,
             left: 16,
             right: 16,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 9),
                   decoration: BoxDecoration(
                     color: Colors.black54,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: const Text(
                     'Point camera at patient QR code',
-                    style: TextStyle(color: Colors.white, fontSize: 15),
+                    style: TextStyle(color: Colors.white, fontSize: 14),
                   ),
                 ),
                 const SizedBox(height: 10),
-                TextButton.icon(
-                  onPressed: _showManualCodeDialog,
-                  style: TextButton.styleFrom(
-                    foregroundColor: Colors.white,
-                    backgroundColor: Colors.white12,
-                  ),
-                  icon: const Icon(Icons.keyboard_rounded, size: 18),
-                  label: const Text('Enter QR / Token Manually'),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (kIsWeb)
+                      ElevatedButton.icon(
+                        onPressed: _scanWithNativeCamera,
+                        icon: const Icon(Icons.camera_alt_rounded, size: 18),
+                        label: const Text('Camera Photo Scan'),
+                      ),
+                    TextButton.icon(
+                      onPressed: _showManualCodeDialog,
+                      style: TextButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        backgroundColor: Colors.white12,
+                      ),
+                      icon: const Icon(Icons.keyboard_rounded, size: 18),
+                      label: const Text('Enter QR / Token Manually'),
+                    ),
+                  ],
                 ),
               ],
             ),
