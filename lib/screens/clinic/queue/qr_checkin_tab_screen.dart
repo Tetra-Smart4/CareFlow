@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/appointment_repository.dart';
@@ -32,6 +32,16 @@ Future<void> launchQrScannerAndCheckIn({
   );
 }
 
+String _extractCleanQrToken(String raw) {
+  final trimmed = raw.trim();
+  final uuidRegex = RegExp(
+    r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}',
+  );
+  final match = uuidRegex.firstMatch(trimmed);
+  if (match != null) return match.group(0)!;
+  return trimmed;
+}
+
 /// Processes a scanned or pasted QR token against `careflow_clinic_scan_qr`.
 Future<void> processQrTokenCheckIn({
   required BuildContext context,
@@ -52,7 +62,7 @@ Future<void> processQrTokenCheckIn({
 
   try {
     final result = await QueueRepository().checkIn({
-      'qr_token': qrToken,
+      'qr_token': _extractCleanQrToken(qrToken),
       'clinic_id': clinicId,
     });
 
@@ -266,7 +276,7 @@ Future<void> showManualCheckInSheet(
   );
 }
 
-/// Tab 2 — Dedicated Fast QR Scanner + Manual Patient Check-In Screen.
+/// Tab 2 â€” Dedicated Fast QR Scanner + Manual Patient Check-In Screen.
 class ClinicQrCheckInScreen extends StatefulWidget {
   final VoidCallback? onViewQueue;
   final VoidCallback? onCheckedIn;
@@ -1004,7 +1014,7 @@ class _ManualPatientCheckInPanelState extends State<ManualPatientCheckInPanel> {
                               ),
                             ),
                           Text(
-                            'Dr. $doctor • $date${time.isNotEmpty ? ' • $time' : ''}',
+                            'Dr. $doctor â€¢ $date${time.isNotEmpty ? ' â€¢ $time' : ''}',
                             style: const TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
@@ -1146,3 +1156,4 @@ class _ManualPatientCheckInPanelState extends State<ManualPatientCheckInPanel> {
     );
   }
 }
+
