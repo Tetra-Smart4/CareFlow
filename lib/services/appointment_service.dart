@@ -34,6 +34,7 @@ class AppointmentService {
     required String appointmentDate,
     required String appointmentTime,
     String? reason,
+    num? fee,
   }) =>
       repository.bookAppointment(
         patientId: patientId,
@@ -42,7 +43,14 @@ class AppointmentService {
         appointmentDate: appointmentDate,
         appointmentTime: appointmentTime,
         reason: reason,
+        fee: fee,
       );
+
+  Future<Map<String, dynamic>> checkIn(
+    String appointmentId, {
+    String? clinicId,
+  }) =>
+      repository.checkIn(appointmentId, clinicId: clinicId);
 
   Future<Map<String, dynamic>> create(Map<String, dynamic> values) =>
       repository.create(values);

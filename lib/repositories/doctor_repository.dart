@@ -239,10 +239,11 @@ class DoctorRepository {
       }
 
       final feeKey = '$clinId:$docId';
-      final fee = approvedFeeMap[feeKey] ??
-          ClinicRepository.extractFeeValue(assoc) ??
-          ClinicRepository.extractFeeValue(docDetails) ??
-          0;
+      final fee = ClinicRepository.pickPreferredFee([
+        approvedFeeMap[feeKey],
+        ClinicRepository.extractFeeValue(assoc),
+        ClinicRepository.extractFeeValue(docDetails),
+      ]);
 
       final cLat = (clinic['latitude'] as num?)?.toDouble();
       final cLng = (clinic['longitude'] as num?)?.toDouble();
@@ -418,10 +419,11 @@ class DoctorRepository {
         'is_available': a['is_available'] ?? d['is_available'] ?? true,
         'active': a['active'] ?? true,
         'status': a['status'] ?? 'active',
-        'approved_fee': ClinicRepository.extractFeeValue(f) ??
-            ClinicRepository.extractFeeValue(a) ??
-            ClinicRepository.extractFeeValue(d) ??
-            0,
+        'approved_fee': ClinicRepository.pickPreferredFee([
+          ClinicRepository.extractFeeValue(f),
+          ClinicRepository.extractFeeValue(a),
+          ClinicRepository.extractFeeValue(d),
+        ]),
         'proposed_fee': f['proposed_fee'],
         'proposal_status': f['proposal_status'] ?? 'none',
         'proposed_at': f['proposed_at'],
@@ -477,9 +479,10 @@ class DoctorRepository {
         'clinic_status': c['status'] ?? 'approved',
         'association_status': a['status'] ?? 'active',
         'active': a['active'] ?? true,
-        'approved_fee': ClinicRepository.extractFeeValue(f) ??
-            ClinicRepository.extractFeeValue(a) ??
-            0,
+        'approved_fee': ClinicRepository.pickPreferredFee([
+          ClinicRepository.extractFeeValue(f),
+          ClinicRepository.extractFeeValue(a),
+        ]),
         'proposed_fee': f['proposed_fee'],
         'proposal_status': f['proposal_status'] ?? 'none',
         'rejection_reason': f['rejection_reason'],

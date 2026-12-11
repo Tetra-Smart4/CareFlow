@@ -26,11 +26,20 @@ class AppointmentSuccessScreen extends StatelessWidget {
         (args?['appointmentTime'] ?? args?['appointment_time'] ?? args?['time'] ?? '')
             .toString()
             .trim();
+    final clinicName =
+        (args?['clinicName'] ?? args?['clinic_name'] ?? '').toString().trim();
+    final rawFee = args?['fee'] ??
+        args?['approved_fee'] ??
+        args?['appointment']?['fee'] ??
+        args?['appointment']?['approved_fee'];
+    final fee = rawFee is num ? rawFee : num.tryParse(rawFee?.toString() ?? '');
 
     final subtitle = [
       if (doctorName.isNotEmpty) doctorName,
+      if (clinicName.isNotEmpty) clinicName,
       if (date.isNotEmpty || time.isNotEmpty)
         '$date${date.isNotEmpty && time.isNotEmpty ? ' • ' : ''}$time',
+      if (fee != null && fee > 0) 'Consultation Fee: ₹$fee',
     ].join('\n');
 
     return Scaffold(

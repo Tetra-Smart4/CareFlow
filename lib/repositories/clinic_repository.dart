@@ -42,6 +42,7 @@ class ClinicRepository {
 
   /// Safely extracts a fee amount from a fee or doctor row regardless of
   /// whether the table uses `consultation_fee`, `fee`, `amount`, or `approved_fee`.
+  /// Prefers positive configured fees so zero backfills do not mask real fees.
   static num? extractFeeValue(Map<String, dynamic> row) {
     final proposalStatus =
         row['proposal_status']?.toString().trim().toLowerCase();
@@ -49,10 +50,18 @@ class ClinicRepository {
         proposalStatus.isNotEmpty &&
         proposalStatus != 'approved') {
       final rawApproved = row['approved_fee'];
-      if (rawApproved is num) return rawApproved;
-      return num.tryParse(rawApproved?.toString() ?? '');
+      final parsedApproved = rawApproved is num
+          ? rawApproved
+          : num.tryParse(rawApproved?.toString() ?? '');
+      if (parsedApproved != null && parsedApproved > 0) return parsedApproved;
+      final rawCd = row['consultation_fee'];
+      final parsedCd =
+          rawCd is num ? rawCd : num.tryParse(rawCd?.toString() ?? '');
+      if (parsedCd != null && parsedCd > 0) return parsedCd;
+      return parsedApproved;
     }
 
+    num? firstZeroOrNeg;
     for (final key in const [
       'approved_fee',
       'consultation_fee',
@@ -61,13 +70,26 @@ class ClinicRepository {
       'proposed_fee',
     ]) {
       final value = row[key];
-      if (value is num) return value;
-      if (value != null) {
-        final parsed = num.tryParse(value.toString());
-        if (parsed != null) return parsed;
+      final parsed =
+          value is num ? value : num.tryParse(value?.toString() ?? '');
+      if (parsed != null) {
+        if (parsed > 0) return parsed;
+        firstZeroOrNeg ??= parsed;
       }
     }
-    return null;
+    return firstZeroOrNeg;
+  }
+
+  /// Picks the first positive fee from [candidates], falling back to the
+  /// first non-null value or [fallback] when none are positive.
+  static num pickPreferredFee(Iterable<num?> candidates, {num fallback = 0}) {
+    num? firstNonNull;
+    for (final c in candidates) {
+      if (c == null) continue;
+      firstNonNull ??= c;
+      if (c > 0) return c;
+    }
+    return firstNonNull ?? fallback;
   }
 
   /// Safely queries `careflow_doctor_clinic_fees` for one clinic without assuming
@@ -438,10 +460,11 @@ class ClinicRepository {
 
       final days = List<int>.from(availDaysMap[docId] ?? [])..sort();
       final slots = scheduleSlotsMap[docId] ?? const <Map<String, dynamic>>[];
-      final fee = typedFeeMap[docId] ??
-          extractFeeValue(assoc) ??
-          extractFeeValue(docDetails) ??
-          0;
+      final fee = pickPreferredFee([
+        typedFeeMap[docId],
+        extractFeeValue(assoc),
+        extractFeeValue(docDetails),
+      ]);
 
       doctorList.add({
         'id': docId,

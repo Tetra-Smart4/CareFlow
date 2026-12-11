@@ -1,5 +1,7 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'clinic_repository.dart';
+
 class AppointmentRepository {
   SupabaseClient get client => Supabase.instance.client;
 
@@ -81,8 +83,16 @@ class AppointmentRepository {
         final p = profileById[pid];
         final d = profileById[did];
         final c = clinicById[cid];
+        final fee = ClinicRepository.extractFeeValue(a);
+        final reasonText =
+            (a['reason'] ?? a['reason_for_visit'])?.toString().trim();
+        final tokenNumber = a['token_number'] ?? a['token_no'];
         return {
           ...a,
+          if (fee != null) 'fee': fee,
+          if (fee != null && a['approved_fee'] == null) 'approved_fee': fee,
+          if (reasonText != null && reasonText.isNotEmpty) 'reason': reasonText,
+          if (tokenNumber != null) 'token_number': tokenNumber,
           if ((a['patient_name'] ?? '').toString().trim().isEmpty &&
               p?['full_name'] != null)
             'patient_name': p!['full_name'].toString(),
@@ -131,7 +141,7 @@ class AppointmentRepository {
   }
 
   /// Books an appointment via the transactional `careflow_book_appointment` RPC
-  /// and returns the created record (including server-generated UUID `qr_token`).
+  /// and returns the created record (including server-generated UUID `qr_token` and resolved fee).
   Future<Map<String, dynamic>> bookAppointment({
     required String patientId,
     required String doctorId,
@@ -139,6 +149,7 @@ class AppointmentRepository {
     required String appointmentDate,
     required String appointmentTime,
     String? reason,
+    num? fee,
   }) async {
     final res = await client.rpc(
       'careflow_book_appointment',
@@ -149,20 +160,29 @@ class AppointmentRepository {
         'p_date': appointmentDate,
         'p_time': appointmentTime,
         if (reason != null && reason.isNotEmpty) 'p_reason': reason,
+        if (fee != null && fee > 0) 'p_fee': fee,
       },
     );
 
     if (res is Map) {
       final appt = Map<String, dynamic>.from(res);
       if (appt['qr_token'] == null && appt['id'] != null) {
-        final qrRes = await client.rpc(
-          'careflow_generate_qr_token',
-          params: {'p_appointment_id': appt['id']},
-        );
-        if (qrRes is Map && qrRes['qr_token'] != null) {
-          appt['qr_token'] = qrRes['qr_token'];
-        }
+        try {
+          final qrRes = await client.rpc(
+            'careflow_generate_qr_token',
+            params: {'p_appointment_id': appt['id']},
+          );
+          if (qrRes is Map && qrRes['qr_token'] != null) {
+            appt['qr_token'] = qrRes['qr_token'];
+          }
+        } catch (_) {}
       }
+      final resolvedFee = ClinicRepository.pickPreferredFee([
+        ClinicRepository.extractFeeValue(appt),
+        fee,
+      ]);
+      appt['fee'] ??= resolvedFee;
+      appt['approved_fee'] ??= resolvedFee;
       return appt;
     }
 
@@ -182,13 +202,20 @@ class AppointmentRepository {
           doctorId: values['doctor_id'].toString(),
           clinicId: values['clinic_id'].toString(),
           appointmentDate: values['appointment_date'].toString(),
-          appointmentTime: values['appointment_time'].toString(),
+          appointmentTime: _normalizeTime24h(
+            values['appointment_time'].toString(),
+          ),
           reason: values['reason']?.toString(),
+          fee: ClinicRepository.extractFeeValue(values),
         );
       } catch (_) {}
     }
 
     final payload = Map<String, dynamic>.from(values);
+    if (payload['appointment_time'] != null) {
+      payload['appointment_time'] =
+          _normalizeTime24h(payload['appointment_time'].toString());
+    }
     final data = await client
         .from('careflow_appointments')
         .insert(payload)
@@ -196,6 +223,22 @@ class AppointmentRepository {
         .single();
 
     return Map<String, dynamic>.from(data);
+  }
+
+  static String _normalizeTime24h(String raw) {
+    final trimmed = raw.trim();
+    final match = RegExp(
+      r'^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (match == null) return trimmed;
+    var h = int.tryParse(match.group(1) ?? '') ?? 9;
+    final m = int.tryParse(match.group(2) ?? '') ?? 0;
+    final s = int.tryParse(match.group(3) ?? '') ?? 0;
+    final period = (match.group(4) ?? '').toUpperCase();
+    if (period == 'AM' && h == 12) h = 0;
+    if (period == 'PM' && h != 12) h += 12;
+    return '${h.toString().padLeft(2, '0')}:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 
   /// Cancels an existing appointment.
@@ -206,11 +249,28 @@ class AppointmentRepository {
         .eq('id', id);
   }
 
-  /// Checks in an appointment by ID (resolving its QR token and invoking `careflow_clinic_scan_qr`).
+  /// Checks in an appointment by ID (patient self check-in via `careflow_patient_check_in`,
+  /// falling back to `careflow_clinic_scan_qr`).
   Future<Map<String, dynamic>> checkIn(
     String appointmentId, {
     String? clinicId,
   }) async {
+    if (appointmentId.isNotEmpty) {
+      try {
+        final res = await client.rpc(
+          'careflow_patient_check_in',
+          params: {'p_appointment_id': appointmentId},
+        );
+        if (res is Map) {
+          final map = Map<String, dynamic>.from(res);
+          if (map['success'] == true) {
+            await _ensureQueueEntry(map);
+            return map;
+          }
+        }
+      } catch (_) {}
+    }
+
     final appt = await client
         .from('careflow_appointments')
         .select('id, clinic_id, doctor_id, patient_id, qr_token')

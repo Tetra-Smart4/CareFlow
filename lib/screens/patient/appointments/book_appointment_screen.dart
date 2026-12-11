@@ -6,7 +6,21 @@ import '../../../repositories/doctor_repository.dart';
 import '../../../services/appointment_service.dart';
 
 class BookAppointmentScreen extends StatefulWidget {
-  const BookAppointmentScreen({super.key});
+  final Map<String, dynamic>? initialArgsForTesting;
+  final Future<List<Map<String, dynamic>>> Function()?
+      availableDoctorsLoaderForTesting;
+  final Future<List<String>> Function(String doctorId, DateTime date, String? clinicId)?
+      slotsLoaderForTesting;
+  final Future<Map<String, dynamic>> Function(Map<String, dynamic> payload)?
+      onBookForTesting;
+
+  const BookAppointmentScreen({
+    super.key,
+    this.initialArgsForTesting,
+    this.availableDoctorsLoaderForTesting,
+    this.slotsLoaderForTesting,
+    this.onBookForTesting,
+  });
 
   @override
   State<BookAppointmentScreen> createState() => _BookAppointmentScreenState();
@@ -54,23 +68,27 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
   }
 
   void _readArguments() {
-    final arguments = ModalRoute.of(context)?.settings.arguments;
+    final arguments = widget.initialArgsForTesting ??
+        ModalRoute.of(context)?.settings.arguments;
 
     if (arguments is Map) {
+      final argsMap = Map<String, dynamic>.from(arguments);
       final receivedDoctorId =
-          (arguments['doctorId'] ?? arguments['doctor_id'] ?? arguments['id'])
+          (argsMap['doctorId'] ?? argsMap['doctor_id'] ?? argsMap['id'])
               ?.toString();
-      final receivedDoctorName = (arguments['doctorName'] ??
-              arguments['doctor_name'] ??
-              arguments['full_name'] ??
-              arguments['name'])
+      final receivedDoctorName = (argsMap['doctorName'] ??
+              argsMap['doctor_name'] ??
+              argsMap['full_name'] ??
+              argsMap['name'])
           ?.toString();
       final receivedClinicId =
-          (arguments['clinicId'] ?? arguments['clinic_id'])?.toString();
+          (argsMap['clinicId'] ?? argsMap['clinic_id'])?.toString();
       final receivedClinicName =
-          (arguments['clinicName'] ?? arguments['clinic_name'])?.toString();
-      final receivedFee =
-          arguments['approved_fee'] ?? arguments['consultation_fee'];
+          (argsMap['clinicName'] ?? argsMap['clinic_name'])?.toString();
+      final receivedFee = ClinicRepository.extractFeeValue(argsMap);
+      final receivedDays = argsMap['available_days'] is List
+          ? List<int>.from(argsMap['available_days'] as List)
+          : <int>[];
 
       if (receivedDoctorId != null && receivedDoctorId.isNotEmpty) {
         setState(() {
@@ -86,13 +104,27 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
               receivedClinicName.trim().isNotEmpty) {
             clinicName = receivedClinicName.trim();
           }
-          if (receivedFee is num) {
+          if (receivedFee != null) {
             approvedFee = receivedFee;
+          }
+          if (receivedDays.isNotEmpty) {
+            _availableDays = receivedDays;
+            if (!_availableDays.contains(selectedDate.weekday)) {
+              final upcoming = _nextSevenDays();
+              selectedDate = upcoming.firstWhere(
+                (d) => _availableDays.contains(d.weekday),
+                orElse: () => selectedDate,
+              );
+            }
           }
         });
         if (receivedClinicId != null && receivedClinicId.isNotEmpty) {
           setState(() => isLoadingClinic = false);
           _loadSlots();
+          if ((receivedFee == null || receivedFee == 0) &&
+              widget.initialArgsForTesting == null) {
+            _loadDoctorFeeAndSchedule(receivedDoctorId, receivedClinicId);
+          }
         } else {
           _loadClinicForDoctor(receivedDoctorId);
         }
@@ -103,6 +135,63 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     _loadAvailableDoctors();
   }
 
+  Future<void> _loadDoctorFeeAndSchedule(
+    String targetDoctorId,
+    String targetClinicId,
+  ) async {
+    try {
+      final client = Supabase.instance.client;
+      final feesMap = await ClinicRepository.safeLoadClinicDoctorFees(
+        client: client,
+        clinicId: targetClinicId,
+        doctorIds: [targetDoctorId],
+      );
+      num? cdFee;
+      num? docFee;
+      String? resolvedCName = clinicName;
+      try {
+        final cd = await client
+            .from('clinic_doctors')
+            .select('consultation_fee')
+            .eq('clinic_id', targetClinicId)
+            .eq('doctor_id', targetDoctorId)
+            .maybeSingle();
+        if (cd != null) cdFee = ClinicRepository.extractFeeValue(cd);
+      } catch (_) {}
+      try {
+        final d = await client
+            .from('doctors')
+            .select('consultation_fee')
+            .eq('id', targetDoctorId)
+            .maybeSingle();
+        if (d != null) docFee = ClinicRepository.extractFeeValue(d);
+      } catch (_) {}
+      if (resolvedCName == null || resolvedCName.isEmpty) {
+        try {
+          final c = await client
+              .from('clinics')
+              .select('name')
+              .eq('id', targetClinicId)
+              .maybeSingle();
+          resolvedCName = c?['name']?.toString();
+        } catch (_) {}
+      }
+      final bestFee = ClinicRepository.pickPreferredFee([
+        feesMap[targetDoctorId],
+        cdFee,
+        docFee,
+        approvedFee,
+      ]);
+      if (!mounted) return;
+      setState(() {
+        clinicName = resolvedCName;
+        if (bestFee > 0 || approvedFee == null) {
+          approvedFee = bestFee;
+        }
+      });
+    } catch (_) {}
+  }
+
   Future<void> _loadAvailableDoctors() async {
     setState(() {
       _loadingDoctors = true;
@@ -111,8 +200,10 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     });
 
     try {
-      var docs = await doctorRepository.discoverApprovedClinicDoctors();
-      if (docs.isEmpty) {
+      var docs = widget.availableDoctorsLoaderForTesting != null
+          ? await widget.availableDoctorsLoaderForTesting!()
+          : await doctorRepository.discoverApprovedClinicDoctors();
+      if (docs.isEmpty && widget.availableDoctorsLoaderForTesting == null) {
         docs = await doctorRepository.list();
       }
       if (!mounted) return;
@@ -138,9 +229,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         doctorName = firstDoc['full_name']?.toString() ?? 'Doctor';
         clinicId = firstDoc['clinic_id']?.toString();
         clinicName = firstDoc['clinic_name']?.toString();
-        approvedFee = firstDoc['approved_fee'] is num
-            ? firstDoc['approved_fee'] as num
-            : null;
+        approvedFee = ClinicRepository.extractFeeValue(firstDoc);
         _availableDays = pickedAvailableDays;
         if (_availableDays.isNotEmpty &&
             !_availableDays.contains(selectedDate.weekday)) {
@@ -271,11 +360,17 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
     });
 
     try {
-      final fetched = await appointmentService.getAvailableSlots(
-        doctorId: doctorId!,
-        date: selectedDate,
-        clinicId: clinicId,
-      );
+      final fetched = widget.slotsLoaderForTesting != null
+          ? await widget.slotsLoaderForTesting!(
+              doctorId!,
+              selectedDate,
+              clinicId,
+            )
+          : await appointmentService.getAvailableSlots(
+              doctorId: doctorId!,
+              date: selectedDate,
+              clinicId: clinicId,
+            );
       if (!mounted) return;
       setState(() {
         timeSlots = fetched;
@@ -299,13 +394,6 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
       return;
     }
 
-    final user = Supabase.instance.client.auth.currentUser;
-
-    if (user == null) {
-      _showMessage('Please log in again before booking an appointment.');
-      return;
-    }
-
     if (doctorId == null || doctorId!.isEmpty) {
       _showMessage('Doctor information is missing.');
       return;
@@ -318,6 +406,53 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
 
     if (selectedTime.isEmpty) {
       _showMessage('Please choose an available time slot.');
+      return;
+    }
+
+    if (widget.onBookForTesting != null) {
+      setState(() {
+        isBooking = true;
+        errorMessage = null;
+      });
+      try {
+        final reason = reasonController.text.trim();
+        final appointment = await widget.onBookForTesting!({
+          'patient_id': 'test-patient',
+          'doctor_id': doctorId!,
+          'clinic_id': clinicId!,
+          'appointment_date': _formatDateForDatabase(selectedDate),
+          'appointment_time': _formatTimeForDatabase(selectedTime),
+          'reason': reason.isEmpty ? null : reason,
+          'fee': approvedFee ?? 0,
+        });
+        if (!mounted) return;
+        Navigator.pushNamed(
+          context,
+          '/patient/appointments/success',
+          arguments: {
+            'appointment': appointment,
+            'doctorId': doctorId,
+            'doctorName': doctorName,
+            'clinicName': clinicName,
+            'fee': approvedFee ?? appointment['fee'],
+            'appointmentDate': selectedDate,
+            'appointmentTime': selectedTime,
+          },
+        );
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          isBooking = false;
+          errorMessage = e.toString();
+        });
+      }
+      return;
+    }
+
+    final user = Supabase.instance.client.auth.currentUser;
+
+    if (user == null) {
+      _showMessage('Please log in again before booking an appointment.');
       return;
     }
 
@@ -336,9 +471,15 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
         reason: reasonController.text.trim().isEmpty
             ? null
             : reasonController.text.trim(),
+        fee: approvedFee,
       );
 
       if (!mounted) return;
+
+      final bookedFee = ClinicRepository.pickPreferredFee([
+        ClinicRepository.extractFeeValue(appointment),
+        approvedFee,
+      ]);
 
       Navigator.pushNamed(
         context,
@@ -348,6 +489,7 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
           'doctorId': doctorId,
           'doctorName': doctorName,
           'clinicName': clinicName,
+          'fee': bookedFee,
           'appointmentDate': selectedDate,
           'appointmentTime': selectedTime,
         },
@@ -506,9 +648,8 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
                             doctorName =
                                 picked['full_name']?.toString() ?? 'Doctor';
                             clinicName = picked['clinic_name']?.toString();
-                            approvedFee = picked['approved_fee'] is num
-                                ? picked['approved_fee'] as num
-                                : null;
+                            approvedFee =
+                                ClinicRepository.extractFeeValue(picked);
                             _availableDays = pickedAvailableDays;
                             if (_availableDays.isNotEmpty &&
                                 !_availableDays.contains(selectedDate.weekday)) {
@@ -677,7 +818,37 @@ class _BookAppointmentScreenState extends State<BookAppointmentScreen> {
             ),
           ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 16),
+
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: Colors.blue.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.blue.withValues(alpha: 0.2)),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Consultation Fee',
+                  style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                ),
+                Text(
+                  approvedFee != null && approvedFee! > 0
+                      ? '₹$approvedFee'
+                      : '₹0 (Clinic Standard)',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 15,
+                    color: Colors.blue,
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
 
           SizedBox(
             width: double.infinity,
