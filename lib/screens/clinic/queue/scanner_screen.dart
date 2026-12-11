@@ -98,7 +98,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
           MobileScanner(
             controller: cameraController,
             onDetect: _onDetect,
-            errorBuilder: (context, error) {
+            errorBuilder: (context, error, child) {
               return Center(
                 child: Padding(
                   padding: const EdgeInsets.all(24),
@@ -194,3 +194,4 @@ class _ScannerScreenState extends State<ScannerScreen> {
     );
   }
 }
+
