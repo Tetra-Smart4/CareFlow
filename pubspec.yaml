@@ -1,4 +1,4 @@
-﻿name: careflow
+name: careflow
 description: "A new Flutter project."
 publish_to: 'none'
 
@@ -21,6 +21,14 @@ dependencies:
   speech_to_text: ^7.0.0
   geolocator: ^13.0.2
   url_launcher: ^6.3.3
+  firebase_core: ^5.3.0
+  firebase_messaging: ^17.2.0
+  flutter_local_notifications: ^23.2.0
+  timezone: ^0.11.2
+  shared_preferences: ^2.5.6
+  flutter_tts: ^4.2.5
+  image_picker: ^1.2.4
+  pdfrx: ^3.0.0
 
 dev_dependencies:
   flutter_test:

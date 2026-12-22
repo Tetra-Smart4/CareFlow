@@ -54,6 +54,16 @@ class AiHealthService {
     );
   }
 
+  /// Fast single lookup for the signed-in patient's first name.
+  Future<String?> fetchPatientFirstName(String patientId) =>
+      _repository.fetchPatientFirstName(patientId);
+
+  /// Lists past conversation dates grouped by `log_date` (newest first).
+  Future<List<Map<String, dynamic>>> listPastChatDates({
+    required String patientId,
+  }) =>
+      _repository.listPastChatDates(patientId: patientId);
+
   /// Sends a health query or daily check-in message via the AI Edge Function,
   /// automatically retrying once on transient server/empty responses (`5xx`, `429`, `200` empty).
   Future<Map<String, dynamic>> sendMessage({
@@ -62,6 +72,8 @@ class AiHealthService {
     String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
   }) async {
     try {
       var result = await _repository.sendChatMessage(
@@ -70,6 +82,8 @@ class AiHealthService {
         editLogId: editLogId,
         history: history,
         location: location,
+        language: language,
+        detailLevel: detailLevel,
       );
 
       final rawStatus = result['error_status'];
@@ -87,6 +101,8 @@ class AiHealthService {
           editLogId: editLogId,
           history: history,
           location: location,
+          language: language,
+          detailLevel: detailLevel,
         );
         if (retryResult['is_error'] != true ||
             (retryResult['error_status'] != null &&
@@ -120,6 +136,8 @@ class AiHealthService {
     String? targetDate,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
   }) async {
     await _repository.editMessage(logId: logId, newMessage: updatedMessage);
     return sendMessage(
@@ -128,6 +146,8 @@ class AiHealthService {
       editLogId: logId,
       history: history,
       location: location,
+      language: language,
+      detailLevel: detailLevel,
     );
   }
 

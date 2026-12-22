@@ -119,6 +119,76 @@ class AiDailyLogRepository {
     return session;
   }
 
+  /// Returns the current Asia/Kolkata (UTC+05:30) date as `YYYY-MM-DD`.
+  static String currentIstDateStr([DateTime? now]) {
+    final ist = (now ?? DateTime.now()).toUtc().add(const Duration(hours: 5, minutes: 30));
+    return '${ist.year.toString().padLeft(4, '0')}-${ist.month.toString().padLeft(2, '0')}-${ist.day.toString().padLeft(2, '0')}';
+  }
+
+  /// Returns a warm IST time-of-day greeting (`Good morning` / `afternoon` / `evening`).
+  static String istGreetingForNow([DateTime? now]) {
+    final ist = (now ?? DateTime.now()).toUtc().add(const Duration(hours: 5, minutes: 30));
+    if (ist.hour < 12) return 'Good morning';
+    if (ist.hour < 17) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  /// Fast single-column lookup for the patient's first name for daily greetings.
+  Future<String?> fetchPatientFirstName(String patientId) async {
+    try {
+      await _ensureFreshSession();
+      final row = await client
+          .from('profiles')
+          .select('full_name')
+          .eq('id', patientId)
+          .maybeSingle();
+      final full = (row?['full_name'] ?? '').toString().trim();
+      if (full.isEmpty) return null;
+      return full.split(RegExp(r'\s+')).first;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] fetchPatientFirstName skipped: $e');
+      return null;
+    }
+  }
+
+  /// Returns past chat dates grouped by `log_date` (newest first) with count & preview.
+  Future<List<Map<String, dynamic>>> listPastChatDates({
+    required String patientId,
+  }) async {
+    try {
+      await _ensureFreshSession();
+      final rows = await client
+          .from('careflow_ai_daily_logs')
+          .select('log_date, raw_message, created_at')
+          .eq('patient_id', patientId)
+          .order('log_date', ascending: false)
+          .order('created_at', ascending: false)
+          .limit(300);
+
+      final grouped = <String, Map<String, dynamic>>{};
+      for (final raw in List<Map<String, dynamic>>.from(rows)) {
+        final date = (raw['log_date'] ?? '').toString().trim();
+        if (date.isEmpty) continue;
+        final existing = grouped[date];
+        if (existing == null) {
+          grouped[date] = {
+            'date': date,
+            'count': 1,
+            'preview': (raw['raw_message'] ?? '').toString().trim(),
+          };
+        } else {
+          existing['count'] = (existing['count'] as int) + 1;
+        }
+      }
+      final list = grouped.values.toList()
+        ..sort((a, b) => b['date'].toString().compareTo(a['date'].toString()));
+      return list;
+    } catch (e) {
+      _logError('[AiDailyLogRepository] listPastChatDates failed: $e');
+      return const [];
+    }
+  }
+
   /// Loads daily logs from `careflow_ai_daily_logs`.
   /// Can be filtered by [patientId] and [logDate] (YYYY-MM-DD).
   Future<List<Map<String, dynamic>>> listLogs({
@@ -198,6 +268,8 @@ class AiDailyLogRepository {
     String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
     Duration? timeoutOverride,
   }) async {
     final nowLocal = DateTime.now();
@@ -242,6 +314,8 @@ class AiDailyLogRepository {
       final payload = <String, dynamic>{
         'message': message,
         'local_time': localTimeReadable,
+        'language': language,
+        'detail_level': detailLevel,
       };
       if (targetDate != null) {
         payload['target_date'] = targetDate;

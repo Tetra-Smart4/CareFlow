@@ -38,6 +38,9 @@ class ReportAnalysisService {
     String? doctorId,
     String? appointmentId,
     String? consultationId,
+    String language = 'en',
+    String detailLevel = 'simple',
+    void Function(String stage)? onStageChanged,
   }) =>
       _repository.uploadAndAnalyzeReport(
         patientId: patientId,
@@ -53,6 +56,9 @@ class ReportAnalysisService {
         doctorId: doctorId,
         appointmentId: appointmentId,
         consultationId: consultationId,
+        language: language,
+        detailLevel: detailLevel,
+        onStageChanged: onStageChanged,
       );
 
   /// Indexes a completed consultation summary into `careflow_reports` and

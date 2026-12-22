@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/medication_adherence.dart';
+import '../models/medication_reminder.dart';
 
 class RecoveryProgressSummary {
   final int takenCount;
@@ -89,15 +90,12 @@ class MedicationAdherenceRepository {
 
     var activeCount = 0;
     var maxRemainingDays = 0;
-    final todayDate = DateTime(
-      referenceNow.year,
-      referenceNow.month,
-      referenceNow.day,
-    );
+    final todayDate = MedicationReminder.istToday(override: referenceNow);
 
     for (final rx in prescriptions) {
-      final status = (rx['status'] ?? 'active').toString().toLowerCase();
-      if (status != 'active' && status != 'scheduled') continue;
+      if (!MedicationReminder.isCourseActiveOn(rx, nowOverride: referenceNow)) {
+        continue;
+      }
       activeCount++;
 
       final rxInstr = (rx['instructions'] ?? rx['timing_label'] ?? '')
@@ -111,41 +109,22 @@ class MedicationAdherenceRepository {
         }
       }
 
-      DateTime? endDate;
-      final rawEnd = rx['end_date']?.toString();
-      if (rawEnd != null && rawEnd.isNotEmpty) {
-        final parsed = DateTime.tryParse(rawEnd);
-        if (parsed != null) {
-          endDate = DateTime(parsed.year, parsed.month, parsed.day);
+      final endDate = MedicationReminder.computeCourseEndDate(rx);
+      if (endDate != null) {
+        final diff = endDate.difference(todayDate).inDays + 1;
+        if (diff > maxRemainingDays) {
+          maxRemainingDays = diff;
         }
-      }
-
-      if (endDate == null) {
-        final rawStart = rx['start_date']?.toString() ?? rx['created_at']?.toString();
-        final startParsed =
-            rawStart != null ? DateTime.tryParse(rawStart) : null;
-        final startDay = startParsed != null
-            ? DateTime(startParsed.year, startParsed.month, startParsed.day)
-            : todayDate;
-        final durText = (rx['duration'] ?? '').toString();
-        final match = RegExp(r'(\d+)').firstMatch(durText);
-        final days = match != null ? (int.tryParse(match.group(1)!) ?? 5) : 5;
-        endDate = startDay.add(Duration(days: (days - 1).clamp(0, 90)));
-      }
-
-      final diff = endDate.difference(todayDate).inDays + 1;
-      if (diff > maxRemainingDays) {
-        maxRemainingDays = diff;
       }
     }
 
-    if (maxRemainingDays == 0 && pending > 0) {
+    if (maxRemainingDays == 0 && pending > 0 && activeCount > 0) {
       maxRemainingDays = 1;
     }
 
     final totalDone = taken + missed;
     final pct =
-        totalDone > 0 ? ((taken / totalDone) * 100).round().clamp(0, 100) : 100;
+        totalDone > 0 ? ((taken / totalDone) * 100).round().clamp(0, 100) : 0;
     final timingHint = detectedTiming ?? 'after food';
     final daysPhrase =
         '$maxRemainingDays ${maxRemainingDays == 1 ? 'day' : 'days'}';
@@ -165,10 +144,12 @@ class MedicationAdherenceRepository {
           : 'Taking your remaining doses consistently';
       message =
           'You have taken $pct% of your tablets ($taken of $totalDone), with $missed missed. $courseNote helps stop symptoms from coming back—try taking each dose $timingHint.';
+    } else if (activeCount == 0 && pending == 0) {
+      message = 'No active medicines right now. Finished courses are saved in Completed Courses.';
     } else {
       final medsLabel = activeCount > 0 ? activeCount : 1;
       message =
-          'You have $medsLabel medicine${medsLabel == 1 ? '' : 's'} active${maxRemainingDays > 0 ? ' with $daysPhrase left in your course' : ''}. Tap TAKEN when you finish each dose to track your recovery.';
+          'You have $medsLabel medicine${medsLabel == 1 ? '' : 's'} active${maxRemainingDays > 0 ? ' with $daysPhrase left in your course' : ''}. Tap Mark Taken when you finish each dose to track your recovery.';
     }
 
     return RecoveryProgressSummary(

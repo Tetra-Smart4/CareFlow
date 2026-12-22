@@ -30,13 +30,17 @@ class ReportExtractionRepository {
           .eq('patient_id', patientId)
           .order('report_date', ascending: false);
       reportsMeta = List<Map<String, dynamic>>.from(rawMeta);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[ReportExtractionRepository] careflow_reports list failed: $e');
+    }
 
     List<Map<String, dynamic>> extractions = [];
     try {
       final rawExt = await extractionsFuture;
       extractions = List<Map<String, dynamic>>.from(rawExt);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[ReportExtractionRepository] careflow_report_extractions list failed: $e');
+    }
 
     final metaById = <String, Map<String, dynamic>>{};
     final metaByPath = <String, Map<String, dynamic>>{};
@@ -223,6 +227,9 @@ class ReportExtractionRepository {
     String? doctorId,
     String? appointmentId,
     String? consultationId,
+    String language = 'en',
+    String detailLevel = 'simple',
+    void Function(String stage)? onStageChanged,
   }) async {
     final isReuseStorage =
         existingStoragePath != null && existingStoragePath.trim().isNotEmpty;
@@ -243,6 +250,7 @@ class ReportExtractionRepository {
 
     // 1. Upload binary to Storage unless retrying an already uploaded Storage object
     if (!isReuseStorage) {
+      onStageChanged?.call('Uploading file...');
       await client.storage.from(bucketName).uploadBinary(
             storagePath,
             bytes,
@@ -257,7 +265,9 @@ class ReportExtractionRepository {
     try {
       signedUrl =
           await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[ReportExtractionRepository] createSignedUrl warning: $e');
+    }
 
     final fileBase64 = bytes.isNotEmpty ? base64Encode(bytes) : '';
     final trimmedNote = userNote?.trim();
@@ -271,6 +281,8 @@ class ReportExtractionRepository {
           if (signedUrl != null && signedUrl.isNotEmpty) 'signed_url': signedUrl,
           if (signedUrl != null && signedUrl.isNotEmpty) 'file_url': signedUrl,
           'mime_type': normalizedMime,
+          'language': language,
+          'detail_level': detailLevel,
           if (fileSizeKb.isNotEmpty) 'file_size': fileSizeKb,
           if (includeBase64 && fileBase64.isNotEmpty) 'file_base64': fileBase64,
           if (trimmedNote != null && trimmedNote.isNotEmpty)
@@ -290,216 +302,118 @@ class ReportExtractionRepository {
         };
 
     // 2. Call Edge Function careflow-analyze-report (performs Stage 4 atomic link + extraction)
+    // Never fabricate db_saved: true when the Edge Function fails!
+    onStageChanged?.call('Reading report...');
+    late FunctionResponse res;
+    final canInline =
+        fileBase64.isNotEmpty && bytes.lengthInBytes <= 3500000;
     try {
-      late FunctionResponse res;
-      final canInline =
-          fileBase64.isNotEmpty && bytes.lengthInBytes <= 3500000;
-      try {
-        res = await client.functions.invoke(
-          'careflow-analyze-report',
-          headers: invokeHeaders,
-          body: buildPayload(includeBase64: canInline),
-        );
-      } catch (firstErr) {
-        // Retry without base64 body so Edge Function pulls full-res file from signed_url / Storage
-        if (bytes.lengthInBytes > 1200000) {
-          res = await client.functions.invoke(
-            'careflow-analyze-report',
-            headers: invokeHeaders,
-            body: buildPayload(includeBase64: false),
-          );
-        } else {
-          rethrow;
-        }
-      }
-
-      if (res.status == 413 && bytes.lengthInBytes > 1000000) {
+      res = await client.functions.invoke(
+        'careflow-analyze-report',
+        headers: invokeHeaders,
+        body: buildPayload(includeBase64: canInline),
+      );
+    } catch (firstErr) {
+      // Retry without base64 body so Edge Function pulls full-res file from Storage
+      if (bytes.lengthInBytes > 1200000) {
         res = await client.functions.invoke(
           'careflow-analyze-report',
           headers: invokeHeaders,
           body: buildPayload(includeBase64: false),
         );
+      } else {
+        throw Exception('Report analysis failed: $firstErr');
       }
-
-      Map<String, dynamic>? data;
-      if (res.data is Map) {
-        data = Map<String, dynamic>.from(res.data as Map);
-      } else if (res.data is String) {
-        final decoded = jsonDecode(res.data as String);
-        if (decoded is Map) {
-          data = Map<String, dynamic>.from(decoded);
-        }
-      }
-
-      if (res.status >= 200 &&
-          res.status < 300 &&
-          data != null &&
-          data['success'] == true) {
-        final persistence = data['persistence'] is Map
-            ? Map<String, dynamic>.from(data['persistence'] as Map)
-            : <String, dynamic>{};
-        if (persistence['storage_saved'] == true &&
-            persistence['db_saved'] == true) {
-          final extraction = data['extraction'] is Map
-              ? Map<String, dynamic>.from(data['extraction'] as Map)
-              : Map<String, dynamic>.from(data);
-          extraction['persistence'] = persistence;
-          extraction['retryable'] ??= data['retryable'] == true;
-          extraction['storage_path'] ??= data['storage_path'] ?? storagePath;
-          extraction['mime_type'] ??= data['mime_type'] ?? normalizedMime;
-          extraction['file_url'] ??= data['file_url'] ?? signedUrl;
-          extraction['image_url'] ??= data['image_url'] ??
-              (normalizedMime.startsWith('image/') ? signedUrl : null);
-          if (data['report'] is Map) {
-            extraction['report'] = data['report'];
-          }
-          if (data['structured_data'] is Map) {
-            extraction['structured_data'] ??= data['structured_data'];
-            extraction['extracted_data'] ??= data['structured_data'];
-          }
-          return extraction;
-        }
-        throw Exception(
-          data['error']?.toString() ??
-              'Report analysis completed without verified database persistence.',
-        );
-      }
-
-      throw Exception(
-        data?['error']?.toString() ??
-            'careflow-analyze-report returned HTTP ${res.status}',
-      );
-    } catch (fnError) {
-      debugPrint(
-        '[ReportExtractionRepository] Edge Function error, verifying direct DB archive: $fnError',
-      );
-      final todayStr = DateTime.now().toIso8601String().split('T')[0];
-      final fallbackSignedUrl = signedUrl ??
-          await client.storage.from(bucketName).createSignedUrl(storagePath, 3600);
-      final isImg = normalizedMime.startsWith('image/');
-      final summary =
-          '1. **Document & Lab / Clinic Details:** "$fileName" ($todayStr) was saved safely in CareFlow Storage.\n\n'
-          '2. **Complete Test / Item Breakdown (High, Low & Normal):** The AI reading service is temporarily busy right now, so it could not read your report yet.\n\n'
-          '3. **Simple Home Care & Next Steps:** Tap **Retry Reading Report** below in a few seconds, or show this file at [Nearest Clinics & Hospitals](clinic:search).';
-
-      if (retryReportId != null &&
-          retryReportId.isNotEmpty &&
-          retryExtractionId != null &&
-          retryExtractionId.isNotEmpty) {
-        return {
-          'id': retryExtractionId,
-          'report_id': retryReportId,
-          'file_name': fileName,
-          'storage_path': storagePath,
-          'mime_type': normalizedMime,
-          'report_date': todayStr,
-          'report_type': 'Medical Document',
-          'plain_summary': summary,
-          'signed_url': fallbackSignedUrl,
-          'file_url': fallbackSignedUrl,
-          'image_url': isImg ? fallbackSignedUrl : null,
-          'retryable': true,
-          'persistence': {
-            'storage_saved': true,
-            'db_saved': true,
-            'report_id': retryReportId,
-            'extraction_id': retryExtractionId,
-            'log_id': retryLogId,
-            'ai_fallback': true,
-            'retryable': true,
-          },
-        };
-      }
-
-      final savedReport = await client
-          .from('careflow_reports')
-          .insert({
-            'patient_id': patientId,
-            if (clinicId != null && clinicId.isNotEmpty) 'clinic_id': clinicId,
-            if (doctorId != null && doctorId.isNotEmpty) 'doctor_id': doctorId,
-            if (appointmentId != null && appointmentId.isNotEmpty)
-              'appointment_id': appointmentId,
-            if (consultationId != null && consultationId.isNotEmpty)
-              'consultation_id': consultationId,
-            'title': fileName,
-            'report_type': 'Medical Document',
-            'report_date': todayStr,
-            'description': summary,
-            'summary': summary,
-            'file_url': fallbackSignedUrl,
-            'storage_path': storagePath,
-            'file_name': cleanFileName,
-            'mime_type': normalizedMime,
-            if (fileSizeKb.isNotEmpty) 'file_size': fileSizeKb,
-          })
-          .select()
-          .single();
-
-      final savedExtraction = await client
-          .from('careflow_report_extractions')
-          .insert({
-            'patient_id': patientId,
-            'report_id': savedReport['id'],
-            'file_name': fileName,
-            'storage_path': storagePath,
-            'mime_type': normalizedMime,
-            'report_date': todayStr,
-            'report_type': 'Medical Document',
-            'plain_summary': summary,
-            'extracted_metrics': <Map<String, dynamic>>[],
-            'flagged_findings': <String>[],
-          })
-          .select()
-          .single();
-
-      await client
-          .from('careflow_reports')
-          .update({'extraction_id': savedExtraction['id']})
-          .eq('id', savedReport['id']);
-
-      String? savedLogId;
-      try {
-        final logRow = await client
-            .from('careflow_ai_daily_logs')
-            .insert({
-              'patient_id': patientId,
-              'log_date': todayStr,
-              'raw_message': trimmedNote != null && trimmedNote.isNotEmpty
-                  ? 'Uploaded $fileName: $trimmedNote'
-                  : 'Uploaded medical report: $fileName',
-              'ai_reply': summary,
-              'structured_tags': {
-                'report_id': savedReport['id'],
-                'extraction_id': savedExtraction['id'],
-                'storage_path': storagePath,
-                'file_name': fileName,
-                'mime_type': normalizedMime,
-                'file_url': fallbackSignedUrl,
-                'image_url': isImg ? fallbackSignedUrl : null,
-                'retryable': true,
-              },
-            })
-            .select('id')
-            .maybeSingle();
-        savedLogId = logRow?['id']?.toString();
-      } catch (_) {}
-
-      final result = Map<String, dynamic>.from(savedExtraction);
-      result['signed_url'] = fallbackSignedUrl;
-      result['file_url'] = fallbackSignedUrl;
-      result['image_url'] = isImg ? fallbackSignedUrl : null;
-      result['retryable'] = true;
-      result['persistence'] = {
-        'storage_saved': true,
-        'db_saved': true,
-        'report_id': savedReport['id'],
-        'extraction_id': savedExtraction['id'],
-        'log_id': ?savedLogId,
-        'ai_fallback': true,
-        'retryable': true,
-      };
-      return result;
     }
+
+    if (res.status == 413 && bytes.lengthInBytes > 1000000) {
+      res = await client.functions.invoke(
+        'careflow-analyze-report',
+        headers: invokeHeaders,
+        body: buildPayload(includeBase64: false),
+      );
+    }
+
+    onStageChanged?.call('Saving records...');
+    Map<String, dynamic>? data;
+    if (res.data is Map) {
+      data = Map<String, dynamic>.from(res.data as Map);
+    } else if (res.data is String) {
+      final decoded = jsonDecode(res.data as String);
+      if (decoded is Map) {
+        data = Map<String, dynamic>.from(decoded);
+      }
+    }
+
+    if (res.status >= 200 &&
+        res.status < 300 &&
+        data != null &&
+        data['success'] == true) {
+      final persistence = data['persistence'] is Map
+          ? Map<String, dynamic>.from(data['persistence'] as Map)
+          : <String, dynamic>{};
+      if (persistence['storage_saved'] == true &&
+          persistence['db_saved'] == true) {
+        final extraction = data['extraction'] is Map
+            ? Map<String, dynamic>.from(data['extraction'] as Map)
+            : Map<String, dynamic>.from(data);
+        extraction['persistence'] = persistence;
+        extraction['retryable'] ??= data['retryable'] == true;
+        extraction['storage_path'] ??= data['storage_path'] ?? storagePath;
+        extraction['mime_type'] ??= data['mime_type'] ?? normalizedMime;
+        extraction['file_url'] ??= data['file_url'] ?? signedUrl;
+        extraction['image_url'] ??= data['image_url'] ??
+            (normalizedMime.startsWith('image/') ? signedUrl : null);
+        extraction['overall_status'] ??= data['overall_status'];
+        extraction['confidence'] ??= data['confidence'];
+        extraction['review_status'] ??= data['review_status'] ?? 'draft';
+        extraction['numbered_steps'] ??= data['numbered_steps'];
+        extraction['medicine_drafts'] ??= data['medicine_drafts'];
+        extraction['canonical_metrics'] ??= data['canonical_metrics'];
+        extraction['early_risk_alert'] ??= data['early_risk_alert'];
+        final diag = data['vision_diagnostics'] is Map
+            ? Map<String, dynamic>.from(data['vision_diagnostics'] as Map)
+            : const <String, dynamic>{};
+        if (diag['truncation_detected'] == true) {
+          extraction['truncation_detected'] = true;
+        }
+        if (diag['safety_blocked'] == true) {
+          extraction['safety_blocked'] = true;
+        }
+        if (data['report'] is Map) {
+          extraction['report'] = data['report'];
+        }
+        if (data['structured_data'] is Map) {
+          extraction['structured_data'] ??= data['structured_data'];
+          extraction['extracted_data'] ??= data['structured_data'];
+        }
+        return extraction;
+      }
+      throw Exception(
+        data['error']?.toString() ??
+            'Report analysis completed without verified database persistence.',
+      );
+    }
+
+    throw Exception(
+      data?['error']?.toString() ??
+          'careflow-analyze-report returned HTTP ${res.status}',
+    );
+  }
+
+  /// Updates `review_status` (`'confirmed'` | `'rejected'`) for a draft AI extraction.
+  Future<void> updateReviewStatus({
+    required String extractionId,
+    required String status,
+  }) async {
+    final normalized = status.trim().toLowerCase();
+    if (normalized != 'confirmed' && normalized != 'rejected' && normalized != 'draft') {
+      throw ArgumentError('Invalid review_status: $status');
+    }
+    await client
+        .from('careflow_report_extractions')
+        .update({'review_status': normalized})
+        .eq('id', extractionId);
   }
 
   /// Creates a searchable linked Consultation Summary report in `careflow_reports`

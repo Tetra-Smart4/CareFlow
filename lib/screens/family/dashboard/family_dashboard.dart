@@ -3,6 +3,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../models/medication_adherence.dart';
 import '../../../repositories/family_access_repository.dart';
+import '../../../widgets/common/notification_bell_button.dart';
 import 'package:careflow/widgets/common/lottie_animation.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 
@@ -157,6 +158,10 @@ class _FamilyDashboardState extends State<FamilyDashboard> {
       appBar: AppBar(
         title: const Text('Family Caregiver Portal'),
         actions: [
+          NotificationBellButton(
+            onPressed: () =>
+                Navigator.pushNamed(context, '/shared/notifications'),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             onPressed: _loading ? null : _loadDashboard,

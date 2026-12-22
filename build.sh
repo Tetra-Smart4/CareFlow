@@ -10,5 +10,5 @@ fi
 
 flutter config --enable-web
 flutter pub get
-flutter build web --release --base-href "/"
-flutter build web -t lib/main_admin.dart --release --base-href "/admin/" -o build/web/admin
+flutter build web --release --base-href "/" --no-wasm-dry-run
+flutter build web -t lib/main_admin.dart --release --base-href "/admin/" -o build/web/admin --no-wasm-dry-run

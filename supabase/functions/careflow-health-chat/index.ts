@@ -1,13 +1,42 @@
 import { createClient } from "supabase";
+import {
+  buildGeminiGenerateUrl,
+  buildGeminiThinkingConfig,
+  detailLevelInstruction,
+  extractGeminiCandidateInfo,
+  fetchWithTotalTimeout,
+  getChatModels,
+  getIstDateParts,
+  languageInstruction,
+  normalizeDetailLevel,
+  normalizeLanguage,
+  recordDeadModel,
+  recordNoThinkingModel,
+  recordWorkingModel,
+  sanitizePostgrestFilterValue,
+  shouldSkipThinking,
+} from "../_shared/gemini_config.ts";
+import {
+  buildAiErrorReply,
+  buildInstantGreetingReply,
+  buildInstantSmallTalkReply,
+  buildInstantTimeReply,
+  buildTodayMedicinesReply,
+  classifyFastRoute,
+  extractFirstName,
+  filterFreshMemories,
+  isExplicitHistoryQuery,
+  type ChatRoute,
+} from "../_shared/chat_router.ts";
+import {
+  computeBiomarkerTrends,
+  type BiomarkerTrendDiff,
+} from "../_shared/biomarkers.ts";
 
-const CHAT_GEMINI_MODELS = [
-  "gemini-2.5-flash",
-  "gemini-2.0-flash",
-];
-const CHAT_PER_CALL_TIMEOUT_MS = 4000;
-const CHAT_SUMMARY_TIMEOUT_MS = 2500;
-const CHAT_TOTAL_BUDGET_MS = 9000;
-const DB_QUERY_TIMEOUT_MS = 2500;
+const CHAT_PER_CALL_TIMEOUT_MS = 10000;
+const CHAT_SUMMARY_TIMEOUT_MS = 6000;
+const CHAT_TOTAL_BUDGET_MS = 18000;
+const DB_QUERY_TIMEOUT_MS = 3500;
 
 const VALID_MODES = new Set([
   "general_question",
@@ -28,6 +57,8 @@ const VALID_MEMORY_CATEGORIES = new Set([
   "condition",
   "medication",
   "lifestyle",
+  "report_finding",
+  "observation",
 ]);
 
 const corsHeaders = {
@@ -294,48 +325,12 @@ function normalizeMemoryUpdates(raw: unknown): MemoryUpdate[] {
   return Array.from(deduped.values());
 }
 
-function extractGeminiText(geminiData: Record<string, unknown>): string {
-  const candidates = Array.isArray(geminiData?.candidates)
-    ? geminiData.candidates
-    : [];
-  const firstCandidate =
-    candidates[0] && typeof candidates[0] === "object"
-      ? (candidates[0] as Record<string, unknown>)
-      : null;
-  const content =
-    firstCandidate?.content && typeof firstCandidate.content === "object"
-      ? (firstCandidate.content as Record<string, unknown>)
-      : null;
-  const parts = Array.isArray(content?.parts) ? content.parts : [];
-
-  const nonThoughtTexts = parts
-    .filter(
-      (p: unknown) =>
-        p &&
-        typeof p === "object" &&
-        (p as Record<string, unknown>).thought !== true &&
-        typeof (p as Record<string, unknown>).text === "string",
-    )
-    .map((p: unknown) => String((p as Record<string, unknown>).text));
-
-  if (nonThoughtTexts.length > 0) {
-    return nonThoughtTexts.join("\n").trim();
-  }
-
-  const anyTextPart = parts.find(
-    (p: unknown) =>
-      p &&
-      typeof p === "object" &&
-      typeof (p as Record<string, unknown>).text === "string",
-  ) as Record<string, unknown> | undefined;
-
-  return anyTextPart?.text ? String(anyTextPart.text).trim() : "";
-}
-
 /**
- * Fast bounded multi-model Gemini caller (`gemini-2.5-flash` -> `gemini-2.0-flash`)
- * strictly capped at <= 9s total external LLM budget (`4s` per call, max 2 attempts;
- * or 1 fast `5s` call for personal health summary fast-path).
+ * Bounded multi-model Gemini caller with isolate-level model health caching.
+ * - Never breaks early on HTTP 404/400: marks 404 models dead and tries the next model.
+ * - If HTTP 400 mentions thinkingConfig/thinkingLevel, caches no-thinking for that model
+ *   and retries once without thinkingConfig.
+ * - Caches the last working model so subsequent health questions answer quickly.
  */
 async function callGeminiWithFallback(
   apiKey: string,
@@ -344,79 +339,172 @@ async function callGeminiWithFallback(
     maxAttempts?: number;
     perCallTimeoutMs?: number;
     deadlineMs?: number;
+    maxOutputTokens?: number;
   },
-): Promise<Response | null> {
-  let lastRes: Response | null = null;
-  const maxAttempts = Math.max(1, options?.maxAttempts ?? 2);
+): Promise<{
+  text: string;
+  modelUsed: string;
+  isTruncated: boolean;
+  isBlocked: boolean;
+  lastStatus: number | null;
+  fallbackReason: string | null;
+}> {
+  const models = getChatModels();
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? models.length);
   const perCallTimeoutMs = options?.perCallTimeoutMs ?? CHAT_PER_CALL_TIMEOUT_MS;
   const deadlineMs = options?.deadlineMs ?? Date.now() + CHAT_TOTAL_BUDGET_MS;
+  const maxOutputTokens = options?.maxOutputTokens ?? 3072;
 
   let attempts = 0;
-  for (const model of CHAT_GEMINI_MODELS) {
+  let lastTruncated = false;
+  let lastBlocked = false;
+  let lastStatus: number | null = null;
+  let fallbackReason: string | null = null;
+
+  for (const model of models) {
     if (attempts >= maxAttempts) break;
     const remainingMs = deadlineMs - Date.now();
-    if (remainingMs < 700) break;
+    if (remainingMs < 1000) {
+      fallbackReason = fallbackReason ?? "budget_exhausted";
+      break;
+    }
 
     attempts++;
     const baseGenConfig =
       payload.generationConfig && typeof payload.generationConfig === "object"
         ? (payload.generationConfig as Record<string, unknown>)
         : {};
-    const attemptPayload: Record<string, unknown> = {
-      ...payload,
-      generationConfig: {
-        ...baseGenConfig,
-        maxOutputTokens: 2048,
-        ...(model === "gemini-2.5-flash"
-          ? { thinkingConfig: { thinkingBudget: 0 } }
-          : {}),
-      },
+
+    const sendOnce = async (includeThinking: boolean) => {
+      const attemptPayload: Record<string, unknown> = {
+        ...payload,
+        generationConfig: {
+          ...baseGenConfig,
+          maxOutputTokens,
+          ...(includeThinking ? buildGeminiThinkingConfig(model, "low") : {}),
+        },
+      };
+      return await fetchWithTotalTimeout(
+        buildGeminiGenerateUrl(model),
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(attemptPayload),
+        },
+        Math.min(perCallTimeoutMs, Math.max(1000, deadlineMs - Date.now())),
+      );
     };
 
-    const callTimeoutMs = Math.min(perCallTimeoutMs, remainingMs);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), callTimeoutMs);
-
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: JSON.stringify(attemptPayload),
-      });
-      clearTimeout(timer);
-      lastRes = res;
+      let res = await sendOnce(!shouldSkipThinking(model));
+      lastStatus = res.status;
 
-      if (res.status === 200) {
-        return res;
+      // Auto-recover from HTTP 400 caused by unsupported thinkingConfig/thinkingLevel
+      if (
+        res.status === 400 &&
+        /thinking/i.test(res.bodyText) &&
+        !shouldSkipThinking(model) &&
+        deadlineMs - Date.now() >= 1500
+      ) {
+        recordNoThinkingModel(model);
+        res = await sendOnce(false);
+        lastStatus = res.status;
       }
-      const errBody = await res.text().catch(() => "");
-      console.error(
-        `[careflow-health-chat] Gemini (${model}) HTTP ${res.status}: ${errBody.slice(0, 160)}`,
-      );
-      const isTransient =
-        res.status === 429 ||
-        res.status === 500 ||
-        res.status === 502 ||
-        res.status === 503 ||
-        res.status === 504;
-      if (!isTransient) break;
+
+      if (res.status !== 200) {
+        console.error(
+          JSON.stringify({
+            fn: "careflow-health-chat",
+            event: "gemini_http_error",
+            model,
+            status: res.status,
+            snippet: res.bodyText.slice(0, 140),
+          }),
+        );
+        if (res.status === 404) {
+          recordDeadModel(model);
+          fallbackReason = `http_404_${model}`;
+          continue;
+        }
+        if (res.status === 400) {
+          fallbackReason = `http_400_${model}`;
+          continue;
+        }
+        fallbackReason = `http_${res.status}_${model}`;
+        continue;
+      }
+
+      const geminiData = JSON.parse(res.bodyText) as Record<string, unknown>;
+      const info = extractGeminiCandidateInfo(geminiData);
+      if (info.isBlocked) {
+        console.error(
+          JSON.stringify({
+            fn: "careflow-health-chat",
+            event: "gemini_blocked",
+            model,
+            reason: info.blockReason || info.finishReason,
+          }),
+        );
+        lastBlocked = true;
+        fallbackReason = `blocked_${info.blockReason || info.finishReason}`;
+        break;
+      }
+      if (info.isTruncated) {
+        console.error(
+          JSON.stringify({
+            fn: "careflow-health-chat",
+            event: "gemini_truncated",
+            model,
+          }),
+        );
+        lastTruncated = true;
+        fallbackReason = "max_tokens";
+        continue;
+      }
+      if (!info.text) {
+        fallbackReason = `empty_candidate_${model}`;
+        continue;
+      }
+
+      recordWorkingModel("chat", model);
+      return {
+        text: info.text,
+        modelUsed: model,
+        isTruncated: false,
+        isBlocked: false,
+        lastStatus: 200,
+        fallbackReason: null,
+      };
     } catch (err) {
-      clearTimeout(timer);
+      const msg = err instanceof Error ? err.message : String(err);
+      fallbackReason = /abort/i.test(msg) ? `timeout_${model}` : `error_${model}`;
       console.error(
-        `[careflow-health-chat] Gemini (${model}) error:`,
-        err instanceof Error ? err.message : String(err),
+        JSON.stringify({
+          fn: "careflow-health-chat",
+          event: "gemini_exception",
+          model,
+          reason: fallbackReason,
+        }),
       );
     }
   }
 
-  return lastRes;
+  return {
+    text: "",
+    modelUsed: "",
+    isTruncated: lastTruncated,
+    isBlocked: lastBlocked,
+    lastStatus,
+    fallbackReason: fallbackReason ?? "all_models_failed",
+  };
 }
 
 /**
- * Optional secondary LLM fallback (Groq / OpenRouter) bounded strictly within
- * the shared 9s request LLM deadline when Gemini endpoints are busy.
+ * Optional secondary non-Gemini LLM fallback (Groq) bounded strictly within
+ * the shared request LLM deadline when Gemini endpoints are busy.
  */
 async function callOpenCompatFallback(params: {
   systemPrompt: string;
@@ -425,7 +513,6 @@ async function callOpenCompatFallback(params: {
 }): Promise<string> {
   const { systemPrompt, contents, deadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS } = params;
   const groqKey = Deno.env.get("GROQ_API_KEY")?.trim();
-  const openRouterKey = Deno.env.get("OPENROUTER_API_KEY")?.trim();
 
   const providers: Array<{ url: string; apiKey: string; model: string; name: string }> = [];
   if (groqKey) {
@@ -434,14 +521,6 @@ async function callOpenCompatFallback(params: {
       apiKey: groqKey,
       model: "llama-3.3-70b-versatile",
       name: "Groq",
-    });
-  }
-  if (openRouterKey) {
-    providers.push({
-      url: "https://openrouter.ai/api/v1/chat/completions",
-      apiKey: openRouterKey,
-      model: "google/gemini-2.0-flash-exp:free",
-      name: "OpenRouter",
     });
   }
 
@@ -1508,15 +1587,16 @@ async function stage2Retrieve(params: {
         .order("report_date", { ascending: false })
         .limit(25),
     ),
-    // Report extractions include structured lab details, metrics, diagnosis, medicines & raw_text
+    // Report extractions include structured lab details, review_status, confidence & canonical_metrics
     safeQueryRows(
       "careflow_report_extractions",
       supabaseClient
         .from("careflow_report_extractions")
         .select(
-          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
+          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, canonical_metrics, review_status, extraction_confidence, flagged_findings, raw_text, extracted_data, structured_data, created_at",
         )
         .eq("patient_id", patientId)
+        .neq("review_status", "rejected")
         .order("report_date", { ascending: false })
         .limit(25),
     ),
@@ -1526,9 +1606,10 @@ async function stage2Retrieve(params: {
           supabaseClient
             .from("careflow_report_extractions")
             .select(
-              "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, flagged_findings, raw_text, extracted_data, structured_data, created_at",
+              "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, canonical_metrics, review_status, extraction_confidence, flagged_findings, raw_text, extracted_data, structured_data, created_at",
             )
             .eq("patient_id", patientId)
+            .neq("review_status", "rejected")
             .gte("report_date", rangeStart)
             .lte("report_date", rangeEnd)
             .order("report_date", { ascending: false })
@@ -1552,18 +1633,52 @@ async function stage2Retrieve(params: {
         )
       : Promise.resolve([]),
 
-    // NEARBY HOSPITAL & DOCTOR DISCOVERY
+    // NEARBY HOSPITAL & DOCTOR DISCOVERY (geo/city-filtered first when location available)
     shouldFetchHospitals
-      ? safeQueryRows(
-          "clinics",
-          supabaseClient
-            .from("clinics")
-            .select(
-              "id, name, address, city, state, pincode, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count",
-            )
-            .or("status.eq.approved,is_approved.eq.true")
-            .limit(40),
-        )
+      ? (async () => {
+          const baseCols =
+            "id, name, address, city, state, pincode, phone, clinic_type, status, is_approved, latitude, longitude, rating, review_count";
+          const safeCity = understand.cityHint
+            ? sanitizePostgrestFilterValue(understand.cityHint)
+            : "";
+          if (understand.patientLat !== null && understand.patientLng !== null) {
+            const delta = 0.5;
+            const geoRows = await safeQueryRows(
+              "clinics(geo)",
+              supabaseClient
+                .from("clinics")
+                .select(baseCols)
+                .or("status.eq.approved,is_approved.eq.true")
+                .gte("latitude", understand.patientLat - delta)
+                .lte("latitude", understand.patientLat + delta)
+                .gte("longitude", understand.patientLng - delta)
+                .lte("longitude", understand.patientLng + delta)
+                .limit(50),
+            );
+            if (geoRows.length > 0) return geoRows;
+          }
+          if (safeCity.length >= 2) {
+            const cityRows = await safeQueryRows(
+              "clinics(city)",
+              supabaseClient
+                .from("clinics")
+                .select(baseCols)
+                .or("status.eq.approved,is_approved.eq.true")
+                .ilike("city", `%${safeCity}%`)
+                .limit(50),
+            );
+            if (cityRows.length > 0) return cityRows;
+          }
+          return await safeQueryRows(
+            "clinics(fallback)",
+            supabaseClient
+              .from("clinics")
+              .select(baseCols)
+              .or("status.eq.approved,is_approved.eq.true")
+              .order("rating", { ascending: false })
+              .limit(40),
+          );
+        })()
       : Promise.resolve([]),
     shouldFetchHospitals
       ? safeQueryRows(
@@ -1605,6 +1720,69 @@ async function stage2Retrieve(params: {
             .limit(160),
         )
       : Promise.resolve([]),
+
+    // PHASE 1 ADDED: Primary reminders, actual dose logs, early risk alerts & symptom triage logs
+    safeQueryRows(
+      "medication_reminders",
+      supabaseClient
+        .from("medication_reminders")
+        .select(
+          "id, source, doctor_name, medicine_name, dosage, meal_instruction, reminder_times, start_date, end_date, grace_minutes, is_active, timezone, updated_at",
+        )
+        .eq("patient_id", patientId)
+        .order("updated_at", { ascending: false })
+        .limit(40),
+    ),
+    safeQueryRows(
+      "medication_dose_logs",
+      supabaseClient
+        .from("medication_dose_logs")
+        .select(
+          "id, reminder_id, medicine_name, dosage, scheduled_at, scheduled_time, status, taken_at, reported_at, notes, superseded_at",
+        )
+        .eq("patient_id", patientId)
+        .is("superseded_at", null)
+        .order("scheduled_at", { ascending: false })
+        .limit(60),
+    ),
+    rangeStartIso && rangeEndIso
+      ? safeQueryRows(
+          "medication_dose_logs(range)",
+          supabaseClient
+            .from("medication_dose_logs")
+            .select(
+              "id, reminder_id, medicine_name, dosage, scheduled_at, scheduled_time, status, taken_at, reported_at, notes, superseded_at",
+            )
+            .eq("patient_id", patientId)
+            .is("superseded_at", null)
+            .gte("scheduled_at", rangeStartIso)
+            .lte("scheduled_at", rangeEndIso)
+            .order("scheduled_at", { ascending: false })
+            .limit(60),
+        )
+      : Promise.resolve([]),
+    safeQueryRows(
+      "early_risk_alerts",
+      supabaseClient
+        .from("early_risk_alerts")
+        .select(
+          "id, report_id, risk_category, risk_level, marker_comparison, plain_summary, numbered_actions, recommended_specialty, doctor_reviewed, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(15),
+    ),
+    safeQueryRows(
+      "symptom_triage_logs",
+      supabaseClient
+        .from("symptom_triage_logs")
+        .select(
+          "id, symptoms_input, body_area, is_red_flag, recommended_specialty, triage_steps, created_at",
+        )
+        .eq("patient_id", patientId)
+        .order("created_at", { ascending: false })
+        .limit(10),
+    ),
   ]);
 
   const rawProfileRes = unwrapSettledSingle(settledQueries[0]);
@@ -1634,6 +1812,11 @@ async function stage2Retrieve(params: {
   const doctorsRes = unwrapSettledRows(settledQueries[24]);
   const clinicFeesRes = unwrapSettledRows(settledQueries[25]);
   const availabilityRes = unwrapSettledRows(settledQueries[26]);
+  const medicationRemindersRes = unwrapSettledRows(settledQueries[27]);
+  const medicationDoseLogsRes = unwrapSettledRows(settledQueries[28]);
+  const rangeMedicationDoseLogsRes = unwrapSettledRows(settledQueries[29]);
+  const earlyRiskAlertsRes = unwrapSettledRows(settledQueries[30]);
+  const symptomTriageLogsRes = unwrapSettledRows(settledQueries[31]);
 
   // Fetch doctor profile names if doctor matches are relevant
   let doctorProfiles: Array<Record<string, unknown>> = [];
@@ -1944,8 +2127,15 @@ async function stage2Retrieve(params: {
       r.extracted_data && typeof r.extracted_data === "object"
         ? (r.extracted_data as Record<string, unknown>)
         : {};
-    return sd.person_scope !== "third_person" && ed.person_scope !== "third_person";
+    return (
+      sd.person_scope !== "third_person" &&
+      ed.person_scope !== "third_person" &&
+      String(r.review_status ?? "confirmed").toLowerCase() !== "rejected"
+    );
   });
+
+  const biomarkerTrends: BiomarkerTrendDiff[] =
+    computeBiomarkerTrends(personalReports);
 
   return {
     patientProfile,
@@ -1967,12 +2157,18 @@ async function stage2Retrieve(params: {
     prescriptions: prescriptionsRes,
     rangePrescriptions: rangePrescriptionsRes,
     followups: followupsRes,
+    medicationReminders: medicationRemindersRes,
+    medicationDoseLogs: medicationDoseLogsRes,
+    rangeMedicationDoseLogs: rangeMedicationDoseLogsRes,
     scheduledDoses: scheduledDosesRes,
     adherenceLogs: adherenceRes,
     rangeAdherenceLogs: rangeAdherenceRes,
+    earlyRiskAlerts: earlyRiskAlertsRes,
+    symptomTriageLogs: symptomTriageLogsRes,
     reportsMeta: reportsMetaRes,
     reports: personalReports,
     rangeReports: rangeReportExtractionsRes,
+    biomarkerTrends,
     medicineMatches: medicineMatchesRes,
     recommendedDoctors: recommendedDoctors.slice(0, 5),
     nearbyClinics: nearbyClinics.slice(0, 4),
@@ -2318,18 +2514,62 @@ function buildPersonalHealthDigest(
   let takenDoses = 0;
   let missedDoses = 0;
   let pendingDoses = 0;
-  for (const d of retrieved.scheduledDoses) {
-    const st = String(d.status ?? "").toLowerCase();
-    if (st === "taken") takenDoses++;
-    else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
-    else pendingDoses++;
+  // Prefer primary medication_reminders (with IST end-date check) and medication_dose_logs
+  const istToday = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  for (const rem of retrieved.medicationReminders) {
+    const endDate = rem.end_date ? String(rem.end_date).slice(0, 10) : "";
+    const isEnded = endDate.length === 10 && endDate < istToday;
+    if (rem.is_active !== false && !isEnded) {
+      addMedLine(
+        String(rem.medicine_name ?? ""),
+        String(rem.dosage ?? ""),
+        String(rem.meal_instruction ?? ""),
+      );
+    }
   }
-  for (const a of retrieved.adherenceLogs) {
-    const st = String(a.status ?? "").toLowerCase();
-    if (retrieved.scheduledDoses.length === 0) {
+  if (retrieved.medicationDoseLogs.length > 0) {
+    for (const dl of retrieved.medicationDoseLogs) {
+      const st = String(dl.status ?? "").toLowerCase();
       if (st === "taken") takenDoses++;
       else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
+      else if (st !== "cancelled") pendingDoses++;
     }
+  } else {
+    for (const d of retrieved.scheduledDoses) {
+      const st = String(d.status ?? "").toLowerCase();
+      if (st === "taken") takenDoses++;
+      else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
+      else pendingDoses++;
+    }
+    for (const a of retrieved.adherenceLogs) {
+      const st = String(a.status ?? "").toLowerCase();
+      if (retrieved.scheduledDoses.length === 0) {
+        if (st === "taken") takenDoses++;
+        else if (st === "missed" || st === "not_taken" || st === "skipped") missedDoses++;
+      }
+    }
+  }
+
+  // Enrich labReportsAndNumbers with longitudinal trends & open early risk alerts
+  const trendSnippets = retrieved.biomarkerTrends
+    .slice(0, 3)
+    .map((t) => `**${t.marker}:** ${t.citation}`);
+  const openRiskAlerts = retrieved.earlyRiskAlerts.filter(
+    (a) => a.doctor_reviewed !== true,
+  );
+  if (trendSnippets.length > 0) {
+    labReportsAndNumbers += ` Trend changes: ${trendSnippets.join("; ")}.`;
+  }
+  if (openRiskAlerts.length > 0) {
+    const topAlert = openRiskAlerts[0];
+    const lvl = String(topAlert.risk_level ?? "moderate").toLowerCase();
+    const label =
+      lvl === "high"
+        ? "See a Doctor Soon"
+        : lvl === "moderate"
+          ? "Worth Watching"
+          : "Normal";
+    labReportsAndNumbers += ` Early Risk Alert (**${label}** • ${topAlert.risk_category ?? "General"}): ${topAlert.plain_summary ?? ""}`;
   }
 
   const visitParts: string[] = [];
@@ -2416,7 +2656,10 @@ function buildPersonalHealthDigest(
   }
 
   const hasAbnormalOrAlert =
-    abnormalMetricsCount > 0 || missedDoses > 0 || retrieved.followups.length > 0;
+    abnormalMetricsCount > 0 ||
+    missedDoses > 0 ||
+    retrieved.followups.length > 0 ||
+    retrieved.earlyRiskAlerts.some((a) => a.doctor_reviewed !== true);
   if (hasAbnormalOrAlert) {
     tips.push(
       "Share your flagged lab numbers with a doctor for a routine checkup at [Nearest Clinics & Hospitals](clinic:search).",
@@ -2435,12 +2678,16 @@ function buildPersonalHealthDigest(
       medicines_and_visits: medicinesAndVisits,
       daily_advice: tips.slice(0, 3).join(" "),
       has_abnormal_report_or_alert: hasAbnormalOrAlert,
+      biomarker_trends: retrieved.biomarkerTrends.slice(0, 6).map((t) => t.citation),
+      open_early_risk_alerts: retrieved.earlyRiskAlerts.filter((a) => a.doctor_reviewed !== true).length,
       counts: {
         conditions: conditionLabels.length,
         recent_first_person_symptoms: recentSymptomLabels.length,
         reports: retrieved.reports.length,
         abnormal_metrics: abnormalMetricsCount,
         active_medicines: activeMedStrings.length,
+        medication_reminders: retrieved.medicationReminders.length,
+        medication_dose_logs: retrieved.medicationDoseLogs.length,
         consultations: retrieved.consultations.length,
       },
     },
@@ -2459,7 +2706,7 @@ function buildFallbackResponse(params: {
   shouldLogToTimeline: boolean;
   structuredTags: StructuredTags;
   careDiagram?: CareDiagram;
-} {
+} | null {
   const { message, logDate, understand, retrieved, digest } = params;
   const lower = message.toLowerCase().trim();
   const { dateRange, hasRedFlagTerms, personScope } = understand;
@@ -2917,10 +3164,16 @@ function buildFallbackResponse(params: {
   }
 
   if (lower.includes("missed") || lower.includes("skipped")) {
+    const primarySource =
+      retrieved.rangeMedicationDoseLogs.length > 0
+        ? retrieved.rangeMedicationDoseLogs
+        : retrieved.medicationDoseLogs;
     const source =
-      retrieved.rangeAdherenceLogs.length > 0
-        ? retrieved.rangeAdherenceLogs
-        : retrieved.adherenceLogs;
+      primarySource.length > 0
+        ? primarySource
+        : retrieved.rangeAdherenceLogs.length > 0
+          ? retrieved.rangeAdherenceLogs
+          : retrieved.adherenceLogs;
     const missed = source.filter((a) => {
       const st = String(a.status ?? "").toLowerCase();
       return st === "missed" || st === "skipped" || st === "not_taken";
@@ -2931,7 +3184,7 @@ function buildFallbackResponse(params: {
         response:
           `1. Main finding: No missed or skipped medicine doses were found${dateRange.label ? ` for ${dateRange.label}` : ""}.\n` +
           `2. What it means in simple words: Your recorded dose log looks on track.\n` +
-          `3. Comparison with past records: No gaps flagged in CareFlow adherence logs.\n` +
+          `3. Comparison with past records: No gaps flagged in CareFlow medication logs.\n` +
           `4. Next step to discuss with your doctor: Keep confirming doses daily in Today's Medications.`,
         shouldLogToTimeline: false,
         structuredTags: emptyStructuredTags(),
@@ -2941,7 +3194,7 @@ function buildFallbackResponse(params: {
       .slice(0, 5)
       .map(
         (m) =>
-          `${m.medication_name ?? "Medication"} (${m.status ?? "missed"} on ${String(m.recorded_at ?? m.dose_time ?? "").slice(0, 10) || "recent"})`,
+          `${m.medicine_name ?? m.medication_name ?? "Medication"} (${m.status ?? "missed"} on ${String(m.scheduled_at ?? m.scheduled_time ?? m.recorded_at ?? m.dose_time ?? "").slice(0, 10) || "recent"})`,
       )
       .join(", ");
     return {
@@ -2949,7 +3202,7 @@ function buildFallbackResponse(params: {
       response:
         `1. Main finding: Missed or skipped doses recorded${dateRange.label ? ` (${dateRange.label})` : ""}: ${items}.\n` +
         `2. What it means in simple words: Some scheduled medicine timings were missed.\n` +
-        `3. Comparison with past records: Pulled directly from your medication adherence table.\n` +
+        `3. Comparison with past records: Pulled directly from your medication dose logs.\n` +
         `4. Next step to discuss with your doctor: Ask your doctor before doubling any missed dose.`,
       shouldLogToTimeline: false,
       structuredTags: emptyStructuredTags(),
@@ -3273,23 +3526,9 @@ function buildFallbackResponse(params: {
     };
   }
 
-  const savedConds = retrieved.healthMemory
-    .filter((m) => m.condition_label)
-    .map((m) => String(m.condition_label))
-    .slice(0, 3);
-  const condNote = savedConds.length > 0
-    ? ` Keeping in mind your saved notes (${savedConds.join(", ")}), focus on safe everyday care.`
-    : "";
-
-  return {
-    mode: "general_question",
-    response:
-      `1. **Simple Care & Comfort First:** Take it easy, drink clean water regularly, and watch how your body feels today.${condNote}\n\n` +
-      `2. **Healthy Daily Steps:**\n- Eat light, warm home-cooked food like dal, rice, vegetables, and fresh fruit.\n- Rest well and check your temperature or scheduled medicines.\n- Tell me your exact symptoms (like fever, pain, cough, or diet goal) so I can share more specific steps.\n\n` +
-      `3. **When To Ask a Doctor:** If discomfort lasts more than 2–3 days or gets stronger, speak with a CareFlow doctor at [Nearest Clinics & Hospitals](clinic:search).`,
-    shouldLogToTimeline: false,
-    structuredTags: emptyStructuredTags(),
-  };
+  // Never return a generic "drink clean water / take it easy / ask your doctor"
+  // sick-care template for unrecognized messages or AI failures.
+  return null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -3522,7 +3761,7 @@ Deno.serve(async (req: Request) => {
             '{"diagnosis": "...", "structured_medicines": [{"medicine_name": "...", "dosage": "...", "frequency": "1-0-1", "timing": "After Food", "duration": "5 Days", "instructions": "..."}], ' +
             '"patient_numbered_care_steps": ["1. Plain 5th-grade home-care step...", "2. ..."]}. ' +
             "Use simple everyday English in patient_numbered_care_steps with zero medical jargon.";
-          const gRes = await callGeminiWithFallback(
+          const gResult = await callGeminiWithFallback(
             geminiApiKey,
             {
               systemInstruction: { parts: [{ text: spPrompt }] },
@@ -3533,36 +3772,33 @@ Deno.serve(async (req: Request) => {
               },
             },
             {
-              maxAttempts: 1,
-              perCallTimeoutMs: 4500,
-              deadlineMs: Date.now() + 5000,
+              maxAttempts: 2,
+              perCallTimeoutMs: 8000,
+              deadlineMs: Date.now() + 12000,
+              maxOutputTokens: 2048,
             },
           );
-          if (gRes && gRes.status === 200) {
-            const gJson = (await gRes.json()) as Record<string, unknown>;
-            const txt = extractGeminiText(gJson);
-            if (txt) {
-              const p = JSON.parse(stripJsonFences(String(txt)));
-              if (Array.isArray(p.structured_medicines)) {
-                structuredMeds = p.structured_medicines.map(
-                  (m: Record<string, unknown>) => ({
-                    medicine_name: String(m.medicine_name ?? "").trim(),
-                    dosage: String(m.dosage ?? "1 tablet").trim(),
-                    frequency: String(m.frequency ?? "1-0-1").trim(),
-                    timing: String(m.timing ?? "After Food").trim(),
-                    duration: String(m.duration ?? "5 Days").trim(),
-                    instructions: String(m.instructions ?? "Take after food").trim(),
-                  }),
-                ).filter((m: Record<string, string>) => m.medicine_name.length > 0);
-              }
-              if (Array.isArray(p.patient_numbered_care_steps)) {
-                patientCareSteps = p.patient_numbered_care_steps
-                  .map((s: unknown) => String(s ?? "").trim())
-                  .filter(Boolean);
-              }
-              if (!parsedDiagnosis && p.diagnosis) {
-                parsedDiagnosis = String(p.diagnosis).trim();
-              }
+          if (gResult && gResult.text && !gResult.isTruncated && !gResult.isBlocked) {
+            const p = JSON.parse(stripJsonFences(gResult.text));
+            if (Array.isArray(p.structured_medicines)) {
+              structuredMeds = p.structured_medicines.map(
+                (m: Record<string, unknown>) => ({
+                  medicine_name: String(m.medicine_name ?? "").trim(),
+                  dosage: String(m.dosage ?? "1 tablet").trim(),
+                  frequency: String(m.frequency ?? "1-0-1").trim(),
+                  timing: String(m.timing ?? "After Food").trim(),
+                  duration: String(m.duration ?? "5 Days").trim(),
+                  instructions: String(m.instructions ?? "Take after food").trim(),
+                }),
+              ).filter((m: Record<string, string>) => m.medicine_name.length > 0);
+            }
+            if (Array.isArray(p.patient_numbered_care_steps)) {
+              patientCareSteps = p.patient_numbered_care_steps
+                .map((s: unknown) => String(s ?? "").trim())
+                .filter(Boolean);
+            }
+            if (!parsedDiagnosis && p.diagnosis) {
+              parsedDiagnosis = String(p.diagnosis).trim();
             }
           }
         } catch (spErr) {
@@ -3642,6 +3878,8 @@ Deno.serve(async (req: Request) => {
     const clientLocalTime = body.local_time
       ? body.local_time.toString().trim()
       : null;
+    const language = normalizeLanguage(body.language);
+    const detailLevel = normalizeDetailLevel(body.detail_level);
     const editLogId = body.edit_log_id
       ? body.edit_log_id.toString().trim()
       : null;
@@ -3650,14 +3888,207 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: "Message is required." }, 400);
     }
 
+    const requestStartMs = Date.now();
     const now = new Date();
+    const istParts = getIstDateParts(now);
     const nowIso = now.toISOString();
-    const todayStr = nowIso.split("T")[0];
+    const todayStr = istParts.istDateStr;
     const logDate = explicitTargetDate || todayStr;
     parsedLogDate = logDate;
-    const effectiveCurrentTime = clientLocalTime || nowIso;
+    const effectiveCurrentTime = `${istParts.formattedTime12} (IST), ${istParts.formattedFullDate}`;
+
+    // =========================================================================
+    // FAST INTENT ROUTER (instant <200ms replies, zero stale 30-day memory!)
+    // =========================================================================
+    const fastMatch = !editLogId ? classifyFastRoute(message) : null;
+    if (fastMatch) {
+      let fastReply = "";
+      let fastMode = "casual_chat";
+      let fastRoute: ChatRoute = fastMatch.route;
+      let resolvedCount = 0;
+
+      if (fastMatch.route === "instant_time") {
+        fastReply = buildInstantTimeReply(istParts, language);
+        fastMode = "general_question";
+      } else if (fastMatch.route === "instant_greeting") {
+        const prof = await safeQuerySingle(
+          "profiles(first_name)",
+          supabaseClient
+            .from("profiles")
+            .select("full_name")
+            .eq("id", patientId)
+            .maybeSingle(),
+        );
+        const firstName = extractFirstName(prof?.full_name);
+        fastReply = buildInstantGreetingReply(firstName, istParts, language);
+      } else if (fastMatch.route === "instant_small_talk") {
+        const prof = await safeQuerySingle(
+          "profiles(first_name)",
+          supabaseClient
+            .from("profiles")
+            .select("full_name")
+            .eq("id", patientId)
+            .maybeSingle(),
+        );
+        const firstName = extractFirstName(prof?.full_name);
+        fastReply = buildInstantSmallTalkReply(
+          fastMatch.smallTalkKind ?? "ack",
+          firstName,
+          language,
+        );
+      } else if (fastMatch.route === "today_medicines") {
+        fastMode = "history_recall";
+        const istStartUtc = new Date(`${istParts.istDateStr}T00:00:00+05:30`).toISOString();
+        const istEndUtc = new Date(`${istParts.istDateStr}T23:59:59+05:30`).toISOString();
+        const [rems, doses] = await Promise.all([
+          safeQueryRows(
+            "medication_reminders(fast)",
+            supabaseClient
+              .from("medication_reminders")
+              .select("medicine_name, dosage, meal_instruction, reminder_times, start_date, end_date, is_active")
+              .eq("patient_id", patientId)
+              .order("updated_at", { ascending: false })
+              .limit(30),
+          ),
+          safeQueryRows(
+            "medication_dose_logs(fast)",
+            supabaseClient
+              .from("medication_dose_logs")
+              .select("medicine_name, status, scheduled_at")
+              .eq("patient_id", patientId)
+              .is("superseded_at", null)
+              .gte("scheduled_at", istStartUtc)
+              .lte("scheduled_at", istEndUtc)
+              .limit(40),
+          ),
+        ]);
+        fastReply = buildTodayMedicinesReply({
+          reminders: rems,
+          doseLogs: doses,
+          ist: istParts,
+          language,
+        });
+      } else if (fastMatch.route === "memory_resolved") {
+        fastMode = "health_update";
+        const kw = sanitizePostgrestFilterValue(fastMatch.resolvedKeyword ?? "");
+        if (kw.length >= 3) {
+          const { data: matchedRows } = await supabaseClient
+            .from("careflow_patient_health_memory")
+            .select("id, condition_label")
+            .eq("patient_id", patientId)
+            .eq("is_active", true)
+            .ilike("condition_label", `%${kw}%`)
+            .limit(10);
+          if (Array.isArray(matchedRows) && matchedRows.length > 0) {
+            const ids = matchedRows.map((r) => String(r.id));
+            await supabaseClient
+              .from("careflow_patient_health_memory")
+              .update({
+                is_active: false,
+                last_updated_at: nowIso,
+                notes: `Marked resolved by patient on ${istParts.istDateStr}`,
+              })
+              .eq("patient_id", patientId)
+              .in("id", ids);
+            resolvedCount = ids.length;
+          }
+        }
+        fastReply = resolvedCount > 0
+          ? (language === "te"
+              ? `చాలా మంచి వార్త! మీ పాత "${fastMatch.resolvedKeyword}" నోట్‌ను ముగిసినట్లుగా అప్‌డేట్ చేశాను.`
+              : language === "hi"
+                ? `बहुत अच्छी खबर! मैंने आपके पुराने "${fastMatch.resolvedKeyword}" नोट को ठीक हुआ मार्क कर दिया है।`
+                : `Glad to hear that! I marked your past "${fastMatch.resolvedKeyword}" note as resolved so it will not come up anymore.`)
+          : (language === "te"
+              ? "చాలా మంచి వార్త! మీరు బాగున్నందుకు సంతోషంగా ఉంది."
+              : language === "hi"
+                ? "बहुत अच्छी खबर! यह जानकर खुशी हुई कि आप बेहतर महसूस कर रहे हैं।"
+                : "Glad to hear you are feeling better!");
+      }
+
+      const fastTags = {
+        ...emptyStructuredTags(),
+        mode: fastMode,
+        route: fastRoute,
+        person_scope: "first_person",
+        is_third_person: false,
+        is_timeline_event: false,
+      };
+      const saveFastRes = await withQueryTimeout(
+        "careflow_ai_daily_logs(fast_insert)",
+        supabaseClient
+          .from("careflow_ai_daily_logs")
+          .insert({
+            patient_id: patientId,
+            log_date: todayStr,
+            raw_message: message,
+            ai_reply: fastReply,
+            structured_tags: fastTags,
+          })
+          .select()
+          .maybeSingle(),
+      );
+      const savedFastLog =
+        saveFastRes && !saveFastRes.error
+          ? (saveFastRes.data as Record<string, unknown> | null)
+          : null;
+      const elapsedMs = Date.now() - requestStartMs;
+
+      console.log(
+        JSON.stringify({
+          fn: "careflow-health-chat",
+          route: fastRoute,
+          model: "none",
+          status: 200,
+          elapsed_ms: elapsedMs,
+          fallback_reason: null,
+        }),
+      );
+
+      return jsonResponse({
+        is_error: false,
+        route: fastRoute,
+        elapsed_ms: elapsedMs,
+        mode: fastMode,
+        language,
+        detail_level: detailLevel,
+        person_scope: "first_person",
+        response: fastReply,
+        reply: fastReply,
+        intent: fastMode,
+        log_to_timeline: false,
+        should_log_to_timeline: false,
+        symptoms: [],
+        severity: "",
+        triggers: [],
+        mentioned_medications: [],
+        vitals: [],
+        health_summary: "",
+        memory_updates: [],
+        structured_tags: fastTags,
+        saved_memories: [],
+        recommended_doctors: [],
+        nearby_hospitals: [],
+        medicine_info: [],
+        is_emergency: false,
+        emergency_info: null,
+        log_date: todayStr,
+        saved_log: savedFastLog,
+        persistence: {
+          storage_saved: false,
+          db_saved: Boolean(savedFastLog),
+          memory_saved: true,
+          chat_saved: Boolean(savedFastLog),
+          log_saved: false,
+          log_id: savedFastLog?.id ?? null,
+          memory_count: resolvedCount,
+          error: null,
+        },
+      });
+    }
 
     // STAGE 1: UNDERSTAND
+    const explicitHistory = isExplicitHistoryQuery(message);
     const understand = stage1Understand({
       message,
       explicitTargetDate,
@@ -3669,11 +4100,45 @@ Deno.serve(async (req: Request) => {
     fallbackUnderstand = understand;
 
     // STAGE 2: RETRIEVE
-    const retrieved = await stage2Retrieve({
+    const retrievedRaw = await stage2Retrieve({
       supabaseClient,
       patientId,
       understand,
     });
+
+    // Apply 14/30-day freshness guard to health memory & living AI memory so
+    // stale colds/one-off allergies never leak into unrelated prompts.
+    const freshHealthMem = filterFreshMemories(retrievedRaw.healthMemory, {
+      userMessage: message,
+      explicitHistory,
+      now,
+    });
+    const freshAiMem = filterFreshMemories(retrievedRaw.memories, {
+      userMessage: message,
+      explicitHistory,
+      now,
+    });
+    // Use ONLY today's (IST) chat turns unless user explicitly asks about past history.
+    const todayOnlyLogsChrono = retrievedRaw.firstPersonLogsChrono.filter(
+      (l) => String(l.log_date ?? "") === todayStr,
+    );
+    const retrieved = {
+      ...retrievedRaw,
+      healthMemory: freshHealthMem.fresh,
+      memories: freshAiMem.fresh,
+      firstPersonLogsChrono: explicitHistory
+        ? retrievedRaw.firstPersonLogsChrono
+        : todayOnlyLogsChrono,
+      recentLogsChrono: explicitHistory
+        ? retrievedRaw.recentLogsChrono
+        : retrievedRaw.recentLogsChrono.filter(
+            (l) => String(l.log_date ?? "") === todayStr,
+          ),
+    };
+    const datedStaleNotes = [
+      ...freshHealthMem.datedHistoryNotes,
+      ...freshAiMem.datedHistoryNotes,
+    ];
     const personalDigest = buildPersonalHealthDigest(retrieved, todayStr);
     fallbackDigest = personalDigest;
 
@@ -3739,14 +4204,20 @@ LAYER 2 (TIMELINE & CLINICAL RECORDS - VERIFIED FIRST-PERSON ONLY):
 - Doctor Consultations: ${JSON.stringify(retrieved.consultations)}
 - Consultation Vitals: ${JSON.stringify(retrieved.vitals)}
 - Active/Historical Prescriptions: ${JSON.stringify(retrieved.prescriptions)}
+- Medication Reminders (primary, with IST end_date): ${JSON.stringify(retrieved.medicationReminders)}
+- Medication Dose Logs (primary taken/missed): ${JSON.stringify(retrieved.medicationDoseLogs.slice(0, 40))}
+- Date-Range Medication Dose Logs: ${JSON.stringify(retrieved.rangeMedicationDoseLogs.slice(0, 40))}
 - Follow-ups: ${JSON.stringify(retrieved.followups)}
-- Scheduled Doses: ${JSON.stringify(retrieved.scheduledDoses)}
-- Medication Adherence: ${JSON.stringify(retrieved.adherenceLogs)}
+- Early Risk Alerts: ${JSON.stringify(retrieved.earlyRiskAlerts)}
+- Recent Symptom Triage Logs: ${JSON.stringify(retrieved.symptomTriageLogs)}
+- Legacy Scheduled Doses (fallback): ${JSON.stringify(retrieved.scheduledDoses)}
+- Legacy Medication Adherence (fallback): ${JSON.stringify(retrieved.adherenceLogs)}
 - Date-Range Consultations/Prescriptions/Adherence: ${JSON.stringify({ consultations: retrieved.rangeConsultations, prescriptions: retrieved.rangePrescriptions, adherence: retrieved.rangeAdherenceLogs })}
 
-LAYER 3 (VERIFIED REPORTS):
+LAYER 3 (VERIFIED REPORTS & DETERMINISTIC BIOMARKER TRENDS):
 - Report Records (careflow_reports): ${JSON.stringify(promptReportsMeta)}
-- Report Extractions (careflow_report_extractions, newest 10 compact): ${JSON.stringify(promptReportExtractions)}
+- Report Extractions (careflow_report_extractions, newest 10 compact, rejected excluded): ${JSON.stringify(promptReportExtractions)}
+- Verified Cross-Date Biomarker Trends (canonical units ONLY): ${JSON.stringify(retrieved.biomarkerTrends)}
 - Date-Range Reports: ${JSON.stringify(retrieved.rangeReports.slice(0, 10))}
 
 INTERNAL VERIFIED MEDICINE CATALOGUE MATCHES (PMBI):
@@ -3756,8 +4227,15 @@ NEARBY APPROVED DOCTORS & CLINICS:
 - Ranked Doctor Matches: ${JSON.stringify(retrieved.recommendedDoctors)}
 - Nearest Approved Hospitals & Clinics (with phone numbers & distance): ${JSON.stringify(retrieved.nearbyClinics)}
 
-5TH-GRADE SIMPLE LANGUAGE & STRUCTURED REPLY RULES (MANDATORY):
-- ALWAYS write in very simple, everyday words and short numbered statements so a child or an elderly grandparent understands effortlessly.
+LANGUAGE, READING LEVEL & TRAFFIC-LIGHT RULES (MANDATORY):
+- ${languageInstruction(language)}
+- ${detailLevelInstruction(detailLevel)}
+- Match length to the question: 1–2 short lines for simple questions/greetings; crisp left-aligned numbered points (1–2 plain sentences each) only for health/report explanations.
+- Do NOT mention stale past colds, fevers, or one-off allergy notes unless explicitly present in Layer 1 below. Whenever referencing an older note (with \`_needs_active_check: true\`), ALWAYS state its exact saved date and how many days ago it was logged, and ask if it is still active or resolved.
+- Aged/Historical notes flagged for check: ${JSON.stringify(datedStaleNotes)}
+- ALWAYS write in very simple, everyday words and short numbered statements so children, young adults, and elderly users understand effortlessly.
+- When citing ANY saved lab value, vital, or trend, cite the exact saved date and value in bracket format like \`[2026-12-11: 12.1 g/dL]\` and compare trends over time using Verified Cross-Date Biomarker Trends. Never compare readings whose units differ.
+- Frame findings clearly with a calm traffic-light tone: **Normal**, **Worth Watching**, or **See a Doctor Soon**.
 - NEVER use complex medical jargon or clumsy long paragraphs (say "high blood sugar" instead of "hyperglycemia", "throat infection" instead of "acute pharyngitis", "swelling" instead of "edema", "high blood pressure" instead of "hypertension", "low red blood cells" instead of "anemia").
 - ONLY answer what the user actually asked—do not dump extra unrelated explanations unless the user explicitly asks for more details.
 - NEVER include internal logging or status phrases like "Logged health details", "Moderate symptom", or "Verified and saved health" inside your reply text.
@@ -3858,11 +4336,18 @@ SAFETY & PERSISTENCE RULES:
       understand.isMedicineIntent && retrieved.medicineMatches.length > 0;
 
     const llmDeadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS;
+    let truncationDetected = false;
+    let safetyBlocked = false;
+    let modelUsed = "none";
+    let fallbackReason: string | null = null;
+    let llmStatus: number | null = null;
 
-    // Instant <1s verified database path for personal health summaries ("say about me", "my health", etc.)
-    // so full health summaries never stall waiting on external LLM latency.
-    if (geminiApiKey && !understand.isPersonalHealthSummaryIntent) {
-      const geminiRes = await callGeminiWithFallback(
+    // Instant verified database path for personal health summaries ("say about me", "my health", etc.)
+    // when language is English so full summaries never stall waiting on external LLM latency.
+    const useSummaryFastPath =
+      understand.isPersonalHealthSummaryIntent && language === "en";
+    if (geminiApiKey && !useSummaryFastPath) {
+      const geminiResult = await callGeminiWithFallback(
         geminiApiKey,
         {
           systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -3884,118 +4369,121 @@ SAFETY & PERSISTENCE RULES:
         },
         understand.isPersonalHealthSummaryIntent
           ? {
-              maxAttempts: 1,
+              maxAttempts: 2,
               perCallTimeoutMs: CHAT_SUMMARY_TIMEOUT_MS,
-              deadlineMs: Date.now() + CHAT_SUMMARY_TIMEOUT_MS,
+              deadlineMs: Date.now() + CHAT_SUMMARY_TIMEOUT_MS + 3000,
+              maxOutputTokens: 3072,
             }
           : {
-              maxAttempts: 2,
               perCallTimeoutMs: CHAT_PER_CALL_TIMEOUT_MS,
               deadlineMs: llmDeadlineMs,
+              maxOutputTokens: 3072,
             },
       );
 
-      if (geminiRes && geminiRes.status === 200) {
-        const geminiData = (await geminiRes.json()) as Record<string, unknown>;
-        const candidateText = extractGeminiText(geminiData);
+      truncationDetected = geminiResult.isTruncated;
+      safetyBlocked = geminiResult.isBlocked;
+      llmStatus = geminiResult.lastStatus;
+      fallbackReason = geminiResult.fallbackReason;
+      if (geminiResult.modelUsed) modelUsed = geminiResult.modelUsed;
 
-        if (candidateText) {
-          try {
-            const parsed = JSON.parse(stripJsonFences(String(candidateText)));
-            const rawMode = String(parsed.mode ?? parsed.intent ?? "")
-              .trim()
-              .toLowerCase();
-            const rawLogFlag =
-              parsed.log_to_timeline === true ||
-              parsed.should_log_to_timeline === true;
+      if (geminiResult && geminiResult.text && !geminiResult.isTruncated && !geminiResult.isBlocked) {
+        const candidateText = geminiResult.text;
+        try {
+          const parsed = JSON.parse(stripJsonFences(String(candidateText)));
+          const rawMode = String(parsed.mode ?? parsed.intent ?? "")
+            .trim()
+            .toLowerCase();
+          const rawLogFlag =
+            parsed.log_to_timeline === true ||
+            parsed.should_log_to_timeline === true;
 
-            mode = VALID_MODES.has(rawMode)
-              ? rawMode
-              : rawLogFlag
-                ? "health_update"
-                : "general_question";
+          mode = VALID_MODES.has(rawMode)
+            ? rawMode
+            : rawLogFlag
+              ? "health_update"
+              : "general_question";
 
-            reply = String(parsed.response ?? parsed.reply ?? "").trim();
-            shouldLogToTimeline =
-              TIMELINE_LOGGABLE_MODES.has(mode) && rawLogFlag;
+          reply = String(parsed.response ?? parsed.reply ?? "").trim();
+          shouldLogToTimeline =
+            TIMELINE_LOGGABLE_MODES.has(mode) && rawLogFlag;
 
-            if (
-              mode === "doctor_recommendation" ||
-              parsed.include_doctor_cards === true ||
-              (understand.hasRedFlagTerms &&
-                retrieved.recommendedDoctors.length > 0) ||
-              (understand.isPregnancyTerminationIntent &&
-                retrieved.recommendedDoctors.length > 0)
-            ) {
-              includeDoctorCards = retrieved.recommendedDoctors.length > 0;
-            }
-            if (
-              mode === "medicine_query" ||
-              parsed.include_medicine_cards === true
-            ) {
-              includeMedicineCards = retrieved.medicineMatches.length > 0;
-            }
-
-            if (parsed.care_diagram && typeof parsed.care_diagram === "object") {
-              const cd = parsed.care_diagram as Record<string, unknown>;
-              if (Array.isArray(cd.steps) && cd.steps.length > 0) {
-                careDiagram = {
-                  title: String(cd.title || "CareFlow Visual Care Guide").trim(),
-                  subtitle: String(cd.subtitle || "").trim(),
-                  tip: String(cd.tip || "").trim(),
-                  steps: cd.steps.slice(0, 6).map((s: unknown, idx: number) => {
-                    const stepObj = (s && typeof s === "object" ? s : {}) as Record<string, unknown>;
-                    return {
-                      step: Number(stepObj.step) || idx + 1,
-                      title: String(stepObj.title || `Step ${idx + 1}`).trim(),
-                      caption: String(stepObj.caption || "").trim(),
-                      icon_name: String(stepObj.icon_name || "wellness").trim(),
-                    };
-                  }),
-                };
-              }
-            }
-
-            const rawTags =
-              parsed.structured_tags && typeof parsed.structured_tags === "object"
-                ? (parsed.structured_tags as Record<string, unknown>)
-                : {};
-            const sev = String(parsed.severity ?? rawTags.severity ?? "")
-              .trim()
-              .toLowerCase();
-            structuredTags = {
-              symptoms: cleanStringArray(parsed.symptoms ?? rawTags.symptoms),
-              severity: ["mild", "moderate", "severe"].includes(sev) ? sev : "",
-              triggers: cleanStringArray(parsed.triggers ?? rawTags.triggers),
-              meds_mentioned: cleanStringArray(
-                parsed.mentioned_medications ??
-                  parsed.meds_mentioned ??
-                  rawTags.mentioned_medications ??
-                  rawTags.meds_mentioned,
-              ),
-              summary: String(
-                parsed.health_summary ??
-                  rawTags.health_summary ??
-                  rawTags.summary ??
-                  "",
-              ).trim(),
-            };
-
-            memoryUpdates = normalizeMemoryUpdates(parsed.memory_updates);
-          } catch (parseErr) {
-            console.error(
-              "[careflow-health-chat] Failed to parse Gemini JSON:",
-              parseErr,
-            );
-            reply = String(candidateText).trim();
-            mode = "general_question";
-            shouldLogToTimeline = false;
+          if (
+            mode === "doctor_recommendation" ||
+            parsed.include_doctor_cards === true ||
+            (understand.hasRedFlagTerms &&
+              retrieved.recommendedDoctors.length > 0) ||
+            (understand.isPregnancyTerminationIntent &&
+              retrieved.recommendedDoctors.length > 0)
+          ) {
+            includeDoctorCards = retrieved.recommendedDoctors.length > 0;
           }
+          if (
+            mode === "medicine_query" ||
+            parsed.include_medicine_cards === true
+          ) {
+            includeMedicineCards = retrieved.medicineMatches.length > 0;
+          }
+
+          if (parsed.care_diagram && typeof parsed.care_diagram === "object") {
+            const cd = parsed.care_diagram as Record<string, unknown>;
+            if (Array.isArray(cd.steps) && cd.steps.length > 0) {
+              careDiagram = {
+                title: String(cd.title || "CareFlow Visual Care Guide").trim(),
+                subtitle: String(cd.subtitle || "").trim(),
+                tip: String(cd.tip || "").trim(),
+                steps: cd.steps.slice(0, 6).map((s: unknown, idx: number) => {
+                  const stepObj = (s && typeof s === "object" ? s : {}) as Record<string, unknown>;
+                  return {
+                    step: Number(stepObj.step) || idx + 1,
+                    title: String(stepObj.title || `Step ${idx + 1}`).trim(),
+                    caption: String(stepObj.caption || "").trim(),
+                    icon_name: String(stepObj.icon_name || "wellness").trim(),
+                  };
+                }),
+              };
+            }
+          }
+
+          const rawTags =
+            parsed.structured_tags && typeof parsed.structured_tags === "object"
+              ? (parsed.structured_tags as Record<string, unknown>)
+              : {};
+          const sev = String(parsed.severity ?? rawTags.severity ?? "")
+            .trim()
+            .toLowerCase();
+          structuredTags = {
+            symptoms: cleanStringArray(parsed.symptoms ?? rawTags.symptoms),
+            severity: ["mild", "moderate", "severe"].includes(sev) ? sev : "",
+            triggers: cleanStringArray(parsed.triggers ?? rawTags.triggers),
+            meds_mentioned: cleanStringArray(
+              parsed.mentioned_medications ??
+                parsed.meds_mentioned ??
+                rawTags.mentioned_medications ??
+                rawTags.meds_mentioned,
+            ),
+            summary: String(
+              parsed.health_summary ??
+                rawTags.health_summary ??
+                rawTags.summary ??
+                "",
+            ).trim(),
+          };
+
+          memoryUpdates = normalizeMemoryUpdates(parsed.memory_updates);
+        } catch (parseErr) {
+          console.error(
+            "[careflow-health-chat] Failed to parse Gemini JSON:",
+            parseErr,
+          );
+          reply = String(candidateText).trim();
+          mode = "general_question";
+          shouldLogToTimeline = false;
         }
       }
     }
 
-    if (!reply && !understand.isPersonalHealthSummaryIntent) {
+    if (!reply && !useSummaryFastPath && !safetyBlocked) {
       const altText = await callOpenCompatFallback({
         systemPrompt,
         contents: conversationContents,
@@ -4019,6 +4507,7 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
+    let isAiError = false;
     if (!reply) {
       const fb = buildFallbackResponse({
         message,
@@ -4027,17 +4516,36 @@ SAFETY & PERSISTENCE RULES:
         retrieved,
         digest: personalDigest,
       });
-      mode = fb.mode;
-      reply = fb.response;
-      shouldLogToTimeline = fb.shouldLogToTimeline;
-      structuredTags = fb.structuredTags;
-      careDiagram = fb.careDiagram ?? careDiagram;
-      includeDoctorCards =
-        (mode === "doctor_recommendation" || understand.isDoctorIntent) &&
-        retrieved.recommendedDoctors.length > 0;
-      includeMedicineCards =
-        mode === "medicine_query" && retrieved.medicineMatches.length > 0;
+      if (fb) {
+        mode = fb.mode;
+        reply = fb.response;
+        shouldLogToTimeline = fb.shouldLogToTimeline;
+        structuredTags = fb.structuredTags;
+        careDiagram = fb.careDiagram ?? careDiagram;
+        includeDoctorCards =
+          (mode === "doctor_recommendation" || understand.isDoctorIntent) &&
+          retrieved.recommendedDoctors.length > 0;
+        includeMedicineCards =
+          mode === "medicine_query" && retrieved.medicineMatches.length > 0;
+        if (!fallbackReason) fallbackReason = "deterministic_handler";
+      } else {
+        // Honest AI failure reply — NEVER send a fake "drink clean water" sick-care fallback!
+        isAiError = true;
+        mode = "general_question";
+        reply = buildAiErrorReply(language);
+        shouldLogToTimeline = false;
+        structuredTags = emptyStructuredTags();
+        fallbackReason = fallbackReason ?? (geminiApiKey ? "ai_unreachable" : "missing_gemini_key");
+      }
     }
+
+    const finalRoute: ChatRoute = isAiError
+      ? "ai_error"
+      : understand.hasRedFlagTerms
+        ? "emergency"
+        : explicitHistory || understand.isPersonalHealthSummaryIntent || mode === "history_recall"
+          ? "history_recall"
+          : "health_ai";
 
     // Hard enforce Strict First-Person-Only Health Timeline & Memory Rule
     if (understand.personScope === "third_person") {
@@ -4072,82 +4580,10 @@ SAFETY & PERSISTENCE RULES:
       }
     }
 
-    // Ensure educational diagram card + optional AI image generation when diagram/image requested
-    if (understand.isImageOrDiagramIntent) {
-      if (!careDiagram) {
-        careDiagram = buildCareDiagramForQuery(message);
-      }
-      const imgRemainingMs = llmDeadlineMs - Date.now();
-      if (geminiApiKey && imgRemainingMs >= 1500) {
-        try {
-          const imgController = new AbortController();
-          const imgTimeout = setTimeout(
-            () => imgController.abort(),
-            Math.min(3500, imgRemainingMs),
-          );
-          const imgRes = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp-image-generation:generateContent?key=${geminiApiKey}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              signal: imgController.signal,
-              body: JSON.stringify({
-                contents: [
-                  {
-                    role: "user",
-                    parts: [
-                      {
-                        text: `Create a clean, child-friendly, flat healthcare illustration diagram with minimal labels and calming colors on white background for: ${careDiagram.title}. Safe educational health care diagram only.`,
-                      },
-                    ],
-                  },
-                ],
-                generationConfig: {
-                  responseModalities: ["IMAGE", "TEXT"],
-                },
-              }),
-            },
-          );
-          clearTimeout(imgTimeout);
-          if (imgRes.ok) {
-            const imgJson = await imgRes.json();
-            const parts = imgJson?.candidates?.[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-              const imgPart = parts.find(
-                (p: Record<string, unknown>) =>
-                  p?.inlineData &&
-                  typeof (p.inlineData as Record<string, unknown>).data === "string",
-              );
-              if (imgPart?.inlineData?.data) {
-                const base64 = String(imgPart.inlineData.data);
-                const mime = String(imgPart.inlineData.mimeType || "image/png");
-                const binStr = atob(base64);
-                const bytes = new Uint8Array(binStr.length);
-                for (let i = 0; i < binStr.length; i++) {
-                  bytes[i] = binStr.charCodeAt(i);
-                }
-                const storagePath = `${patientId}/diagrams/careflow_${Date.now()}.png`;
-                const { error: upErr } = await supabaseClient.storage
-                  .from("careflow-reports")
-                  .upload(storagePath, bytes, {
-                    contentType: mime,
-                    upsert: true,
-                  });
-                if (!upErr) {
-                  const { data: signed } = await supabaseClient.storage
-                    .from("careflow-reports")
-                    .createSignedUrl(storagePath, 3600 * 24);
-                  if (signed?.signedUrl) {
-                    generatedImageUrl = signed.signedUrl;
-                  }
-                }
-              }
-            }
-          }
-        } catch (imgErr) {
-          console.log("[careflow-health-chat] Optional raster image fallback to structured care_diagram:", imgErr);
-        }
-      }
+    // Ensure structured educational care_diagram card (no retired image-gen endpoint
+    // and no AI-generated images mixed into PHI bucket 'careflow-reports').
+    if (understand.isImageOrDiagramIntent && !careDiagram) {
+      careDiagram = buildCareDiagramForQuery(message);
     }
 
     // STAGE 4: UPDATE & SAVE (STRICT FIRST-PERSON-ONLY HEALTH MEMORY + CHAT HISTORY)
@@ -4302,20 +4738,30 @@ SAFETY & PERSISTENCE RULES:
           for (const c of contacts) {
             if (c.caretaker_user_id) {
               caretakerUserIds.add(String(c.caretaker_user_id));
-            } else if (c.phone || c.caretaker_email) {
-              const orParts: string[] = [];
-              if (c.phone) orParts.push(`phone.eq.${String(c.phone).trim()}`);
-              if (c.caretaker_email) {
-                orParts.push(`email.ilike.${String(c.caretaker_email).trim()}`);
-              }
-              if (orParts.length > 0) {
-                const { data: prMatches } = await notifyClient
+            } else {
+              const cleanPhone = sanitizePostgrestFilterValue(c.phone);
+              const cleanEmail = sanitizePostgrestFilterValue(c.caretaker_email);
+              // Separate parameterized queries prevent PostgREST `.or()` filter injection.
+              if (cleanPhone.length >= 6) {
+                const { data: phoneMatches } = await notifyClient
                   .from("profiles")
                   .select("id")
-                  .or(orParts.join(","))
+                  .eq("phone", cleanPhone)
                   .limit(3);
-                if (Array.isArray(prMatches)) {
-                  for (const pr of prMatches) {
+                if (Array.isArray(phoneMatches)) {
+                  for (const pr of phoneMatches) {
+                    if (pr?.id) caretakerUserIds.add(String(pr.id));
+                  }
+                }
+              }
+              if (cleanEmail.length >= 5 && cleanEmail.includes("@")) {
+                const { data: emailMatches } = await notifyClient
+                  .from("profiles")
+                  .select("id")
+                  .ilike("email", cleanEmail)
+                  .limit(3);
+                if (Array.isArray(emailMatches)) {
+                  for (const pr of emailMatches) {
                     if (pr?.id) caretakerUserIds.add(String(pr.id));
                   }
                 }
@@ -4414,16 +4860,26 @@ SAFETY & PERSISTENCE RULES:
       if (!editRes || editRes.error || !editRes.data) {
         console.error(
           "[careflow-health-chat] Error editing log row:",
-          editRes?.error ?? "timeout",
+          editRes?.error?.message ?? "not found or timeout",
         );
-        logErrorMessage = editRes?.error?.message || "Failed to update edited message.";
-      } else {
-        savedLog = editRes.data as Record<string, unknown>;
-        chatSaved = true;
+        return jsonResponse(
+          {
+            is_error: true,
+            error:
+              editRes?.error?.message ||
+              "Failed to update edited message; no duplicate entry was created.",
+            persistence: {
+              db_saved: false,
+              chat_saved: false,
+              log_id: editLogId,
+            },
+          },
+          500,
+        );
       }
-    }
-
-    if (!editLogId || !chatSaved) {
+      savedLog = editRes.data as Record<string, unknown>;
+      chatSaved = true;
+    } else {
       const insertRes = await withQueryTimeout(
         "careflow_ai_daily_logs(insert)",
         supabaseClient
@@ -4453,13 +4909,33 @@ SAFETY & PERSISTENCE RULES:
     }
 
     const logSaved = shouldLogToTimeline && chatSaved;
-    const dbSaved = (memorySaved && chatSaved) || understand.isPersonalHealthSummaryIntent;
+    const dbSaved = !isAiError && ((memorySaved && chatSaved) || understand.isPersonalHealthSummaryIntent);
     const persistenceError = memoryErrorMessage || logErrorMessage;
+    const elapsedMs = Date.now() - requestStartMs;
+
+    console.log(
+      JSON.stringify({
+        fn: "careflow-health-chat",
+        route: finalRoute,
+        model: modelUsed,
+        status: llmStatus ?? (isAiError ? 503 : 200),
+        elapsed_ms: elapsedMs,
+        fallback_reason: fallbackReason,
+      }),
+    );
 
     return jsonResponse({
       // Standardized v2 response fields
-      is_error: false,
+      is_error: isAiError,
+      retryable: isAiError,
+      route: finalRoute,
+      elapsed_ms: elapsedMs,
       mode,
+      language,
+      detail_level: detailLevel,
+      truncation_detected: truncationDetected,
+      safety_blocked: safetyBlocked,
+      biomarker_trends: retrieved.biomarkerTrends.slice(0, 6),
       person_scope: understand.personScope,
       response: reply,
       log_to_timeline: shouldLogToTimeline,

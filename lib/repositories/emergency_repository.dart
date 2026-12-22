@@ -63,6 +63,26 @@ class EmergencyRepository {
     }
   }
 
+  Future<void> update(String id, Map<String, dynamic> updates) async {
+    try {
+      await client.from('emergency_contacts').update(updates).eq('id', id);
+    } catch (_) {
+      final stripped = Map<String, dynamic>.from(updates)
+        ..remove('notify_on_missed_dose')
+        ..remove('caretaker_email');
+      if (stripped.isNotEmpty) {
+        try {
+          await client.from('emergency_contacts').update(stripped).eq('id', id);
+        } catch (_) {
+          await client
+              .from('careflow_emergency_contacts')
+              .update(updates)
+              .eq('id', id);
+        }
+      }
+    }
+  }
+
   Future<void> delete(String id) async {
     try {
       await client.from('emergency_contacts').delete().eq('id', id);

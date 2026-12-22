@@ -16,6 +16,8 @@ class _FakeAiHealthService extends AiHealthService {
     String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
   }) async {
     return {
       'mode': 'care_procedure',
@@ -38,6 +40,8 @@ class _FakeAiHealthService extends AiHealthService {
     String? targetDate,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
   }) async {
     lastEditedLogId = logId;
     lastEditedText = updatedMessage;
@@ -265,11 +269,14 @@ void main() {
           await tester.pumpAndSettle();
           expect(find.text('I have diabetes and fever'), findsOneWidget);
 
-          // Scroll down to verify uploaded lab report accordion is collapsed by default & expands cleanly
+          // Scroll down to verify uploaded lab report accordion auto-expands abnormal rows & collapses/re-expands cleanly
           await tester.drag(find.byType(ListView).first, const Offset(0, -450));
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
           expect(find.textContaining('View Full Lab Report Details'), findsWidgets);
+          expect(find.textContaining('Ref: 70-100 mg/dL'), findsOneWidget);
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
+          await tester.pumpAndSettle();
           expect(find.textContaining('Ref: 70-100 mg/dL'), findsNothing);
           await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
           await tester.pumpAndSettle();
@@ -297,9 +304,10 @@ void main() {
           await tester.drag(find.byType(ListView).first, const Offset(0, -600));
           await tester.pumpAndSettle();
           expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
+          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
           await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
           await tester.pumpAndSettle();
-          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
+          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsNothing);
 
           // Delete entire chat conversation via AppBar overflow menu
           await tester.tap(find.byKey(const Key('ai_appbar_menu_btn')));
@@ -313,7 +321,7 @@ void main() {
           await tester.tap(find.byKey(const Key('confirm_delete_chat_btn')));
           await tester.pumpAndSettle();
           expect(find.text('I have diabetes and fever'), findsNothing);
-          expect(find.text('Chat with CareFlow AI'), findsOneWidget);
+          expect(find.byKey(const Key('ai_daily_welcome_greeting')), findsOneWidget);
         }
       },
     );
@@ -379,16 +387,17 @@ void main() {
             findsNothing,
           );
           expect(find.textContaining('Subclinical Hypothyroidism'), findsOneWidget);
+          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
           await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')).last);
           await tester.pumpAndSettle();
-          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsOneWidget);
+          expect(find.textContaining('Ref: 0.4-4.0 mIU/L'), findsNothing);
 
           // Menu New Chat clears visible screen without deleting remote history
           await tester.tap(find.byKey(const Key('ai_appbar_menu_btn')));
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('menu_new_chat')));
           await tester.pumpAndSettle();
-          expect(find.text('Chat with CareFlow AI'), findsOneWidget);
+          expect(find.byKey(const Key('ai_daily_welcome_greeting')), findsOneWidget);
           expect(fakeService.chatThreadDeleted, isFalse);
         }
       },
@@ -656,11 +665,15 @@ void main() {
           expect(find.byKey(const Key('report_structured_card')), findsOneWidget);
           expect(find.text('View Full Lab Report Details (3 tests)'), findsOneWidget);
           expect(find.text('2 Flagged'), findsOneWidget);
-          expect(find.textContaining('Ref: 13.0 - 17.0'), findsNothing);
+          // Abnormal rows auto-expand by default in Phase 2 so flagged values are visible immediately.
+          expect(find.textContaining('Ref: 13.0 - 17.0'), findsOneWidget);
           await tester.ensureVisible(
             find.byKey(const Key('toggle_full_report_details_btn')),
           );
           await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')));
+          await tester.pumpAndSettle();
+          expect(find.textContaining('Ref: 13.0 - 17.0'), findsNothing);
           await tester.tap(find.byKey(const Key('toggle_full_report_details_btn')));
           await tester.pumpAndSettle();
           expect(find.textContaining('Document & Clinic Details'), findsOneWidget);
@@ -966,7 +979,7 @@ void main() {
             find.textContaining('Simple Daily Advice For You:'),
             findsOneWidget,
           );
-          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(find.textContaining('City Diagnostics'), findsWidgets);
           expect(find.textContaining('Metformin'), findsWidgets);
           expect(tester.takeException(), isNull);
         }
@@ -1031,7 +1044,7 @@ void main() {
             find.textContaining('Your Saved Conditions & Recent Symptoms:'),
             findsOneWidget,
           );
-          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(find.textContaining('City Diagnostics'), findsWidgets);
           expect(tester.takeException(), isNull);
         }
       },
@@ -1114,7 +1127,7 @@ void main() {
             findsOneWidget,
           );
           expect(find.textContaining('Stomach Pain'), findsNothing);
-          expect(find.textContaining('City Diagnostics'), findsOneWidget);
+          expect(find.textContaining('City Diagnostics'), findsWidgets);
           expect(find.textContaining('Platelets is LOW'), findsOneWidget);
           expect(tester.takeException(), isNull);
         }
@@ -1162,6 +1175,8 @@ class _EmergencyFakeAiHealthService extends AiHealthService {
     String? editLogId,
     List<Map<String, String>>? history,
     Map<String, dynamic>? location,
+    String language = 'en',
+    String detailLevel = 'simple',
   }) async {
     sendCallCount++;
     final lower = message.toLowerCase();

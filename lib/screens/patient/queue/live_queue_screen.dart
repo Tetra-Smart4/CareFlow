@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:careflow/services/notification_service.dart';
 import 'package:careflow/services/queue_service.dart';
 import 'package:careflow/services/realtime_service.dart';
 
@@ -15,6 +16,7 @@ class _LiveQueueScreenState extends State<LiveQueueScreen> {
   final QueueService _queueService = QueueService();
   final RealtimeService _realtimeService = RealtimeService();
   StreamSubscription? _queueSub;
+  StreamSubscription<Map<String, dynamic>>? _fcmQueueSub;
 
   bool _loading = true;
   Map<String, dynamic>? _myQueueEntry;
@@ -25,6 +27,9 @@ class _LiveQueueScreenState extends State<LiveQueueScreen> {
   void initState() {
     super.initState();
     _fetchQueue();
+    _fcmQueueSub = NotificationService.instance.onQueueRefresh.listen((_) {
+      if (mounted) _fetchQueue();
+    });
   }
 
   Future<void> _fetchQueue() async {
@@ -98,6 +103,7 @@ class _LiveQueueScreenState extends State<LiveQueueScreen> {
   @override
   void dispose() {
     _queueSub?.cancel();
+    _fcmQueueSub?.cancel();
     _realtimeService.dispose();
     super.dispose();
   }

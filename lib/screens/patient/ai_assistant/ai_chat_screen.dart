@@ -1,13 +1,19 @@
-import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../services/ai_health_service.dart';
+import '../../../repositories/ai_daily_log_repository.dart';
+import '../../../services/careflow_ai_preferences.dart';
 import '../../../services/report_analysis_service.dart';
+import '../../../widgets/ai/careflow_ai_controls.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 import 'careflow_ai_widgets.dart';
 
 class _StagedAttachment {
@@ -46,7 +52,7 @@ class AiChatScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
   final List<Map<String, dynamic>>? initialLogsForTesting;
   final Future<List<Map<String, dynamic>>> Function(String? query)?
-      nearbyClinicsLoaderForTesting;
+  nearbyClinicsLoaderForTesting;
   final Future<bool> Function(Uri uri)? launchUrlForTesting;
   final Future<Map<String, dynamic>> Function()? uploadReportForTesting;
   final Map<String, dynamic>? initialStagedAttachmentForTesting;
@@ -70,6 +76,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
   bool _argsHandled = false;
   bool _hasTypedText = false;
   bool _isNewChatView = false;
+  bool _isViewingPastDate = false;
+  String? _patientFirstName;
+  String _language = 'en';
+  String _detailLevel = 'simple';
+  String? _uploadStage;
   DateTime? _selectedDate;
   List<Map<String, dynamic>> _logs = [];
   _StagedAttachment? _stagedAttachment;
@@ -78,6 +89,25 @@ class _AiChatScreenState extends State<AiChatScreen> {
   void initState() {
     super.initState();
     _controller.addListener(_handleControllerChanged);
+    CareFlowAiPreferences.loadLanguage().then((val) {
+      if (mounted) setState(() => _language = val);
+    });
+    CareFlowAiPreferences.loadDetailLevel().then((val) {
+      if (mounted) setState(() => _detailLevel = val);
+    });
+    // Default live chat view to TODAY (IST) so every new day opens fresh!
+    if (widget.initialLogsForTesting == null) {
+      final todayIst = AiDailyLogRepository.currentIstDateStr();
+      _selectedDate = DateTime.tryParse(todayIst);
+      final user = _currentUser();
+      if (user != null) {
+        _service.fetchPatientFirstName(user.id).then((name) {
+          if (mounted && name != null && name.isNotEmpty) {
+            setState(() => _patientFirstName = name);
+          }
+        });
+      }
+    }
     if (widget.initialStagedAttachmentForTesting != null) {
       final raw = widget.initialStagedAttachmentForTesting!;
       final rawBytes = raw['bytes'];
@@ -85,12 +115,73 @@ class _AiChatScreenState extends State<AiChatScreen> {
       final bytes = rawBytes is Uint8List
           ? rawBytes
           : Uint8List.fromList(const <int>[
-              0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
-              0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-              0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-              0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
-              0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-              0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+              0x89,
+              0x50,
+              0x4E,
+              0x47,
+              0x0D,
+              0x0A,
+              0x1A,
+              0x0A,
+              0x00,
+              0x00,
+              0x00,
+              0x0D,
+              0x49,
+              0x48,
+              0x44,
+              0x52,
+              0x00,
+              0x00,
+              0x00,
+              0x01,
+              0x00,
+              0x00,
+              0x00,
+              0x01,
+              0x08,
+              0x06,
+              0x00,
+              0x00,
+              0x00,
+              0x1F,
+              0x15,
+              0xC4,
+              0x89,
+              0x00,
+              0x00,
+              0x00,
+              0x0A,
+              0x49,
+              0x44,
+              0x41,
+              0x54,
+              0x78,
+              0x9C,
+              0x63,
+              0x00,
+              0x01,
+              0x00,
+              0x00,
+              0x05,
+              0x00,
+              0x01,
+              0x0D,
+              0x0A,
+              0x2D,
+              0xB4,
+              0x00,
+              0x00,
+              0x00,
+              0x00,
+              0x49,
+              0x45,
+              0x4E,
+              0x44,
+              0xAE,
+              0x42,
+              0x60,
+              0x82,
             ]);
       final mime = (raw['mime_type'] ?? 'image/png').toString();
       _stagedAttachment = _StagedAttachment(
@@ -182,7 +273,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
           perm == LocationPermission.deniedForever) {
         return null;
       }
-      final pos = await Geolocator.getLastKnownPosition() ??
+      final pos =
+          await Geolocator.getLastKnownPosition() ??
           await Geolocator.getCurrentPosition(
             locationSettings: const LocationSettings(
               accuracy: LocationAccuracy.low,
@@ -252,8 +344,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   String? get _selectedDateStr {
     if (_selectedDate == null) return null;
-    return _selectedDate!.toIso8601String().split('T')[0];
+    final y = _selectedDate!.year.toString().padLeft(4, '0');
+    final m = _selectedDate!.month.toString().padLeft(2, '0');
+    final d = _selectedDate!.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
   }
+
+  String get _todayIstStr => AiDailyLogRepository.currentIstDateStr();
 
   Future<void> _fetchLogs() async {
     setState(() => _loading = true);
@@ -274,6 +371,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
     } else {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  void _backToToday() {
+    setState(() {
+      _selectedDate = DateTime.tryParse(_todayIstStr);
+      _isViewingPastDate = false;
+      _isNewChatView = false;
+    });
+    _fetchLogs();
   }
 
   void _scrollToBottom() {
@@ -310,14 +416,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
 
     if (picked != null) {
-      setState(() => _selectedDate = picked);
+      final pickedStr =
+          '${picked.year.toString().padLeft(4, '0')}-${picked.month.toString().padLeft(2, '0')}-${picked.day.toString().padLeft(2, '0')}';
+      setState(() {
+        _selectedDate = picked;
+        _isViewingPastDate = pickedStr != _todayIstStr;
+      });
       await _fetchLogs();
     }
   }
 
   void _clearDateFilter() {
-    setState(() => _selectedDate = null);
-    _fetchLogs();
+    _backToToday();
   }
 
   void _prefillPrompt(String prefix) {
@@ -360,13 +470,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
     String? explicitPersonScope,
     Map<String, dynamic>? structuredTags,
   }) {
-    final normScope = (explicitPersonScope ??
-            structuredTags?['person_scope'] ??
-            '')
-        .toString()
-        .trim()
-        .toLowerCase();
-    if (normScope == 'third_person' || structuredTags?['is_third_person'] == true) {
+    final normScope =
+        (explicitPersonScope ?? structuredTags?['person_scope'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+    if (normScope == 'third_person' ||
+        structuredTags?['is_third_person'] == true) {
       return true;
     }
     if (normScope == 'first_person') {
@@ -391,24 +501,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
         : 'I could not get a response right now. Please try again.';
     final savedMemories = result['saved_memories'] is List
         ? (result['saved_memories'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
     final persistence = result['persistence'] is Map
         ? Map<String, dynamic>.from(result['persistence'] as Map)
         : <String, dynamic>{};
     final recDoctors = result['recommended_doctors'] is List
         ? (result['recommended_doctors'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
     final medInfo = result['medicine_info'] is List
         ? (result['medicine_info'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
     final careDiagram = result['care_diagram'] is Map
         ? Map<String, dynamic>.from(result['care_diagram'] as Map)
@@ -431,22 +541,23 @@ class _AiChatScreenState extends State<AiChatScreen> {
       explicitPersonScope: rawScope,
       structuredTags: tagsMap,
     );
-    final resolvedPersonScope =
-        rawScope.isNotEmpty ? rawScope : (isThirdPerson ? 'third_person' : 'first_person');
+    final resolvedPersonScope = rawScope.isNotEmpty
+        ? rawScope
+        : (isThirdPerson ? 'third_person' : 'first_person');
     final isEmergency =
         result['is_emergency'] == true || tagsMap?['is_emergency'] == true;
     final emergencyInfo = result['emergency_info'] is Map
         ? Map<String, dynamic>.from(result['emergency_info'] as Map)
         : (tagsMap?['emergency_info'] is Map
-            ? Map<String, dynamic>.from(tagsMap!['emergency_info'] as Map)
-            : null);
+              ? Map<String, dynamic>.from(tagsMap!['emergency_info'] as Map)
+              : null);
     final rawHospitals =
         result['nearby_hospitals'] ?? tagsMap?['nearby_hospitals'];
     final nearbyHospitals = rawHospitals is List
         ? rawHospitals
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
 
     return {
@@ -460,8 +571,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
           ? false
           : (result['log_to_timeline'] ?? result['should_log_to_timeline']),
       'structured_tags': result['structured_tags'],
-      'saved_memories':
-          isThirdPerson ? const <Map<String, dynamic>>[] : savedMemories,
+      'saved_memories': isThirdPerson
+          ? const <Map<String, dynamic>>[]
+          : savedMemories,
       'persistence': persistence,
       'recommended_doctors': recDoctors,
       'medicine_info': medInfo,
@@ -471,11 +583,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
       if (isEmergency) 'is_emergency': true,
       'emergency_info': ?emergencyInfo,
       if (nearbyHospitals.isNotEmpty) 'nearby_hospitals': nearbyHospitals,
+      if (result['early_risk_alert'] is Map)
+        'early_risk_alert': Map<String, dynamic>.from(result['early_risk_alert'] as Map),
+      if (result['biomarker_trends'] is List)
+        'biomarker_trends': result['biomarker_trends'],
       'log_date': result['log_date'],
-      'created_at':
-          savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
+      if (result['route'] != null) 'route': result['route'],
+      'created_at': savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
       'is_error':
-          result['is_error'] == true || persistence['db_saved'] == false,
+          result['is_error'] == true ||
+          result['route'] == 'ai_error' ||
+          persistence['db_saved'] == false,
     };
   }
 
@@ -488,16 +606,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
         ? Map<String, dynamic>.from(result['structured_tags'] as Map)
         : <String, dynamic>{};
 
-    final isEmergency = result['is_emergency'] == true ||
+    final isEmergency =
+        result['is_emergency'] == true ||
         tags['is_emergency'] == true ||
         CareFlowAiEmergencyHelper.isEmergencyText(userText);
 
     final rawNearby = result['nearby_hospitals'] ?? tags['nearby_hospitals'];
     var nearby = rawNearby is List
         ? rawNearby
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
 
     final rawInfo = result['emergency_info'] ?? tags['emergency_info'];
@@ -584,8 +703,13 @@ class _AiChatScreenState extends State<AiChatScreen> {
         targetDate: _selectedDateStr,
         history: history,
         location: locationCtx,
+        language: _language,
+        detailLevel: _detailLevel,
       );
-      final result = await _enrichResultWithEmergencyAndHospitals(text, rawResult);
+      final result = await _enrichResultWithEmergencyAndHospitals(
+        text,
+        rawResult,
+      );
 
       if (mounted) {
         setState(() {
@@ -608,8 +732,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
           if (mounted) {
             setState(() {
               _sending = false;
-              final lastIdx =
-                  _logs.indexWhere((l) => l['is_optimistic'] == true);
+              final lastIdx = _logs.indexWhere(
+                (l) => l['is_optimistic'] == true,
+              );
               if (lastIdx != -1) {
                 _logs[lastIdx] = _mapResultToLog(
                   rawMessage: text,
@@ -680,15 +805,21 @@ class _AiChatScreenState extends State<AiChatScreen> {
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
+              language: _language,
+              detailLevel: _detailLevel,
             )
           : await _service.sendMessage(
               message: cleanMsg,
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
+              language: _language,
+              detailLevel: _detailLevel,
             );
-      final result =
-          await _enrichResultWithEmergencyAndHospitals(cleanMsg, rawResult);
+      final result = await _enrichResultWithEmergencyAndHospitals(
+        cleanMsg,
+        rawResult,
+      );
 
       if (!mounted) return;
       setState(() {
@@ -857,9 +988,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
     }
     if (!mounted) return;
     setState(() => _logs.clear());
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Chat conversation deleted.')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Chat conversation deleted.')));
   }
 
   Future<void> _openNearestClinicsSheet({
@@ -875,9 +1006,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
         : 'Approved CareFlow clinics & hospitals near you';
     final mapsQuery = isMed
         ? '$medicineName pharmacy clinic hospital near me'
-        : (clinicQuery != null && clinicQuery.trim().isNotEmpty && clinicQuery != 'search'
-            ? '$clinicQuery clinic hospital near me'
-            : 'clinic hospital near me');
+        : (clinicQuery != null &&
+                  clinicQuery.trim().isNotEmpty &&
+                  clinicQuery != 'search'
+              ? '$clinicQuery clinic hospital near me'
+              : 'clinic hospital near me');
 
     var clinics = <Map<String, dynamic>>[];
     var sheetLoading = true;
@@ -968,7 +1101,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 key: const Key('attach_upload_image_opt'),
                 leading: const CircleAvatar(
                   backgroundColor: Color(0xFFEFF6FF),
-                  child: Icon(Icons.image_outlined, color: AppColors.primaryBlue),
+                  child: Icon(
+                    Icons.image_outlined,
+                    color: AppColors.primaryBlue,
+                  ),
                 ),
                 title: const Text(
                   'Upload Medical Image / Lab Report',
@@ -984,23 +1120,29 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 key: const Key('attach_take_photo_opt'),
                 leading: const CircleAvatar(
                   backgroundColor: Color(0xFFF5F3FF),
-                  child: Icon(Icons.camera_alt_outlined, color: Color(0xFF7C3AED)),
+                  child: Icon(
+                    Icons.camera_alt_outlined,
+                    color: Color(0xFF7C3AED),
+                  ),
                 ),
                 title: const Text(
                   'Take Photo',
                   style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
                 ),
-                subtitle: const Text('Select or capture medical photo'),
+                subtitle: const Text('Capture medical photo with camera'),
                 onTap: () {
                   Navigator.pop(sheetCtx);
-                  _pickAttachmentOrUpload(isPdfOnly: false);
+                  _capturePhotoFromCamera();
                 },
               ),
               ListTile(
                 key: const Key('attach_upload_pdf_opt'),
                 leading: const CircleAvatar(
                   backgroundColor: Color(0xFFECFDF5),
-                  child: Icon(Icons.picture_as_pdf_outlined, color: Color(0xFF047857)),
+                  child: Icon(
+                    Icons.picture_as_pdf_outlined,
+                    color: Color(0xFF047857),
+                  ),
                 ),
                 title: const Text(
                   'Upload PDF',
@@ -1019,6 +1161,43 @@ class _AiChatScreenState extends State<AiChatScreen> {
     );
   }
 
+  Future<void> _capturePhotoFromCamera() async {
+    if (kIsWeb) {
+      await _pickAttachmentOrUpload(isPdfOnly: false);
+      return;
+    }
+    try {
+      final picker = ImagePicker();
+      final XFile? photo = await picker.pickImage(
+        source: ImageSource.camera,
+        imageQuality: 90,
+      );
+      if (photo == null) return;
+      final bytes = await photo.readAsBytes();
+      if (bytes.isEmpty) return;
+      final mimeType = ReportAnalysisService.normalizeMimeType(
+        photo.mimeType ?? 'image/jpeg',
+        photo.name,
+        bytes,
+      );
+      if (mounted) {
+        setState(() {
+          _stagedAttachment = _StagedAttachment(
+            fileName: photo.name.isNotEmpty ? photo.name : 'camera_report.jpg',
+            bytes: bytes,
+            mimeType: mimeType,
+            isImage: true,
+          );
+        });
+      }
+    } catch (e) {
+      debugPrint('[AiChatScreen] Camera unavailable, falling back to file picker: $e');
+      if (mounted) {
+        await _pickAttachmentOrUpload(isPdfOnly: false);
+      }
+    }
+  }
+
   Future<void> _pickAttachmentOrUpload({bool isPdfOnly = false}) async {
     try {
       if (widget.uploadReportForTesting != null) {
@@ -1034,7 +1213,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         type: FileType.custom,
         allowedExtensions: isPdfOnly
             ? ['pdf']
-            : ['jpg', 'jpeg', 'png', 'webp', 'pdf'],
+            : ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'pdf'],
       );
       if (file == null) return;
 
@@ -1053,19 +1232,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
         return;
       }
 
-      final rawExt = file.extension?.toLowerCase() ??
+      final rawExt =
+          file.extension?.toLowerCase() ??
           (file.name.contains('.')
               ? file.name.split('.').last.toLowerCase()
               : 'pdf');
       final guessMime = (file.xFile.mimeType ?? '').trim().isNotEmpty
           ? file.xFile.mimeType!
           : (rawExt == 'pdf'
-              ? 'application/pdf'
-              : rawExt == 'png'
-                  ? 'image/png'
-                  : rawExt == 'webp'
-                      ? 'image/webp'
-                      : 'image/jpeg');
+                ? 'application/pdf'
+                : rawExt == 'png'
+                ? 'image/png'
+                : rawExt == 'webp'
+                ? 'image/webp'
+                : 'image/jpeg');
       final mimeType = ReportAnalysisService.normalizeMimeType(
         guessMime,
         file.name,
@@ -1084,9 +1264,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Could not attach file: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Could not attach file: $e')));
       }
     }
   }
@@ -1127,17 +1306,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final fileName =
         (log['file_name'] ?? tags['file_name'] ?? 'medical_report.png')
             .toString();
-    final mimeType =
-        (log['mime_type'] ?? tags['mime_type'] ?? 'image/jpeg').toString();
-    final storagePath =
-        (log['storage_path'] ?? tags['storage_path'] ?? '').toString();
+    final mimeType = (log['mime_type'] ?? tags['mime_type'] ?? 'image/jpeg')
+        .toString();
+    final storagePath = (log['storage_path'] ?? tags['storage_path'] ?? '')
+        .toString();
     final localBytes = log['local_image_bytes'] is Uint8List
         ? log['local_image_bytes'] as Uint8List
         : Uint8List(0);
-    final reportId =
-        (tags['report_id'] ?? persistence['report_id'] ?? '').toString();
+    final reportId = (tags['report_id'] ?? persistence['report_id'] ?? '')
+        .toString();
     final extractionId =
-        (tags['extraction_id'] ?? persistence['extraction_id'] ?? '').toString();
+        (tags['extraction_id'] ?? persistence['extraction_id'] ?? '')
+            .toString();
     final logId = (log['id'] ?? persistence['log_id'] ?? '').toString();
 
     await _analyzeAttachment(
@@ -1167,12 +1347,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
           child: Column(
             children: [
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
                 child: Row(
                   children: [
                     IconButton(
                       key: const Key('close_fullscreen_image_btn'),
-                      icon: const Icon(Icons.close_rounded, color: Colors.white),
+                      icon: const Icon(
+                        Icons.close_rounded,
+                        color: Colors.white,
+                      ),
                       onPressed: () => Navigator.pop(dlgCtx),
                     ),
                     const SizedBox(width: 6),
@@ -1207,20 +1393,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             ),
                           )
                         : (imageUrl != null && imageUrl.isNotEmpty
-                            ? Image.network(
-                                imageUrl,
-                                fit: BoxFit.contain,
-                                errorBuilder: (_, _, _) => const Icon(
-                                  Icons.broken_image_outlined,
+                              ? Image.network(
+                                  imageUrl,
+                                  fit: BoxFit.contain,
+                                  errorBuilder: (_, _, _) => const Icon(
+                                    Icons.broken_image_outlined,
+                                    color: Colors.white54,
+                                    size: 56,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.image_not_supported_outlined,
                                   color: Colors.white54,
                                   size: 56,
-                                ),
-                              )
-                            : const Icon(
-                                Icons.image_not_supported_outlined,
-                                color: Colors.white54,
-                                size: 56,
-                              )),
+                                )),
                   ),
                 ),
               ),
@@ -1244,23 +1430,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
   }) async {
     final previousLogSnapshot =
         (retryIndex != null && retryIndex >= 0 && retryIndex < _logs.length)
-            ? Map<String, dynamic>.from(_logs[retryIndex])
-            : null;
+        ? Map<String, dynamic>.from(_logs[retryIndex])
+        : null;
     try {
       Map<String, dynamic> extraction;
       var displayFileName = fileName;
-      final existingMessage = previousLogSnapshot?['raw_message']?.toString() ?? '';
+      final existingMessage =
+          previousLogSnapshot?['raw_message']?.toString() ?? '';
       final bubbleMessage = existingMessage.isNotEmpty
           ? existingMessage
           : (userNote.isNotEmpty
-              ? 'Uploaded $fileName: $userNote'
-              : 'Uploaded medical report: $displayFileName');
+                ? 'Uploaded $fileName: $userNote'
+                : 'Uploaded medical report: $displayFileName');
       final localBytesForBubble =
           (bytes.isNotEmpty && mimeType.startsWith('image/'))
-              ? bytes
-              : (previousLogSnapshot?['local_image_bytes'] is Uint8List
-                  ? previousLogSnapshot!['local_image_bytes'] as Uint8List
-                  : null);
+          ? bytes
+          : (previousLogSnapshot?['local_image_bytes'] is Uint8List
+                ? previousLogSnapshot!['local_image_bytes'] as Uint8List
+                : null);
       final priorImageUrl = previousLogSnapshot?['image_url']?.toString();
 
       if (userNote.isNotEmpty) {
@@ -1278,7 +1465,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
             'structured_tags': previousLogSnapshot?['structured_tags'],
             'saved_memories': const <Map<String, dynamic>>[],
             'created_at':
-                previousLogSnapshot?['created_at'] ?? DateTime.now().toIso8601String(),
+                previousLogSnapshot?['created_at'] ??
+                DateTime.now().toIso8601String(),
             'local_image_bytes': ?localBytesForBubble,
             'image_url': ?priorImageUrl,
             'storage_path': ?retryStoragePath,
@@ -1295,8 +1483,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
           }
         });
         extraction = await widget.uploadReportForTesting!();
-        displayFileName =
-            (extraction['file_name'] ?? displayFileName).toString();
+        displayFileName = (extraction['file_name'] ?? displayFileName)
+            .toString();
       } else {
         final user = _currentUser();
         if (user == null) return;
@@ -1311,7 +1499,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
             'structured_tags': previousLogSnapshot?['structured_tags'],
             'saved_memories': const <Map<String, dynamic>>[],
             'created_at':
-                previousLogSnapshot?['created_at'] ?? DateTime.now().toIso8601String(),
+                previousLogSnapshot?['created_at'] ??
+                DateTime.now().toIso8601String(),
             'local_image_bytes': ?localBytesForBubble,
             'image_url': ?priorImageUrl,
             'storage_path': ?retryStoragePath,
@@ -1339,6 +1528,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
           retryReportId: retryReportId,
           retryExtractionId: retryExtractionId,
           retryLogId: retryLogId,
+          language: _language,
+          detailLevel: _detailLevel,
+          onStageChanged: (stage) {
+            if (mounted) setState(() => _uploadStage = stage);
+          },
         );
       }
 
@@ -1346,7 +1540,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
           ? Map<String, dynamic>.from(extraction['persistence'] as Map)
           : <String, dynamic>{};
       final isVerifiedSaved =
-          persistence['storage_saved'] == true && persistence['db_saved'] == true;
+          persistence['storage_saved'] == true &&
+          persistence['db_saved'] == true;
 
       if (!isVerifiedSaved) {
         throw Exception(
@@ -1361,15 +1556,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
           ? Map<String, dynamic>.from(rawStructured)
           : <String, dynamic>{};
 
-      final summary = (extraction['plain_summary'] ??
-              extractedData['summary'] ??
-              'Your file "$displayFileName" was analyzed and saved.')
-          .toString()
-          .trim();
-      final type = (extraction['report_type'] ??
-              extractedData['report_type'] ??
-              'Medical Report')
-          .toString();
+      final summary =
+          (extraction['plain_summary'] ??
+                  extractedData['summary'] ??
+                  'Your file "$displayFileName" was analyzed and saved.')
+              .toString()
+              .trim();
+      final type =
+          (extraction['report_type'] ??
+                  extractedData['report_type'] ??
+                  'Medical Report')
+              .toString();
       final date =
           (extraction['report_date'] ?? extractedData['report_date'] ?? '')
               .toString()
@@ -1386,25 +1583,25 @@ class _AiChatScreenState extends State<AiChatScreen> {
           extraction['extracted_metrics'] ?? extractedData['extracted_metrics'];
       final metrics = rawMetrics is List
           ? rawMetrics
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList()
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
           : <Map<String, dynamic>>[];
       final rawMedicines =
           extraction['medicines'] ?? extractedData['medicines'];
       final medicines = rawMedicines is List
           ? rawMedicines
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList()
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
           : <Map<String, dynamic>>[];
       final rawBillItems =
           extraction['bill_items'] ?? extractedData['bill_items'];
       final billItems = rawBillItems is List
           ? rawBillItems
-              .whereType<Map>()
-              .map((e) => Map<String, dynamic>.from(e))
-              .toList()
+                .whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList()
           : <Map<String, dynamic>>[];
       final totalAmount =
           (extraction['total_amount'] ?? extractedData['total_amount'] ?? '')
@@ -1428,7 +1625,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
       final flagged = _cleanList(
         extraction['flagged_findings'] ?? extractedData['flagged_findings'],
       );
-      final isRetryable = extraction['retryable'] == true ||
+      final isRetryable =
+          extraction['retryable'] == true ||
           extractedData['retryable'] == true ||
           persistence['retryable'] == true ||
           persistence['ai_fallback'] == true;
@@ -1445,16 +1643,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
               .trim();
       final resolvedImageUrl = resolvedMime.startsWith('image/')
           ? (extraction['image_url'] ??
-                  extraction['file_url'] ??
-                  extraction['signed_url'] ??
-                  extractedData['image_url'] ??
-                  priorImageUrl ??
-                  '')
-              .toString()
-              .trim()
+                    extraction['file_url'] ??
+                    extraction['signed_url'] ??
+                    extractedData['image_url'] ??
+                    priorImageUrl ??
+                    '')
+                .toString()
+                .trim()
           : '';
-      final resolvedReportId =
-          (persistence['report_id'] ?? retryReportId ?? '').toString().trim();
+      final resolvedReportId = (persistence['report_id'] ?? retryReportId ?? '')
+          .toString()
+          .trim();
       final resolvedExtractionId =
           (persistence['extraction_id'] ??
                   extraction['id'] ??
@@ -1462,14 +1661,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   '')
               .toString()
               .trim();
-      final resolvedPersonScope = (extraction['person_scope'] ??
-              extractedData['person_scope'] ??
-              (_isThirdPersonMessage(rawMessage: userNote)
-                  ? 'third_person'
-                  : 'first_person'))
-          .toString()
-          .trim()
-          .toLowerCase();
+      final resolvedPersonScope =
+          (extraction['person_scope'] ??
+                  extractedData['person_scope'] ??
+                  (_isThirdPersonMessage(rawMessage: userNote)
+                      ? 'third_person'
+                      : 'first_person'))
+              .toString()
+              .trim()
+              .toLowerCase();
       final isThirdPersonReport = resolvedPersonScope == 'third_person';
 
       final lines = <String>[
@@ -1489,8 +1689,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
       if (mounted) {
         setState(() {
           _sending = false;
-          final lastIdx = retryIndex ??
-              _logs.indexWhere((l) => l['is_optimistic'] == true);
+          final lastIdx =
+              retryIndex ?? _logs.indexWhere((l) => l['is_optimistic'] == true);
           if (lastIdx != -1 && lastIdx < _logs.length) {
             _logs[lastIdx] = {
               'id': ?logId,
@@ -1523,14 +1723,32 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 if (resolvedReportId.isNotEmpty) 'report_id': resolvedReportId,
                 if (resolvedExtractionId.isNotEmpty)
                   'extraction_id': resolvedExtractionId,
+                'overall_status': extraction['overall_status'] ??
+                    extractedData['overall_status'],
+                'confidence': extraction['confidence'] ??
+                    extractedData['confidence'],
+                'review_status': extraction['review_status'] ??
+                    extractedData['review_status'] ??
+                    'draft',
+                'numbered_steps': extraction['numbered_steps'] ??
+                    extractedData['numbered_steps'] ??
+                    const <String>[],
+                'medicine_drafts': extraction['medicine_drafts'] ?? medicines,
+                'canonical_metrics': extraction['canonical_metrics'] ??
+                    extractedData['canonical_metrics'] ??
+                    const <Map<String, dynamic>>[],
+                'early_risk_alert': extraction['early_risk_alert'],
                 'retryable': isRetryable,
               },
+              'early_risk_alert': extraction['early_risk_alert'],
               'saved_memories': const <Map<String, dynamic>>[],
               'persistence': persistence,
-              'created_at': previousLogSnapshot?['created_at'] ??
+              'created_at':
+                  previousLogSnapshot?['created_at'] ??
                   DateTime.now().toIso8601String(),
             };
           }
+          _uploadStage = null;
         });
         _service.updateCachedLogs(_logs);
         _scrollToBottom();
@@ -1539,17 +1757,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
       if (mounted) {
         setState(() {
           _sending = false;
-          if (retryIndex != null &&
-              previousLogSnapshot != null &&
-              retryIndex < _logs.length) {
-            _logs[retryIndex] = previousLogSnapshot;
-          } else {
-            _logs.removeWhere((l) => l['is_optimistic'] == true);
+          _uploadStage = null;
+          // Keep the optimistic upload bubble inline with an explicit Retry state!
+          final targetIdx = retryIndex ??
+              _logs.indexWhere((l) => l['is_optimistic'] == true);
+          if (targetIdx != -1 && targetIdx < _logs.length) {
+            _logs[targetIdx] = {
+              ..._logs[targetIdx],
+              'is_optimistic': false,
+              'is_error': true,
+              'retryable': true,
+              'ai_reply':
+                  'Could not finish analyzing "$fileName": $e\n\nTap **Retry Reading Report** below to try again.',
+              'persistence': const {'db_saved': false, 'storage_saved': false},
+            };
           }
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Report upload error: $e')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Report upload error: $e')));
       }
     }
   }
@@ -1565,7 +1790,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final timePart = '$hour12:$minute $period';
 
     final now = DateTime.now();
-    final isToday = parsed.year == now.year &&
+    final isToday =
+        parsed.year == now.year &&
         parsed.month == now.month &&
         parsed.day == now.day;
 
@@ -1636,11 +1862,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     ),
                   ),
                   Text(
-                    _selectedDateStr != null
-                        ? 'History: $_selectedDateStr'
+                    _isViewingPastDate && _selectedDateStr != null
+                        ? 'Past Chat: $_selectedDateStr'
                         : (_isNewChatView
-                            ? 'New Chat • Health Memory Active'
-                            : 'Online • Health Profile Memory'),
+                              ? 'New Chat • Fresh Today'
+                              : 'Today • Simple Health Assistant'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
@@ -1681,7 +1907,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 value: 'new_chat',
                 child: Row(
                   children: [
-                    Icon(Icons.add_comment_outlined, size: 18, color: AppColors.primaryBlue),
+                    Icon(
+                      Icons.add_comment_outlined,
+                      size: 18,
+                      color: AppColors.primaryBlue,
+                    ),
                     SizedBox(width: 10),
                     Text('New Chat'),
                   ],
@@ -1692,7 +1922,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 value: 'chat_history',
                 child: Row(
                   children: [
-                    Icon(Icons.history_rounded, size: 18, color: AppColors.textPrimary),
+                    Icon(
+                      Icons.history_rounded,
+                      size: 18,
+                      color: AppColors.textPrimary,
+                    ),
                     SizedBox(width: 10),
                     Text('Chat History'),
                   ],
@@ -1713,7 +1947,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     Text(
                       'Delete Chat',
                       style: TextStyle(
-                        color: _logs.isEmpty ? AppColors.muted : AppColors.error,
+                        color: _logs.isEmpty
+                            ? AppColors.muted
+                            : AppColors.error,
                       ),
                     ),
                   ],
@@ -1726,13 +1962,26 @@ class _AiChatScreenState extends State<AiChatScreen> {
       ),
       body: Column(
         children: [
-          if (_selectedDate != null) _buildDateFilterBanner(),
+          CareFlowLanguageAndDetailBar(
+            language: _language,
+            detailLevel: _detailLevel,
+            onLanguageChanged: (code) async {
+              setState(() => _language = code);
+              await CareFlowAiPreferences.saveLanguage(code);
+            },
+            onDetailLevelChanged: (level) async {
+              setState(() => _detailLevel = level);
+              await CareFlowAiPreferences.saveDetailLevel(level);
+            },
+          ),
+          if (_isViewingPastDate && _selectedDate != null)
+            _buildDateFilterBanner(),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
                 : _logs.isEmpty
-                    ? _buildEmptyState()
-                    : _buildChatList(),
+                ? _buildEmptyState()
+                : _buildChatList(),
           ),
           _buildInputBar(),
           _buildDisclaimer(),
@@ -1773,7 +2022,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
             child: const Text(
-              'Clear',
+              'Back to Today',
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
             ),
           ),
@@ -1783,6 +2032,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
   }
 
   Widget _buildEmptyState() {
+    final greeting = AiDailyLogRepository.istGreetingForNow();
+    final namePart =
+        (_patientFirstName != null && _patientFirstName!.isNotEmpty)
+            ? ', $_patientFirstName'
+            : '';
+
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -1811,62 +2066,65 @@ class _AiChatScreenState extends State<AiChatScreen> {
             ),
             const SizedBox(height: 16),
             Text(
-              'Chat with $kAiAssistantName',
+              _isViewingPastDate && _selectedDateStr != null
+                  ? 'No Chat on $_selectedDateStr'
+                  : '$greeting$namePart!',
+              key: const Key('ai_daily_welcome_greeting'),
+              textAlign: TextAlign.center,
               style: const TextStyle(
-                fontSize: 19,
+                fontSize: 20,
                 fontWeight: FontWeight.w800,
                 color: AppColors.textPrimary,
               ),
             ),
             const SizedBox(height: 8),
             Text(
-              _selectedDate != null
-                  ? 'No messages or health logs found for $_selectedDateStr.'
-                  : 'Ask health questions, log conditions like diabetes or cold, upload lab photos or prescriptions, or request a visual care diagram.',
+              _isViewingPastDate && _selectedDateStr != null
+                  ? 'No messages were saved on $_selectedDateStr.'
+                  : 'Today is a fresh start. Tap a quick option below or ask me anything in simple words.',
               textAlign: TextAlign.center,
               style: const TextStyle(
-                fontSize: 13,
+                fontSize: 13.5,
                 color: AppColors.textSecondary,
                 height: 1.45,
               ),
             ),
             const SizedBox(height: 22),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: [
-                _buildQuickChip(
-                  Icons.healing_outlined,
-                  'How to recover from cold?',
-                  () => _sendMessage('How to recover from cold?'),
-                ),
-                _buildQuickChip(
-                  Icons.schema_rounded,
-                  'Show fever care diagram',
-                  () => _sendMessage('Show me a diagram for fever home care'),
-                ),
-                _buildQuickChip(
-                  Icons.upload_file_rounded,
-                  'Upload Report / Photo',
-                  _pickAndUploadReport,
-                ),
-                _buildQuickChip(
-                  Icons.local_hospital_outlined,
-                  'Nearest clinics',
-                  () => _openNearestClinicsSheet(clinicQuery: 'search'),
-                ),
-                _buildQuickChip(
-                  Icons.description_outlined,
-                  'Explain my last report',
-                  () => _sendMessage('Explain my last report in simple terms.'),
-                ),
-                _buildQuickChip(
-                  Icons.calendar_today_rounded,
-                  'Check past date',
-                  _selectDate,
-                ),
-              ],
+            if (!_isViewingPastDate) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  _buildQuickChip(
+                    Icons.medication_rounded,
+                    "Today's medicines",
+                    () => _sendMessage("Today's medicines"),
+                  ),
+                  _buildQuickChip(
+                    Icons.description_outlined,
+                    'Explain my latest report',
+                    () => _sendMessage('Explain my latest report'),
+                  ),
+                  _buildQuickChip(
+                    Icons.access_time_rounded,
+                    'What time is it?',
+                    () => _sendMessage('What time is it?'),
+                  ),
+                  _buildQuickChip(
+                    Icons.local_hospital_outlined,
+                    'Find a nearby clinic',
+                    () => _openNearestClinicsSheet(clinicQuery: 'search'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+            ],
+            OutlinedButton.icon(
+              key: const Key('ai_open_past_chats_btn'),
+              onPressed: _openChatHistoryMenu,
+              icon: const Icon(Icons.history_rounded, size: 18),
+              label: const Text('Past Chats / History'),
             ),
           ],
         ),
@@ -1876,11 +2134,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
   Widget _buildQuickChip(IconData icon, String label, VoidCallback onTap) {
     return ActionChip(
-      avatar: Icon(
-        icon,
-        size: 16,
-        color: AppColors.primaryBlue,
-      ),
+      avatar: Icon(icon, size: 16, color: AppColors.primaryBlue),
       label: Text(
         label,
         style: const TextStyle(
@@ -1914,73 +2168,84 @@ class _AiChatScreenState extends State<AiChatScreen> {
             : null;
         final recDoctors = log['recommended_doctors'] is List
             ? (log['recommended_doctors'] as List)
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList()
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList()
             : <Map<String, dynamic>>[];
         final medInfo = log['medicine_info'] is List
             ? (log['medicine_info'] as List)
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList()
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList()
             : <Map<String, dynamic>>[];
         final careDiagram = log['care_diagram'] is Map
             ? Map<String, dynamic>.from(log['care_diagram'] as Map)
             : (structuredTags?['care_diagram'] is Map
-                ? Map<String, dynamic>.from(structuredTags!['care_diagram'] as Map)
-                : null);
-        final generatedImageUrl = (log['generated_image_url'] ??
-                structuredTags?['generated_image_url'])
-            ?.toString();
+                  ? Map<String, dynamic>.from(
+                      structuredTags!['care_diagram'] as Map,
+                    )
+                  : null);
+        final generatedImageUrl =
+            (log['generated_image_url'] ??
+                    structuredTags?['generated_image_url'])
+                ?.toString();
         final emergencyInfo = log['emergency_info'] is Map
             ? Map<String, dynamic>.from(log['emergency_info'] as Map)
             : (structuredTags?['emergency_info'] is Map
-                ? Map<String, dynamic>.from(
-                    structuredTags!['emergency_info'] as Map)
-                : null);
+                  ? Map<String, dynamic>.from(
+                      structuredTags!['emergency_info'] as Map,
+                    )
+                  : null);
         final rawNearbyHospitals =
             log['nearby_hospitals'] ?? structuredTags?['nearby_hospitals'];
         final nearbyHospitals = rawNearbyHospitals is List
             ? rawNearbyHospitals
-                .whereType<Map>()
-                .map((e) => Map<String, dynamic>.from(e))
-                .toList()
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(e))
+                  .toList()
             : <Map<String, dynamic>>[];
-        final isEmergency = log['is_emergency'] == true ||
+        final isEmergency =
+            log['is_emergency'] == true ||
             structuredTags?['is_emergency'] == true ||
             CareFlowAiEmergencyHelper.isEmergencyText(rawMessage);
-        final emergencySteps = emergencyInfo?['first_aid_steps'] is List &&
+        final emergencySteps =
+            emergencyInfo?['first_aid_steps'] is List &&
                 (emergencyInfo!['first_aid_steps'] as List).isNotEmpty
             ? (emergencyInfo['first_aid_steps'] as List)
-                .map((e) => e.toString())
-                .toList()
+                  .map((e) => e.toString())
+                  .toList()
             : (isEmergency
-                ? CareFlowAiEmergencyHelper.firstAidStepsForEmergency(
-                    rawMessage)
-                : const <String>[]);
+                  ? CareFlowAiEmergencyHelper.firstAidStepsForEmergency(
+                      rawMessage,
+                    )
+                  : const <String>[]);
         final localImageBytes = log['local_image_bytes'] is Uint8List
             ? log['local_image_bytes'] as Uint8List
             : null;
-        final uploadImageUrl = (log['image_url'] ??
-                structuredTags?['image_url'] ??
-                structuredTags?['file_url'] ??
-                '')
-            .toString()
-            .trim();
+        final uploadImageUrl =
+            (log['image_url'] ??
+                    structuredTags?['image_url'] ??
+                    structuredTags?['file_url'] ??
+                    '')
+                .toString()
+                .trim();
         final uploadMimeType =
             (log['mime_type'] ?? structuredTags?['mime_type'] ?? '')
                 .toString()
                 .trim()
                 .toLowerCase();
-        final uploadFileName = (log['file_name'] ??
-                structuredTags?['file_name'] ??
-                'Uploaded Report')
-            .toString();
-        final isImageAttachment = localImageBytes != null ||
+        final uploadFileName =
+            (log['file_name'] ??
+                    structuredTags?['file_name'] ??
+                    'Uploaded Report')
+                .toString();
+        final isImageAttachment =
+            localImageBytes != null ||
             (uploadImageUrl.isNotEmpty &&
                 (uploadMimeType.isEmpty ||
                     uploadMimeType.startsWith('image/')));
-        final isRetryableReport = log['retryable'] == true ||
+        final isRetryableReport =
+            log['retryable'] == true ||
             structuredTags?['retryable'] == true ||
             persistence?['retryable'] == true ||
             persistence?['ai_fallback'] == true;
@@ -2016,7 +2281,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                         ),
                         boxShadow: [
                           BoxShadow(
-                            color: AppColors.primaryBlue.withValues(alpha: 0.14),
+                            color: AppColors.primaryBlue.withValues(
+                              alpha: 0.14,
+                            ),
                             blurRadius: 6,
                             offset: const Offset(0, 2),
                           ),
@@ -2050,17 +2317,19 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                               fit: BoxFit.cover,
                                               errorBuilder: (_, _, _) =>
                                                   Container(
-                                                width: 200,
-                                                height: 100,
-                                                color: Colors.white
-                                                    .withValues(alpha: 0.14),
-                                                alignment: Alignment.center,
-                                                child: const Icon(
-                                                  Icons.image_outlined,
-                                                  color: Colors.white,
-                                                  size: 32,
-                                                ),
-                                              ),
+                                                    width: 200,
+                                                    height: 100,
+                                                    color: Colors.white
+                                                        .withValues(
+                                                          alpha: 0.14,
+                                                        ),
+                                                    alignment: Alignment.center,
+                                                    child: const Icon(
+                                                      Icons.image_outlined,
+                                                      color: Colors.white,
+                                                      size: 32,
+                                                    ),
+                                                  ),
                                             )
                                           : Image.network(
                                               uploadImageUrl,
@@ -2077,44 +2346,50 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                                   alignment: Alignment.center,
                                                   child:
                                                       const CircularProgressIndicator(
-                                                    strokeWidth: 2,
-                                                    color: Colors.white,
-                                                  ),
+                                                        strokeWidth: 2,
+                                                        color: Colors.white,
+                                                      ),
                                                 );
                                               },
                                               errorBuilder: (_, _, _) =>
                                                   Container(
-                                                width: 200,
-                                                height: 90,
-                                                padding:
-                                                    const EdgeInsets.all(10),
-                                                color: Colors.white
-                                                    .withValues(alpha: 0.14),
-                                                alignment: Alignment.center,
-                                                child: const Row(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  children: [
-                                                    Icon(
-                                                      Icons.image_outlined,
-                                                      color: Colors.white,
-                                                      size: 20,
-                                                    ),
-                                                    SizedBox(width: 6),
-                                                    Flexible(
-                                                      child: Text(
-                                                        'Uploaded Report Image',
-                                                        style: TextStyle(
-                                                          color: Colors.white,
-                                                          fontSize: 12,
-                                                          fontWeight:
-                                                              FontWeight.w600,
+                                                    width: 200,
+                                                    height: 90,
+                                                    padding:
+                                                        const EdgeInsets.all(
+                                                          10,
                                                         ),
-                                                      ),
+                                                    color: Colors.white
+                                                        .withValues(
+                                                          alpha: 0.14,
+                                                        ),
+                                                    alignment: Alignment.center,
+                                                    child: const Row(
+                                                      mainAxisSize:
+                                                          MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          Icons.image_outlined,
+                                                          color: Colors.white,
+                                                          size: 20,
+                                                        ),
+                                                        SizedBox(width: 6),
+                                                        Flexible(
+                                                          child: Text(
+                                                            'Uploaded Report Image',
+                                                            style: TextStyle(
+                                                              color:
+                                                                  Colors.white,
+                                                              fontSize: 12,
+                                                              fontWeight:
+                                                                  FontWeight
+                                                                      .w600,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ],
                                                     ),
-                                                  ],
-                                                ),
-                                              ),
+                                                  ),
                                             ),
                                     ),
                                   ),
@@ -2127,8 +2402,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                         vertical: 3,
                                       ),
                                       decoration: BoxDecoration(
-                                        color:
-                                            Colors.black.withValues(alpha: 0.6),
+                                        color: Colors.black.withValues(
+                                          alpha: 0.6,
+                                        ),
                                         borderRadius: BorderRadius.circular(8),
                                       ),
                                       child: const Row(
@@ -2183,7 +2459,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       ),
                     ),
                     Padding(
-                      padding: const EdgeInsets.only(top: 3, right: 4, bottom: 4),
+                      padding: const EdgeInsets.only(
+                        top: 3,
+                        right: 4,
+                        bottom: 4,
+                      ),
                       child: Wrap(
                         crossAxisAlignment: WrapCrossAlignment.center,
                         spacing: 8,
@@ -2304,16 +2584,26 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                 size: 15,
                                 color: Color(0xFF7C3AED),
                               ),
-                              const SizedBox(width: 6),
-                              Text(
-                                kAiAssistantName,
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w800,
-                                  color: Color(0xFF7C3AED),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  kAiAssistantName,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFF7C3AED),
+                                  ),
                                 ),
                               ),
-                              const Spacer(),
+                              const SizedBox(width: 4),
+                              CareFlowListenButton(
+                                utteranceId: 'chat_ai_${log['id'] ?? index}',
+                                text: aiReply,
+                                languageCode: _language,
+                              ),
+                              const SizedBox(width: 4),
                               Tooltip(
                                 message: 'Delete message',
                                 child: InkWell(
@@ -2342,10 +2632,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               nearestHospitals: nearbyHospitals,
                               caretakerNotified:
                                   emergencyInfo?['caretaker_notified'] == true,
-                              caretakerName:
-                                  emergencyInfo?['caretaker_name']?.toString(),
-                              caretakerPhone:
-                                  emergencyInfo?['caretaker_phone']?.toString(),
+                              caretakerName: emergencyInfo?['caretaker_name']
+                                  ?.toString(),
+                              caretakerPhone: emergencyInfo?['caretaker_phone']
+                                  ?.toString(),
                               launchUrlCallback: widget.launchUrlForTesting,
                             ),
                             const SizedBox(height: 10),
@@ -2366,7 +2656,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               (generatedImageUrl != null &&
                                   generatedImageUrl.isNotEmpty))
                             CareFlowVisualDiagramCard(
-                              diagram: careDiagram ??
+                              diagram:
+                                  careDiagram ??
                                   const {
                                     'title': 'CareFlow Educational Visual Aid',
                                     'subtitle': 'Visual wellness overview',
@@ -2374,6 +2665,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                   },
                               imageUrl: generatedImageUrl,
                             ),
+                          if (log['early_risk_alert'] is Map) ...[
+                            const SizedBox(height: 10),
+                            EarlyRiskRadarCard(
+                              alerts: [
+                                Map<String, dynamic>.from(
+                                  log['early_risk_alert'] as Map,
+                                ),
+                              ],
+                              onBookSpecialist: () =>
+                                  Navigator.pushNamed(context, '/patient/doctors/search'),
+                            ),
+                          ],
                           if (structuredTags != null)
                             _buildReportExtractionCard(structuredTags),
                           if (isRetryableReport) ...[
@@ -2408,7 +2711,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
                                     'chat_saved': false,
                                   },
                               suppressHealthTimelineBadge: isThirdPerson,
-                              retryButtonKey: Key('retry_failed_msg_btn_$index'),
+                              retryButtonKey: Key(
+                                'retry_failed_msg_btn_$index',
+                              ),
                               onRetry: (!_sending && rawMessage.isNotEmpty)
                                   ? () => _retryFailedMessage(index, log)
                                   : null,
@@ -2421,8 +2726,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       _buildRecommendedDoctorCards(recDoctors),
                     if (timeLabel.isNotEmpty)
                       Padding(
-                        padding:
-                            const EdgeInsets.only(top: 4, left: 4, bottom: 8),
+                        padding: const EdgeInsets.only(
+                          top: 4,
+                          left: 4,
+                          bottom: 8,
+                        ),
                         child: Text(
                           timeLabel,
                           style: const TextStyle(
@@ -2437,11 +2745,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 ),
               )
             else if (log['is_optimistic'] == true && _sending)
-              const Align(
+              Align(
                 alignment: Alignment.centerLeft,
                 child: Padding(
-                  padding: EdgeInsets.only(top: 4, bottom: 10),
-                  child: _ThinkingIndicator(),
+                  padding: const EdgeInsets.only(top: 4, bottom: 10),
+                  child: _ThinkingIndicator(stageText: _uploadStage),
                 ),
               ),
           ],
@@ -2456,26 +2764,28 @@ class _AiChatScreenState extends State<AiChatScreen> {
         : <String, dynamic>{};
     final metrics = tags['extracted_metrics'] is List
         ? (tags['extracted_metrics'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
     final medicines = tags['medicines'] is List
         ? (tags['medicines'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
     final billItems = tags['bill_items'] is List
         ? (tags['bill_items'] as List)
-            .whereType<Map>()
-            .map((e) => Map<String, dynamic>.from(e))
-            .toList()
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList()
         : <Map<String, dynamic>>[];
-    final totalAmount =
-        (tags['total_amount'] ?? docMeta['total_amount'] ?? '').toString().trim();
-    final labName =
-        (tags['lab_name'] ?? docMeta['lab_name'] ?? '').toString().trim();
+    final totalAmount = (tags['total_amount'] ?? docMeta['total_amount'] ?? '')
+        .toString()
+        .trim();
+    final labName = (tags['lab_name'] ?? docMeta['lab_name'] ?? '')
+        .toString()
+        .trim();
 
     if (metrics.isEmpty &&
         medicines.isEmpty &&
@@ -2486,13 +2796,24 @@ class _AiChatScreenState extends State<AiChatScreen> {
     }
 
     return _ReportExtractionAccordionCard(
+      tags: tags,
       docMeta: docMeta,
       labName: labName,
       metrics: metrics,
       medicines: medicines,
       billItems: billItems,
       totalAmount: totalAmount,
-      onMedicineTap: (medName) => _openNearestClinicsSheet(medicineName: medName),
+      onMedicineTap: (med) => showAddMedicineDraftReminderSheet(
+        context,
+        medicineDraft: med,
+      ),
+      onViewFullSummary: () {
+        Navigator.pushNamed(
+          context,
+          '/patient/reports/summary',
+          arguments: {'report': tags},
+        );
+      },
     );
   }
 
@@ -2795,46 +3116,161 @@ class _AiChatScreenState extends State<AiChatScreen> {
   }
 
   Future<void> _openChatHistoryMenu() async {
-    if (_selectedDate != null || _isNewChatView) {
-      await showModalBottomSheet<void>(
-        context: context,
-        shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-        ),
-        builder: (ctx) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.forum_outlined, color: AppColors.primaryBlue),
-                  title: const Text('Show Full Chat History'),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    setState(() {
-                      _selectedDate = null;
-                      _isNewChatView = false;
-                    });
-                    _fetchLogs();
-                  },
-                ),
-                ListTile(
-                  leading: const Icon(Icons.calendar_today_rounded),
-                  title: const Text('Filter History by Date'),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _selectDate();
-                  },
-                ),
-              ],
+    final user = _currentUser();
+    var pastDates = <Map<String, dynamic>>[];
+    var sheetLoading = user != null;
+    var loadStarted = false;
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          if (sheetLoading && !loadStarted && user != null) {
+            loadStarted = true;
+            _service.listPastChatDates(patientId: user.id).then((list) {
+              if (ctx.mounted) {
+                setSheetState(() {
+                  pastDates = list;
+                  sheetLoading = false;
+                });
+              }
+            });
+          }
+
+          return SafeArea(
+            key: const Key('ai_past_chats_sheet'),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: AppColors.border,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Past Chats / History',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _selectDate();
+                        },
+                        icon: const Icon(Icons.calendar_today_rounded, size: 16),
+                        label: const Text('Pick Date'),
+                      ),
+                    ],
+                  ),
+                  if (_isViewingPastDate)
+                    ListTile(
+                      leading: const Icon(
+                        Icons.today_rounded,
+                        color: AppColors.primaryBlue,
+                      ),
+                      title: const Text(
+                        "Back to Today's Fresh Chat",
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _backToToday();
+                      },
+                    ),
+                  if (sheetLoading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 20),
+                      child: Center(child: CircularProgressIndicator()),
+                    )
+                  else if (pastDates.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 16),
+                      child: Text(
+                        'No past conversations saved yet.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: AppColors.textSecondary),
+                      ),
+                    )
+                  else
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 300),
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: pastDates.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, idx) {
+                          final item = pastDates[idx];
+                          final dStr = item['date'].toString();
+                          final count = item['count'] ?? 1;
+                          final preview = item['preview'].toString();
+                          final isToday = dStr == _todayIstStr;
+                          return ListTile(
+                            key: Key('past_chat_date_$dStr'),
+                            leading: Icon(
+                              isToday
+                                  ? Icons.today_rounded
+                                  : Icons.chat_bubble_outline_rounded,
+                              color: isToday
+                                  ? AppColors.primaryBlue
+                                  : AppColors.textSecondary,
+                            ),
+                            title: Text(
+                              isToday ? 'Today ($dStr)' : dStr,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14,
+                              ),
+                            ),
+                            subtitle: Text(
+                              preview.isNotEmpty
+                                  ? '$count message${count == 1 ? '' : 's'} • $preview'
+                                  : '$count message${count == 1 ? '' : 's'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              final parsed = DateTime.tryParse(dStr);
+                              if (parsed != null) {
+                                setState(() {
+                                  _selectedDate = parsed;
+                                  _isViewingPastDate = dStr != _todayIstStr;
+                                  _isNewChatView = false;
+                                });
+                                _fetchLogs();
+                              }
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-        ),
-      );
-      return;
-    }
-    await _selectDate();
+          );
+        },
+      ),
+    );
   }
 
   Widget _buildInputBar() {
@@ -2871,7 +3307,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
               Container(
                 key: const Key('voice_listening_indicator'),
                 margin: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
                 decoration: BoxDecoration(
                   color: const Color(0xFFFEF2F2),
                   borderRadius: BorderRadius.circular(12),
@@ -2882,7 +3321,11 @@ class _AiChatScreenState extends State<AiChatScreen> {
                 child: const Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.graphic_eq_rounded, size: 15, color: AppColors.error),
+                    Icon(
+                      Icons.graphic_eq_rounded,
+                      size: 15,
+                      color: AppColors.error,
+                    ),
                     SizedBox(width: 6),
                     Flexible(
                       child: Text(
@@ -2998,7 +3441,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   shape: const CircleBorder(),
                   child: IconButton(
                     key: const Key('ai_chat_plus_btn'),
-                    constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 38,
+                      height: 38,
+                    ),
                     padding: EdgeInsets.zero,
                     icon: const Icon(
                       Icons.add_rounded,
@@ -3046,7 +3492,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   shape: const CircleBorder(),
                   child: IconButton(
                     key: const Key('ai_chat_voice_btn'),
-                    constraints: const BoxConstraints.tightFor(width: 38, height: 38),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 38,
+                      height: 38,
+                    ),
                     padding: EdgeInsets.zero,
                     icon: Icon(
                       _listening ? Icons.mic_rounded : Icons.mic_none_rounded,
@@ -3118,10 +3567,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           textAlign: TextAlign.center,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11,
-            color: AppColors.muted,
-          ),
+          style: TextStyle(fontSize: 11, color: AppColors.muted),
         ),
       ),
     );
@@ -3138,8 +3584,9 @@ class _EditMessageDialog extends StatefulWidget {
 }
 
 class _EditMessageDialogState extends State<_EditMessageDialog> {
-  late final TextEditingController _ctrl =
-      TextEditingController(text: widget.initialText);
+  late final TextEditingController _ctrl = TextEditingController(
+    text: widget.initialText,
+  );
 
   @override
   void dispose() {
@@ -3178,7 +3625,9 @@ class _EditMessageDialogState extends State<_EditMessageDialog> {
 }
 
 class _ThinkingIndicator extends StatefulWidget {
-  const _ThinkingIndicator();
+  const _ThinkingIndicator({this.stageText});
+
+  final String? stageText;
 
   @override
   State<_ThinkingIndicator> createState() => _ThinkingIndicatorState();
@@ -3241,7 +3690,7 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
               const SizedBox(width: 8),
               Flexible(
                 child: Text(
-                  '$kAiAssistantName is thinking',
+                  widget.stageText ?? 'Checking…',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -3256,7 +3705,9 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 1.5),
                   child: Opacity(
-                    opacity: (((_controller.value * 3 - i) % 3) < 1.2) ? 1.0 : 0.28,
+                    opacity: (((_controller.value * 3 - i) % 3) < 1.2)
+                        ? 1.0
+                        : 0.28,
                     child: Container(
                       width: 5,
                       height: 5,
@@ -3277,6 +3728,7 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
 
 class _ReportExtractionAccordionCard extends StatefulWidget {
   const _ReportExtractionAccordionCard({
+    required this.tags,
     required this.docMeta,
     required this.labName,
     required this.metrics,
@@ -3284,15 +3736,18 @@ class _ReportExtractionAccordionCard extends StatefulWidget {
     required this.billItems,
     required this.totalAmount,
     required this.onMedicineTap,
+    required this.onViewFullSummary,
   });
 
+  final Map<String, dynamic> tags;
   final Map<String, dynamic> docMeta;
   final String labName;
   final List<Map<String, dynamic>> metrics;
   final List<Map<String, dynamic>> medicines;
   final List<Map<String, dynamic>> billItems;
   final String totalAmount;
-  final void Function(String medicineName) onMedicineTap;
+  final void Function(Map<String, dynamic> medicineDraft) onMedicineTap;
+  final VoidCallback onViewFullSummary;
 
   @override
   State<_ReportExtractionAccordionCard> createState() =>
@@ -3301,7 +3756,17 @@ class _ReportExtractionAccordionCard extends StatefulWidget {
 
 class _ReportExtractionAccordionCardState
     extends State<_ReportExtractionAccordionCard> {
-  bool _expanded = false;
+  late bool _expanded;
+
+  @override
+  void initState() {
+    super.initState();
+    // Auto-expand when abnormal (HIGH/LOW) values exist so users spot them immediately.
+    _expanded = widget.metrics.any((m) {
+      final st = (m['status'] ?? m['flag'] ?? '').toString().trim().toLowerCase();
+      return st == 'high' || st == 'low';
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -3313,9 +3778,36 @@ class _ReportExtractionAccordionCardState
     final labName = widget.labName;
 
     final abnormalCount = metrics.where((m) {
-      final st = (m['status'] ?? m['flag'] ?? '').toString().trim().toLowerCase();
+      final st = (m['status'] ?? m['flag'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase();
       return st == 'high' || st == 'low';
     }).length;
+    final overallStatus = (widget.tags['overall_status'] ??
+            (abnormalCount >= 3
+                ? 'red'
+                : abnormalCount >= 1
+                    ? 'amber'
+                    : 'green'))
+        .toString()
+        .toLowerCase();
+    final isDraft = (widget.tags['review_status'] ?? '').toString().toLowerCase() == 'draft';
+    final statusColor = overallStatus == 'red'
+        ? const Color(0xFFB91C1C)
+        : overallStatus == 'amber'
+            ? const Color(0xFFB45309)
+            : const Color(0xFF047857);
+    final statusBg = overallStatus == 'red'
+        ? const Color(0xFFFEE2E2)
+        : overallStatus == 'amber'
+            ? const Color(0xFFFFFBEB)
+            : const Color(0xFFECFDF5);
+    final statusLabel = overallStatus == 'red'
+        ? 'See Doctor'
+        : overallStatus == 'amber'
+            ? 'Watch'
+            : 'Normal';
 
     final metaDetails = <String>[
       if (labName.isNotEmpty) labName,
@@ -3352,51 +3844,102 @@ class _ReportExtractionAccordionCardState
               onTap: () => setState(() => _expanded = !_expanded),
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
-                child: Row(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Icon(
-                      Icons.assignment_outlined,
-                      size: 16,
-                      color: AppColors.primaryBlue,
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'View Full Lab Report Details (${metrics.length} ${metrics.length == 1 ? 'test' : 'tests'})',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF0F172A),
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.assignment_outlined,
+                          size: 16,
+                          color: AppColors.primaryBlue,
                         ),
-                      ),
-                    ),
-                    if (abnormalCount > 0) ...[
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFFEE2E2),
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          '$abnormalCount Flagged',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: Color(0xFFB91C1C),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'View Full Lab Report Details (${metrics.length} ${metrics.length == 1 ? 'test' : 'tests'})',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF0F172A),
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 4),
-                    ],
-                    Icon(
-                      _expanded
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
-                      size: 18,
-                      color: AppColors.textSecondary,
+                        const SizedBox(width: 4),
+                        Icon(
+                          _expanded
+                              ? Icons.keyboard_arrow_up_rounded
+                              : Icons.keyboard_arrow_down_rounded,
+                          size: 18,
+                          color: AppColors.textSecondary,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        if (isDraft)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFFFBEB),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(
+                                color: const Color(0xFFFCD34D),
+                              ),
+                            ),
+                            child: const Text(
+                              'Draft',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFF92400E),
+                              ),
+                            ),
+                          ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: statusBg,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            statusLabel,
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              color: statusColor,
+                            ),
+                          ),
+                        ),
+                        if (abnormalCount > 0)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFFEE2E2),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              '$abnormalCount Flagged',
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFFB91C1C),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ],
                 ),
@@ -3474,17 +4017,21 @@ class _ReportExtractionAccordionCardState
                 final dose = (m['dosage'] ?? '').toString().trim();
                 final timing = (m['timing'] ?? '').toString().trim();
                 final duration = (m['duration'] ?? '').toString().trim();
-                final details = [dose, timing, duration]
-                    .where((s) => s.isNotEmpty)
-                    .join(' • ');
+                final details = [
+                  dose,
+                  timing,
+                  duration,
+                ].where((s) => s.isNotEmpty).join(' • ');
                 return ActionChip(
                   avatar: const Icon(
-                    Icons.medication_rounded,
+                    Icons.alarm_add_rounded,
                     size: 14,
                     color: Color(0xFF047857),
                   ),
                   label: Text(
-                    details.isNotEmpty ? '$medName ($details)' : medName,
+                    details.isNotEmpty
+                        ? '$medName ($details) • Add Reminder'
+                        : '$medName • Add Reminder',
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
@@ -3493,7 +4040,7 @@ class _ReportExtractionAccordionCardState
                   ),
                   backgroundColor: const Color(0xFFECFDF5),
                   side: const BorderSide(color: Color(0xFF6EE7B7)),
-                  onPressed: () => widget.onMedicineTap(medName),
+                  onPressed: () => widget.onMedicineTap(m),
                 );
               }).toList(),
             ),
@@ -3558,6 +4105,19 @@ class _ReportExtractionAccordionCardState
                 ),
               ),
           ],
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              key: const Key('view_full_report_summary_btn'),
+              onPressed: widget.onViewFullSummary,
+              icon: const Icon(Icons.open_in_new_rounded, size: 15),
+              label: Text(
+                isDraft ? 'Review & Confirm' : 'View Full Summary',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -3566,9 +4126,16 @@ class _ReportExtractionAccordionCardState
   Widget _buildMetricRow(Map<String, dynamic> m) {
     final rawFlag = (m['status'] ?? m['flag'] ?? 'Normal').toString().trim();
     final lowerFlag = rawFlag.toLowerCase();
-    final isAbnormal = lowerFlag == 'high' || lowerFlag == 'low';
-    final rangeText =
-        (m['normal_range'] ?? m['reference_range'] ?? '').toString().trim();
+    final isHigh = lowerFlag == 'high';
+    final isLow = lowerFlag == 'low';
+    final valueColor = isHigh
+        ? AppColors.error
+        : isLow
+            ? const Color(0xFFB45309)
+            : const Color(0xFF15803D);
+    final rangeText = (m['normal_range'] ?? m['reference_range'] ?? '')
+        .toString()
+        .trim();
     final meaning = (m['simple_meaning'] ?? '').toString().trim();
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -3597,9 +4164,7 @@ class _ReportExtractionAccordionCardState
                   style: TextStyle(
                     fontSize: 11.5,
                     fontWeight: FontWeight.w700,
-                    color: isAbnormal
-                        ? AppColors.error
-                        : const Color(0xFF15803D),
+                    color: valueColor,
                   ),
                 ),
               ),

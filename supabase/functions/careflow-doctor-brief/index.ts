@@ -1,7 +1,13 @@
 import { createClient } from "supabase";
+import {
+  buildGeminiGenerateUrl,
+  buildGeminiThinkingConfig,
+  extractGeminiCandidateInfo,
+  fetchWithTotalTimeout,
+  getDoctorBriefModels,
+} from "../_shared/gemini_config.ts";
 
-const PRIMARY_GEMINI_MODEL = "gemini-flash-latest";
-const FALLBACK_GEMINI_MODEL = "gemini-2.0-flash";
+const DOCTOR_BRIEF_TIMEOUT_MS = 12000;
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -63,58 +69,92 @@ function buildIdentitySummary(
 }
 
 /**
- * Calls Gemini generateContent with `gemini-flash-latest` first and falls back
- * to `gemini-2.0-flash` whenever the primary model returns a non-200 status.
+ * Calls Gemini generateContent using active configured models from `_shared/gemini_config.ts`
+ * with timeout spanning both headers and body read, plus finishReason/truncation checks.
  */
 async function callGeminiWithFallback(
   apiKey: string,
   payload: Record<string, unknown>,
-): Promise<Response | null> {
-  const callModel = async (model: string): Promise<Response> => {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-    return await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  };
+): Promise<{
+  text: string;
+  modelUsed: string;
+  isTruncated: boolean;
+  isBlocked: boolean;
+} | null> {
+  const models = getDoctorBriefModels();
+  const baseGenConfig =
+    payload.generationConfig && typeof payload.generationConfig === "object"
+      ? (payload.generationConfig as Record<string, unknown>)
+      : {};
 
-  let primaryRes: Response | null = null;
-  try {
-    primaryRes = await callModel(PRIMARY_GEMINI_MODEL);
-    if (primaryRes.status === 200) {
-      return primaryRes;
+  for (const model of models) {
+    try {
+      const url = buildGeminiGenerateUrl(model);
+      const attemptPayload = {
+        ...payload,
+        generationConfig: {
+          ...baseGenConfig,
+          maxOutputTokens: 2048,
+          ...buildGeminiThinkingConfig(model, "medium"),
+        },
+      };
+
+      const res = await fetchWithTotalTimeout(
+        url,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(attemptPayload),
+        },
+        DOCTOR_BRIEF_TIMEOUT_MS,
+      );
+
+      if (res.status !== 200) {
+        console.error(
+          `[careflow-doctor-brief] Gemini (${model}) HTTP ${res.status}: ${res.bodyText.slice(0, 180)}`,
+        );
+        continue;
+      }
+
+      const geminiData = JSON.parse(res.bodyText) as Record<string, unknown>;
+      const info = extractGeminiCandidateInfo(geminiData);
+      if (info.isBlocked) {
+        console.error(
+          `[careflow-doctor-brief] Gemini (${model}) blocked: ${info.blockReason || info.finishReason}`,
+        );
+        continue;
+      }
+      if (info.isTruncated) {
+        console.error(
+          `[careflow-doctor-brief] Gemini (${model}) truncated (MAX_TOKENS)`,
+        );
+        continue;
+      }
+      if (!info.text) {
+        console.error(
+          `[careflow-doctor-brief] Gemini (${model}) returned empty candidate text`,
+        );
+        continue;
+      }
+
+      return {
+        text: info.text,
+        modelUsed: model,
+        isTruncated: false,
+        isBlocked: false,
+      };
+    } catch (err) {
+      console.error(
+        `[careflow-doctor-brief] Gemini (${model}) request error:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
-    const errBody = await primaryRes.text().catch(() => "");
-    console.error(
-      `[careflow-doctor-brief] Gemini primary (${PRIMARY_GEMINI_MODEL}) returned HTTP ${primaryRes.status}:`,
-      errBody,
-    );
-  } catch (err) {
-    console.error(
-      `[careflow-doctor-brief] Gemini primary (${PRIMARY_GEMINI_MODEL}) request error:`,
-      err,
-    );
   }
 
-  try {
-    const fallbackRes = await callModel(FALLBACK_GEMINI_MODEL);
-    if (fallbackRes.status === 200) {
-      return fallbackRes;
-    }
-    const fallbackErrBody = await fallbackRes.text().catch(() => "");
-    console.error(
-      `[careflow-doctor-brief] Gemini fallback (${FALLBACK_GEMINI_MODEL}) returned HTTP ${fallbackRes.status}:`,
-      fallbackErrBody,
-    );
-    return fallbackRes;
-  } catch (fallbackErr) {
-    console.error(
-      `[careflow-doctor-brief] Gemini fallback (${FALLBACK_GEMINI_MODEL}) request error:`,
-      fallbackErr,
-    );
-    return primaryRes;
-  }
+  return null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -432,7 +472,7 @@ RULES:
     let synthesizedByGemini = false;
 
     if (geminiApiKey) {
-      const geminiRes = await callGeminiWithFallback(geminiApiKey, {
+      const geminiResult = await callGeminiWithFallback(geminiApiKey, {
         systemInstruction: {
           parts: [{ text: systemPrompt }],
         },
@@ -452,36 +492,32 @@ RULES:
         },
       });
 
-      if (geminiRes && geminiRes.status === 200) {
-        const geminiData = await geminiRes.json();
-        const rawText = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText) {
-          try {
-            const parsed = JSON.parse(stripJsonFences(String(rawText)));
-            brief = {
-              overview: parsed.overview
-                ? String(parsed.overview)
-                : brief.overview,
-              recent_symptoms: Array.isArray(parsed.recent_symptoms)
-                ? parsed.recent_symptoms.map((x: unknown) => String(x))
-                : [],
-              key_report_findings: Array.isArray(parsed.key_report_findings)
-                ? parsed.key_report_findings.map((x: unknown) => String(x))
-                : [],
-              active_medications: Array.isArray(parsed.active_medications)
-                ? parsed.active_medications.map((x: unknown) => String(x))
-                : [],
-              suggested_questions: Array.isArray(parsed.suggested_questions)
-                ? parsed.suggested_questions.map((x: unknown) => String(x))
-                : brief.suggested_questions,
-            };
-            synthesizedByGemini = true;
-          } catch (pErr) {
-            console.error(
-              "[careflow-doctor-brief] Failed to parse Gemini brief JSON:",
-              pErr,
-            );
-          }
+      if (geminiResult && geminiResult.text) {
+        try {
+          const parsed = JSON.parse(stripJsonFences(geminiResult.text));
+          brief = {
+            overview: parsed.overview
+              ? String(parsed.overview)
+              : brief.overview,
+            recent_symptoms: Array.isArray(parsed.recent_symptoms)
+              ? parsed.recent_symptoms.map((x: unknown) => String(x))
+              : [],
+            key_report_findings: Array.isArray(parsed.key_report_findings)
+              ? parsed.key_report_findings.map((x: unknown) => String(x))
+              : [],
+            active_medications: Array.isArray(parsed.active_medications)
+              ? parsed.active_medications.map((x: unknown) => String(x))
+              : [],
+            suggested_questions: Array.isArray(parsed.suggested_questions)
+              ? parsed.suggested_questions.map((x: unknown) => String(x))
+              : brief.suggested_questions,
+          };
+          synthesizedByGemini = true;
+        } catch (pErr) {
+          console.error(
+            "[careflow-doctor-brief] Failed to parse Gemini brief JSON:",
+            pErr,
+          );
         }
       }
     }

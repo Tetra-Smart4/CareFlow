@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../../services/notification_service.dart';
 
 class AdminProfileScreen extends StatefulWidget {
   const AdminProfileScreen({super.key});
@@ -44,6 +45,9 @@ class _AdminProfileScreenState extends State<AdminProfileScreen> {
   }
 
   Future<void> _logout() async {
+    try {
+      await NotificationService.instance.clearCurrentDeviceToken();
+    } catch (_) {}
     await Supabase.instance.client.auth.signOut();
     if (mounted) {
       Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (_) => false);

@@ -6,6 +6,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/clinic_repository.dart';
 import '../../../repositories/report_repository.dart';
+import '../../../services/report_analysis_service.dart';
 import 'package:file_picker/file_picker.dart';
 
 class UploadReportScreen extends StatefulWidget {
@@ -25,6 +26,7 @@ class UploadReportScreen extends StatefulWidget {
 class _UploadReportScreenState extends State<UploadReportScreen> {
   final _formKey = GlobalKey<FormState>();
   final _reportRepo = ReportRepository();
+  final _analysisService = ReportAnalysisService();
   final _clinicRepo = ClinicRepository();
 
   final _titleController = TextEditingController();
@@ -42,6 +44,7 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
   String? _fileName;
   String? _fileExtension;
   bool _isUploading = false;
+  bool _runAiExtraction = false;
   String? _errorMessage;
 
   final List<String> _reportTypes = const [
@@ -215,17 +218,28 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
               ? 'image/jpeg'
               : 'application/pdf';
 
-      await _reportRepo.uploadAndCreateReport(
-        patientId: _selectedPatientId!,
-        title: _titleController.text.trim(),
-        reportType: _selectedReportType,
-        reportDate: _selectedDate.toIso8601String().split('T').first,
-        description: _descriptionController.text.trim(),
-        clinicId: clinicId,
-        mimeType: mimeType,
-        fileBytes: _fileBytes!,
-        fileName: _fileName ?? 'clinical_report.pdf',
-      );
+      if (_runAiExtraction) {
+        await _analysisService.uploadAndAnalyze(
+          patientId: _selectedPatientId!,
+          fileName: _fileName ?? 'clinical_report.pdf',
+          bytes: _fileBytes!,
+          mimeType: mimeType,
+          clinicId: clinicId,
+          userNote: _descriptionController.text.trim(),
+        );
+      } else {
+        await _reportRepo.uploadAndCreateReport(
+          patientId: _selectedPatientId!,
+          title: _titleController.text.trim(),
+          reportType: _selectedReportType,
+          reportDate: _selectedDate.toIso8601String().split('T').first,
+          description: _descriptionController.text.trim(),
+          clinicId: clinicId,
+          mimeType: mimeType,
+          fileBytes: _fileBytes!,
+          fileName: _fileName ?? 'clinical_report.pdf',
+        );
+      }
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -526,7 +540,31 @@ class _UploadReportScreenState extends State<UploadReportScreen> {
                   ),
                 ),
               ),
-              const SizedBox(height: 24),
+              const SizedBox(height: 12),
+
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: const BorderSide(color: ColorTokens.border),
+                ),
+                child: SwitchListTile.adaptive(
+                  key: const Key('clinic_run_ai_extraction_switch'),
+                  value: _runAiExtraction,
+                  onChanged: _isUploading
+                      ? null
+                      : (val) => setState(() => _runAiExtraction = val),
+                  title: const Text(
+                    'Run AI Extraction',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Optionally generate a draft plain-language summary & key lab values for the patient to review.',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
 
               // Upload Button
               ElevatedButton.icon(

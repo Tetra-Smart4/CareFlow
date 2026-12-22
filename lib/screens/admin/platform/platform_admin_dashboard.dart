@@ -8,6 +8,7 @@ import '../../../repositories/patient_repository.dart';
 import '../../../services/auth_service.dart';
 import '../../../services/nextgen_preventive_service.dart';
 import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/notification_bell_button.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class PlatformAdminDashboard extends StatefulWidget {
@@ -577,6 +578,11 @@ class _PlatformAdminDashboardState extends State<PlatformAdminDashboard>
                 ),
               ),
             ),
+          NotificationBellButton(
+            iconColor: ColorTokens.darkNavy,
+            onPressed: () =>
+                Navigator.pushNamed(context, '/shared/notifications'),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh_rounded, color: ColorTokens.darkNavy),
             tooltip: 'Refresh',

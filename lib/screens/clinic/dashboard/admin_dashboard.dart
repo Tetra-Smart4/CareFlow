@@ -7,6 +7,8 @@ import 'package:careflow/repositories/analytics_repository.dart';
 import 'package:careflow/repositories/clinic_repository.dart';
 import 'package:careflow/services/realtime_service.dart';
 import 'package:careflow/widgets/common/careflow_brand_title.dart';
+import 'package:careflow/widgets/common/notification_bell_button.dart';
+import 'package:careflow/widgets/doctor/live_availability_status_card.dart';
 import '../queue/clinic_queue_screen.dart';
 import '../queue/qr_checkin_tab_screen.dart';
 import '../patients/patient_management_screen.dart';
@@ -304,11 +306,9 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
       appBar: AppBar(
         title: const CareFlowBrandTitle(),
         actions: [
-          IconButton(
-            tooltip: 'Notifications',
+          NotificationBellButton(
             onPressed: () =>
                 Navigator.pushNamed(context, '/clinic/notifications'),
-            icon: const Icon(Icons.notifications_none_rounded),
           ),
           const SizedBox(width: 6),
         ],
@@ -494,7 +494,12 @@ class _AdminHomeTabState extends State<AdminHomeTab> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 12),
+                  LiveAvailabilityStatusCard(
+                    isDoctor: false,
+                    entityId: _clinicId,
+                  ),
+                  const SizedBox(height: 14),
                           Row(
                             children: [
                               Expanded(

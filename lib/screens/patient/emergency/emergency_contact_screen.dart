@@ -3,7 +3,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/repositories/emergency_repository.dart';
 
 class EmergencyContactScreen extends StatefulWidget {
-  const EmergencyContactScreen({super.key});
+  final bool? initialLoadingForTesting;
+  final List<Map<String, dynamic>>? initialContactsForTesting;
+
+  const EmergencyContactScreen({
+    super.key,
+    this.initialLoadingForTesting,
+    this.initialContactsForTesting,
+  });
 
   @override
   State<EmergencyContactScreen> createState() => _EmergencyContactScreenState();
@@ -17,7 +24,16 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
   @override
   void initState() {
     super.initState();
-    _fetch();
+    if (widget.initialContactsForTesting != null) {
+      _contacts = List<Map<String, dynamic>>.from(
+        widget.initialContactsForTesting!,
+      );
+    }
+    if (widget.initialLoadingForTesting == false) {
+      _loading = false;
+    } else {
+      _fetch();
+    }
   }
 
   Future<void> _fetch() async {
@@ -35,10 +51,37 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
     if (mounted) setState(() => _loading = false);
   }
 
+  Future<void> _toggleNotifyOnMissed(
+    Map<String, dynamic> contact,
+    bool value,
+  ) async {
+    final id = contact['id']?.toString();
+    setState(() {
+      _contacts = _contacts.map((c) {
+        if (c['id']?.toString() == id) {
+          return {...c, 'notify_on_missed_dose': value};
+        }
+        return c;
+      }).toList();
+    });
+    if (id != null && id.isNotEmpty) {
+      try {
+        await _repo.update(id, {'notify_on_missed_dose': value});
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not update alert setting: $e')),
+          );
+        }
+      }
+    }
+  }
+
   void _showAddDialog() {
     final nameCtrl = TextEditingController();
     final relationCtrl = TextEditingController();
     final phoneCtrl = TextEditingController();
+    final emailCtrl = TextEditingController();
     bool notifyMissed = true;
 
     showDialog(
@@ -49,21 +92,48 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 TextField(
+                  key: const Key('emergency_name_field'),
                   controller: nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Full Name'),
+                  decoration: const InputDecoration(labelText: 'Full Name *'),
                 ),
+                const SizedBox(height: 6),
                 TextField(
+                  key: const Key('emergency_relation_field'),
                   controller: relationCtrl,
-                  decoration: const InputDecoration(labelText: 'Relationship (e.g. Parent, Spouse)'),
+                  decoration: const InputDecoration(
+                    labelText: 'Relationship (e.g. Parent, Spouse)',
+                  ),
                 ),
+                const SizedBox(height: 6),
                 TextField(
+                  key: const Key('emergency_phone_field'),
                   controller: phoneCtrl,
                   keyboardType: TextInputType.phone,
-                  decoration: const InputDecoration(labelText: 'Phone Number'),
+                  decoration: const InputDecoration(
+                    labelText: 'Phone Number *',
+                  ),
                 ),
+                const SizedBox(height: 6),
+                TextField(
+                  key: const Key('emergency_email_field'),
+                  controller: emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  decoration: const InputDecoration(
+                    labelText: 'CareFlow Account Email (optional)',
+                    hintText: 'family@example.com',
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Push alerts reach emergency contacts only if they install CareFlow and sign in with this email or phone number. Phone-only contacts do not get automatic SMS.',
+                  style: TextStyle(fontSize: 11.5, color: Colors.black54),
+                ),
+                const SizedBox(height: 6),
                 SwitchListTile(
+                  key: const Key('emergency_notify_missed_switch'),
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Notify on missed dose'),
                   value: notifyMissed,
@@ -78,14 +148,22 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
               child: const Text('Cancel'),
             ),
             ElevatedButton(
+              key: const Key('emergency_save_btn'),
               onPressed: () async {
-                final user = Supabase.instance.client.auth.currentUser;
-                if (user != null && nameCtrl.text.isNotEmpty && phoneCtrl.text.isNotEmpty) {
+                User? user;
+                try {
+                  user = Supabase.instance.client.auth.currentUser;
+                } catch (_) {}
+                if (user != null &&
+                    nameCtrl.text.trim().isNotEmpty &&
+                    phoneCtrl.text.trim().isNotEmpty) {
+                  final email = emailCtrl.text.trim().toLowerCase();
                   await _repo.create({
                     'patient_id': user.id,
                     'name': nameCtrl.text.trim(),
                     'relationship': relationCtrl.text.trim(),
                     'phone': phoneCtrl.text.trim(),
+                    if (email.isNotEmpty) 'caretaker_email': email,
                     'notify_on_missed_dose': notifyMissed,
                   });
                   if (ctx.mounted) {
@@ -117,7 +195,7 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
           ? const Center(child: CircularProgressIndicator())
           : _contacts.isEmpty
               ? Center(
-                  child: Padding(
+                  child: SingleChildScrollView(
                     padding: const EdgeInsets.all(24),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -130,13 +208,22 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
                         const SizedBox(height: 16),
                         const Text(
                           'No Emergency Contacts',
-                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                          style: TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
                         const SizedBox(height: 8),
                         const Text(
-                          'Add a trusted emergency contact to receive safety alerts if scheduled medication doses are missed.',
+                          'Add a trusted emergency contact to receive private alerts if scheduled medication doses are missed.',
                           textAlign: TextAlign.center,
                           style: TextStyle(color: Colors.grey),
+                        ),
+                        const SizedBox(height: 10),
+                        const Text(
+                          'Push alerts reach emergency contacts only if they install CareFlow and sign in with this email or phone number. Phone-only contacts do not get automatic SMS.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 12, color: Colors.black54),
                         ),
                         const SizedBox(height: 20),
                         ElevatedButton.icon(
@@ -151,37 +238,142 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
               : ListView(
                   padding: const EdgeInsets.all(18),
                   children: [
-                    ..._contacts.map((c) => Card(
-                          margin: const EdgeInsets.only(bottom: 12),
-                          child: ListTile(
-                            leading: const CircleAvatar(child: Icon(Icons.person)),
-                            title: Text(
-                              c['name'] ?? 'Contact',
-                              style: const TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                            subtitle: Text(
-                              '${c['relationship'] ?? ''}\n${c['phone'] ?? ''}',
-                            ),
-                            isThreeLine: true,
-                            trailing: IconButton(
-                              icon: const Icon(Icons.delete_outline, color: Colors.red),
-                              onPressed: () async {
-                                if (c['id'] != null) {
-                                  await _repo.delete(c['id'].toString());
-                                  _fetch();
-                                }
-                              },
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 14),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEFF6FF),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: const Color(0xFFBFDBFE)),
+                      ),
+                      child: const Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.info_outline_rounded,
+                            size: 18,
+                            color: Color(0xFF1D4ED8),
+                          ),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Push alerts reach emergency contacts only if they install CareFlow and sign in with this email or phone number. Phone-only contacts do not get automatic SMS.',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFF1E3A8A),
+                                height: 1.35,
+                              ),
                             ),
                           ),
-                        )),
-                    const SizedBox(height: 12),
+                        ],
+                      ),
+                    ),
+                    ..._contacts.map((c) {
+                      final contactId = (c['id'] ?? '').toString();
+                      final email = (c['caretaker_email'] ?? '').toString().trim();
+                      final notifyOn = c['notify_on_missed_dose'] != false;
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 12),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  const CircleAvatar(
+                                    child: Icon(Icons.person),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          c['name'] ?? 'Contact',
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 15,
+                                          ),
+                                        ),
+                                        if ((c['relationship'] ?? '')
+                                            .toString()
+                                            .trim()
+                                            .isNotEmpty)
+                                          Text(
+                                            c['relationship'].toString(),
+                                            style: const TextStyle(
+                                              fontSize: 12.5,
+                                              color: Colors.black54,
+                                            ),
+                                          ),
+                                        Text(
+                                          c['phone']?.toString() ?? '',
+                                          style: const TextStyle(fontSize: 13),
+                                        ),
+                                        if (email.isNotEmpty)
+                                          Text(
+                                            email,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: Color(0xFF1D4ED8),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: 'Remove contact',
+                                    icon: const Icon(
+                                      Icons.delete_outline,
+                                      color: Colors.red,
+                                    ),
+                                    onPressed: () async {
+                                      if (contactId.isNotEmpty) {
+                                        await _repo.delete(contactId);
+                                        _fetch();
+                                      }
+                                    },
+                                  ),
+                                ],
+                              ),
+                              const Divider(height: 16),
+                              Row(
+                                children: [
+                                  const Expanded(
+                                    child: Text(
+                                      'Notify on missed dose',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  Switch(
+                                    key: Key('emergency_toggle_$contactId'),
+                                    value: notifyOn,
+                                    onChanged: (val) =>
+                                        _toggleNotifyOnMissed(c, val),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }),
+                    const SizedBox(height: 8),
                     const Text(
-                      'Emergency Contact Alerts',
+                      'Privacy-First Alerts',
                       style: TextStyle(fontWeight: FontWeight.w800),
                     ),
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 4),
                     const Text(
-                      'Configured contacts are notified when treatment adherence indicates consecutive unconfirmed doses.',
+                      'Missed-dose alerts share only your first name and reminder time—never diagnoses or medicine names.',
                       style: TextStyle(color: Colors.grey, fontSize: 12),
                     ),
                   ],

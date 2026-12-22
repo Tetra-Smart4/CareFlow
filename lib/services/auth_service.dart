@@ -2,6 +2,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/config/supabase_config.dart';
 import '../repositories/auth_repository.dart';
+import 'notification_service.dart';
 
 class AuthResult {
   final bool success;
@@ -58,6 +59,9 @@ class AuthService {
   }
 
   Future<void> signOut() async {
+    try {
+      await NotificationService.instance.clearCurrentDeviceToken();
+    } catch (_) {}
     if (SupabaseConfig.isConfigured) await _repo.signOut();
   }
 
@@ -210,6 +214,10 @@ class AuthService {
         } catch (_) {}
       }
 
+      try {
+        await NotificationService.instance.onUserAuthenticated(user.id);
+      } catch (_) {}
+
       return AuthResult(
         success: true,
         destinationRoute: destination,
@@ -352,6 +360,9 @@ class AuthService {
           state: state,
           pincode: pincode,
         );
+        try {
+          await NotificationService.instance.onUserAuthenticated(user.id);
+        } catch (_) {}
         return const AuthResult(
           success: true,
           destinationRoute: '/patient/dashboard',

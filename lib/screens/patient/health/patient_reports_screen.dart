@@ -5,6 +5,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../models/report.dart';
 import '../../../repositories/report_repository.dart';
+import '../../../services/careflow_ai_preferences.dart';
 import '../../../services/report_analysis_service.dart';
 import 'package:file_picker/file_picker.dart';
 
@@ -69,7 +70,7 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
     
     final result = await FilePicker.pickFile(
       type: FileType.custom,
-      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
+      allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'],
     );
 
     if (result == null) return;
@@ -87,6 +88,8 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
             ? 'image/png'
             : 'image/jpeg';
 
+    final language = await CareFlowAiPreferences.loadLanguage();
+    final detailLevel = await CareFlowAiPreferences.loadDetailLevel();
     setState(() => _loading = true);
     try {
       final res = await _analysisService.uploadAndAnalyze(
@@ -94,6 +97,8 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
         fileName: result.name,
         bytes: bytes,
         mimeType: mimeType,
+        language: language,
+        detailLevel: detailLevel,
       );
       final persistence = res['persistence'] is Map
           ? Map<String, dynamic>.from(res['persistence'] as Map)
@@ -258,11 +263,12 @@ class _PatientReportsScreenState extends State<PatientReportsScreen> {
                                           final freshUrl = await _reportRepo.refreshSignedUrl(r.storagePath!);
                                           if (freshUrl != null && context.mounted) {
                                             Navigator.pushNamed(context, '/shared/pdf', arguments: {
-                                              'url': freshUrl,
-                                              'title': r.title,
-                                              'summary': r.description ?? '',
-                                              'mime_type': r.mimeType,
-                                            });
+                                            'url': freshUrl,
+                                            'storage_path': r.storagePath,
+                                            'title': r.title,
+                                            'summary': r.description ?? '',
+                                            'mime_type': r.mimeType,
+                                          });
                                           } else if (context.mounted) {
                                             ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not load document URL')));
                                           }

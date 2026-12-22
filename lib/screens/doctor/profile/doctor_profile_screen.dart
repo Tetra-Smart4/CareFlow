@@ -3,6 +3,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/doctor_repository.dart';
+import '../../../services/notification_service.dart';
+import '../../../widgets/common/notification_bell_button.dart';
 
 class DoctorProfileScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
@@ -498,6 +500,9 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
 
   Future<void> _logout() async {
     try {
+      await NotificationService.instance.clearCurrentDeviceToken();
+    } catch (_) {}
+    try {
       await Supabase.instance.client.auth.signOut();
     } catch (_) {}
     if (mounted) {
@@ -514,9 +519,7 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
       appBar: AppBar(
         title: const Text('Doctor Profile'),
         actions: [
-          IconButton(
-            tooltip: 'Notifications',
-            icon: const Icon(Icons.notifications_none_rounded),
+          NotificationBellButton(
             onPressed: () =>
                 Navigator.pushNamed(context, '/doctor/notifications'),
           ),
@@ -999,6 +1002,20 @@ class _DoctorProfileScreenState extends State<DoctorProfileScreen> {
                       trailing: const Icon(Icons.chevron_right),
                       onTap: () =>
                           Navigator.pushNamed(context, '/doctor/notifications'),
+                    ),
+                  ),
+                  Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.tune_rounded, size: 22),
+                      title: const Text('Notification Settings'),
+                      subtitle: const Text(
+                        'Manage alerts & quiet hours',
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => Navigator.pushNamed(
+                        context,
+                        '/notifications/settings',
+                      ),
                     ),
                   ),
                   Card(

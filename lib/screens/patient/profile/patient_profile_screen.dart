@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../services/notification_service.dart';
 import '../../../services/report_analysis_service.dart';
 
 class PatientProfileScreen extends StatefulWidget {
@@ -125,6 +126,9 @@ class _PatientProfileScreenState extends State<PatientProfileScreen> {
   }
 
   Future<void> _logout() async {
+    try {
+      await NotificationService.instance.clearCurrentDeviceToken();
+    } catch (_) {}
     await Supabase.instance.client.auth.signOut();
     if (mounted) {
       Navigator.pushNamedAndRemoveUntil(context, '/auth/roles', (_) => false);
@@ -208,6 +212,14 @@ class _PatientProfileScreenState extends State<PatientProfileScreen> {
               title: const Text('Notifications'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.pushNamed(context, '/patient/notifications'),
+            ),
+          ),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.tune_rounded),
+              title: const Text('Notification Settings'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.pushNamed(context, '/notifications/settings'),
             ),
           ),
           Card(

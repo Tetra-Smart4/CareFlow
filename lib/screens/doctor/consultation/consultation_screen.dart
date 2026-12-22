@@ -6,6 +6,7 @@ import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/follow_up_repository.dart';
 import '../../../repositories/inventory_repository.dart';
 import '../../../repositories/medication_adherence_repository.dart';
+import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/medicine_repository.dart';
 import '../../../repositories/notification_repository.dart';
 import '../../../repositories/patient_repository.dart';
@@ -15,6 +16,7 @@ import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/queue_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/doctor/doctor_clinical_brief_card.dart';
+import '../../../widgets/medication/doctor_reminder_timing_section.dart';
 
 /// 4-step guided "Treat Now" consultation workflow:
 /// 1. Symptoms & Vitals (smart chips + booked reason + custom entry)
@@ -41,6 +43,8 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final FollowUpRepository _followUpRepo = FollowUpRepository();
   final MedicationAdherenceRepository _adherenceRepo =
       MedicationAdherenceRepository();
+  final MedicationReminderRepository _reminderRepo =
+      MedicationReminderRepository();
   final NotificationRepository _notificationRepo = NotificationRepository();
   final MedicineRepository _medicineRepo = MedicineRepository();
   final InventoryRepository _inventoryRepo = InventoryRepository();
@@ -89,7 +93,9 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   final _medInstructionsCtrl = TextEditingController();
   final _caretakerNameCtrl = TextEditingController();
   final _caretakerPhoneCtrl = TextEditingController();
-  String _selectedTiming = 'After Food';
+  String _selectedTiming = 'After food';
+  bool _addToPatientReminders = true;
+  List<String> _reminderTimes = ['09:00', '21:00'];
   final List<Map<String, dynamic>> _medicines = [];
   List<Map<String, String>> _catalogMedicines = [];
   String _medSearchFilter = '';
@@ -133,7 +139,6 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
   ];
 
   static const _frequencyChips = ['1-0-1', '1-0-0', '0-0-1', '1-1-1'];
-  static const _timingChips = ['After Food', 'Before Food'];
   static const _durationChips = ['3 Days', '5 Days', '7 Days'];
 
   static const _labChips = [
@@ -518,7 +523,11 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
         'timing': _selectedTiming,
         'duration': duration,
         'instructions': instructions,
-        'administration_times': _inferAdminTimes(frequency),
+        'add_to_reminders': _addToPatientReminders,
+        'administration_times':
+            _addToPatientReminders && _reminderTimes.isNotEmpty
+                ? List<String>.from(_reminderTimes)
+                : _inferAdminTimes(frequency),
       });
       _medNameCtrl.clear();
       _medSearchFilter = '';
@@ -816,6 +825,37 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
         if (rxId != null && rxId.isNotEmpty) {
           try {
             await _adherenceRepo.generateDosesForPrescription(rxId);
+          } catch (_) {}
+        }
+
+        // Automatically create doctor-prescribed daily reminder when toggle is ON
+        if (med['add_to_reminders'] != false) {
+          try {
+            final startDt = DateTime.now();
+            final endDt = DateTime(
+              startDt.year,
+              startDt.month,
+              startDt.day,
+            ).add(Duration(days: (durDays - 1).clamp(0, 90)));
+            final times = med['administration_times'] is List
+                ? (med['administration_times'] as List)
+                    .map((e) => e.toString())
+                    .toList()
+                : _inferAdminTimes((med['frequency'] ?? '1-0-1').toString());
+            await _reminderRepo.createReminder(
+              patientId: _patientId,
+              addedByUserId: doctor.id,
+              source: 'doctor',
+              medicineName: (med['medicine_name'] ?? 'Medicine').toString(),
+              dosage: (med['dosage'] ?? '1 tablet').toString(),
+              mealInstruction:
+                  (med['timing'] ?? _selectedTiming).toString(),
+              reminderTimes: times,
+              startDate: startDt,
+              endDate: endDt,
+              prescriptionId: rxId,
+              doctorName: rawDoctorName.isNotEmpty ? rawDoctorName : null,
+            );
           } catch (_) {}
         }
       }
@@ -1760,50 +1800,47 @@ class _ConsultationScreenState extends State<ConsultationScreen> {
                 fontWeight: FontWeight.w700,
                 color: selected ? Colors.white : ColorTokens.darkNavy,
               ),
-              onSelected: (_) => setState(() => _medFrequencyCtrl.text = freq),
+              onSelected: (_) => setState(() {
+                _medFrequencyCtrl.text = freq;
+                _reminderTimes = List<String>.from(_inferAdminTimes(freq));
+              }),
             );
           }).toList(),
         ),
         const SizedBox(height: 10),
 
         const Text(
-          'Timing & Duration Presets',
+          'Duration Presets',
           style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 6),
         Wrap(
           spacing: 8,
           runSpacing: 6,
-          children: [
-            ..._timingChips.map((t) {
-              final selected = _selectedTiming == t;
-              return ChoiceChip(
-                key: Key('timing_chip_$t'),
-                label: Text(t),
-                selected: selected,
-                selectedColor: ColorTokens.careGreen,
-                labelStyle: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: selected ? Colors.white : ColorTokens.darkNavy,
-                ),
-                onSelected: (_) => setState(() => _selectedTiming = t),
-              );
-            }),
-            ..._durationChips.map((dur) {
-              final selected = _medDurationCtrl.text.trim() == dur;
-              return ChoiceChip(
-                key: Key('duration_chip_$dur'),
-                label: Text(dur),
-                selected: selected,
-                selectedColor: ColorTokens.primaryBlue,
-                labelStyle: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: selected ? Colors.white : ColorTokens.darkNavy,
-                ),
-                onSelected: (_) => setState(() => _medDurationCtrl.text = dur),
-              );
-            }),
-          ],
+          children: _durationChips.map((dur) {
+            final selected = _medDurationCtrl.text.trim() == dur;
+            return ChoiceChip(
+              key: Key('duration_chip_$dur'),
+              label: Text(dur),
+              selected: selected,
+              selectedColor: ColorTokens.primaryBlue,
+              labelStyle: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: selected ? Colors.white : ColorTokens.darkNavy,
+              ),
+              onSelected: (_) => setState(() => _medDurationCtrl.text = dur),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 10),
+        DoctorReminderTimingSection(
+          addToReminders: _addToPatientReminders,
+          onToggleChanged: (v) => setState(() => _addToPatientReminders = v),
+          selectedTimes: _reminderTimes,
+          onTimesChanged: (times) => setState(() => _reminderTimes = times),
+          mealInstruction: _selectedTiming,
+          onMealInstructionChanged: (meal) =>
+              setState(() => _selectedTiming = meal),
         ),
         const SizedBox(height: 10),
 

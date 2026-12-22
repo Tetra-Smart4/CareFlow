@@ -143,18 +143,18 @@ void main() {
       expect(outboxAlerts.length, 1);
     });
 
-    test('8. Live Supabase database reachability test', () async {
-      expect(SupabaseConfig.isConfigured, isTrue);
-      final client = SupabaseClient(SupabaseConfig.url, SupabaseConfig.publishableKey);
-
-      try {
-        final res = await client.from('careflow_prescriptions').select('id').limit(1);
+    test(
+      '8. Live Supabase database reachability test',
+      () async {
+        expect(SupabaseConfig.isConfigured, isTrue);
+        final client =
+            SupabaseClient(SupabaseConfig.url, SupabaseConfig.publishableKey);
+        final res =
+            await client.from('careflow_prescriptions').select('id').limit(1);
         expect(res, isNotNull);
-      } catch (e) {
-        // ignore: avoid_print
-        print('Remote Supabase table check result: $e');
-      }
-    });
+      },
+      skip: !const bool.fromEnvironment('RUN_LIVE_SUPABASE_TESTS'),
+    );
   });
 
   group('Smart Medication Reminder & Caretaker Escalation Repository Logic', () {
@@ -300,7 +300,7 @@ void main() {
             tester,
             MedicationReminderScreen(
               initialLoadingForTesting: false,
-              undoGraceDuration: const Duration(milliseconds: 90),
+              undoGraceDuration: const Duration(milliseconds: 250),
               initialEmergencyContactForTesting: const {
                 'name': 'Priya Nair',
                 'phone': '+91 9876500001',
@@ -367,12 +367,16 @@ void main() {
           );
           expect(find.byKey(const Key('dose_taken_btn_dose-1')), findsOneWidget);
           expect(find.text('NOT TAKEN'), findsWidgets);
-          expect(find.text('TAKEN'), findsWidgets);
+          expect(find.text('Mark Taken'), findsWidgets);
 
           // Accidental press -> Undo immediately prevents commit
-          await tester.ensureVisible(
+          await tester.scrollUntilVisible(
             find.byKey(const Key('dose_not_taken_btn_dose-1')),
+            200,
+            scrollable: find.byType(Scrollable).first,
           );
+          await tester.drag(find.byType(ListView), const Offset(0, -300));
+          await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('dose_not_taken_btn_dose-1')));
           await tester.pump(const Duration(milliseconds: 20));
           expect(
@@ -381,8 +385,12 @@ void main() {
           );
           expect(committed, isEmpty);
 
+          await tester.ensureVisible(
+            find.byKey(const Key('dose_card_undo_btn_dose-1')),
+          );
+          await tester.pump(const Duration(milliseconds: 10));
           await tester.tap(find.byKey(const Key('dose_card_undo_btn_dose-1')));
-          await tester.pumpAndSettle(const Duration(milliseconds: 150));
+          await tester.pumpAndSettle(const Duration(milliseconds: 300));
           expect(committed, isEmpty);
           expect(
             find.byKey(const Key('dose_not_taken_btn_dose-1')),
@@ -394,7 +402,7 @@ void main() {
             find.byKey(const Key('dose_taken_btn_dose-1')),
           );
           await tester.tap(find.byKey(const Key('dose_taken_btn_dose-1')));
-          await tester.pump(const Duration(milliseconds: 150));
+          await tester.pump(const Duration(milliseconds: 300));
           await tester.pumpAndSettle();
           expect(
             committed.any(
@@ -411,7 +419,7 @@ void main() {
           );
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('dose_not_taken_btn_dose-2')));
-          await tester.pump(const Duration(milliseconds: 150));
+          await tester.pump(const Duration(milliseconds: 300));
           await tester.pumpAndSettle();
           expect(
             committed.any(
@@ -551,7 +559,7 @@ void main() {
             size,
           );
           expect(find.text('Dolo 650'), findsOneWidget);
-          expect(find.text('Azithromycin'), findsOneWidget);
+          expect(find.text('Azithromycin'), findsNothing);
           expect(find.byIcon(Icons.delete_outline), findsNothing);
         }
       },

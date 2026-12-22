@@ -6,6 +6,8 @@ import 'package:careflow/repositories/appointment_repository.dart';
 import 'package:careflow/repositories/patient_repository.dart';
 import 'package:careflow/services/realtime_service.dart';
 import 'package:careflow/widgets/common/careflow_brand_title.dart';
+import 'package:careflow/widgets/common/notification_bell_button.dart';
+import 'package:careflow/widgets/doctor/live_availability_status_card.dart';
 import '../patients/doctor_patient_action_helper.dart';
 import '../patients/patient_list_screen.dart';
 import '../profile/doctor_profile_screen.dart';
@@ -310,12 +312,10 @@ class _DoctorHomeTabState extends State<DoctorHomeTab> {
       appBar: AppBar(
         title: const CareFlowBrandTitle(),
         actions: [
-          IconButton(
+          NotificationBellButton(
             key: const Key('doctor_home_notifications_btn'),
-            tooltip: 'Notifications',
             onPressed: () =>
                 Navigator.pushNamed(context, '/doctor/notifications'),
-            icon: const Icon(Icons.notifications_none_rounded, size: 23),
           ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -388,7 +388,9 @@ class _DoctorHomeTabState extends State<DoctorHomeTab> {
                         color: ColorTokens.textSecondary,
                       ),
                     ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: 12),
+                  const LiveAvailabilityStatusCard(isDoctor: true),
+                  const SizedBox(height: 14),
 
                   // Today's Summary Cards (Appointments, Completed, Follow-ups)
                   Row(

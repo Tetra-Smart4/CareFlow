@@ -108,7 +108,7 @@ import 'package:careflow/screens/doctor/follow_ups/follow_ups_screen.dart';
 
 import 'package:careflow/screens/doctor/calendar/doctor_calendar_screen.dart';
 
-import 'package:careflow/screens/doctor/notifications/doctor_notifications_screen.dart';
+// Doctor notifications now route to unified PatientNotificationsScreen
 
 import 'package:careflow/screens/doctor/profile/doctor_profile_screen.dart';
 
@@ -129,7 +129,7 @@ import 'package:careflow/screens/admin/queue/check_in_management_screen.dart';
 
 import 'package:careflow/screens/admin/follow_ups/follow_up_management_screen.dart';
 
-import 'package:careflow/screens/admin/notifications/admin_notifications_screen.dart';
+// Admin notifications now route to unified PatientNotificationsScreen
 
 import 'package:careflow/screens/admin/settings/clinic_settings_screen.dart';
 
@@ -175,8 +175,7 @@ import 'package:careflow/screens/clinic/prescriptions/prescription_management_sc
     as clinic_ui;
 import 'package:careflow/screens/clinic/follow_ups/follow_up_management_screen.dart'
     as clinic_ui;
-import 'package:careflow/screens/clinic/notifications/admin_notifications_screen.dart'
-    as clinic_ui;
+// Clinic notifications now route to unified PatientNotificationsScreen
 import 'package:careflow/screens/clinic/reports/reports_screen.dart'
     as clinic_ui;
 import 'package:careflow/screens/clinic/reports/upload_report_screen.dart'
@@ -218,8 +217,9 @@ import 'package:careflow/screens/staff/dashboard/staff_dashboard.dart';
 import 'package:careflow/screens/shared/medicine/medicine_details_screen.dart';
 import 'package:careflow/screens/shared/medicine/medicine_search_screen.dart';
 import 'package:careflow/screens/shared/search/search_screen.dart';
-import 'package:careflow/screens/shared/notifications/notifications_screen.dart';
+import 'package:careflow/screens/shared/notifications/notification_settings_screen.dart';
 import 'package:careflow/screens/shared/pdf/pdf_screen.dart';
+import 'package:careflow/screens/patient/reports/ai_report_summary_screen.dart';
 import 'package:careflow/screens/shared/messages/messages_screen.dart';
 
 // ============================================================
@@ -399,6 +399,16 @@ class AppRouter {
       (_) => const RecordDetailsScreen(),
     ),
 
+    '/patient/reports/summary': _guarded(
+      _patientRoles,
+      (_) => const AiReportSummaryScreen(),
+    ),
+
+    '/patient/ai-report-summary': _guarded(
+      _patientRoles,
+      (_) => const AiReportSummaryScreen(),
+    ),
+
     '/patient/medical-questionnaire': _guarded(
       _patientRoles,
       (_) => const MedicalQuestionnaireScreen(),
@@ -464,10 +474,20 @@ class AppRouter {
       (_) => const FollowUpsScreen(),
     ),
 
-    // Notifications
+    // Notifications & Settings
     '/patient/notifications': _guarded(
       _patientRoles,
-      (_) => const PatientNotificationsScreen(),
+      (_) => const PatientNotificationsScreen(userRole: 'patient'),
+    ),
+
+    '/patient/notifications/settings': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const NotificationSettingsScreen(),
+    ),
+
+    '/notifications/settings': _guarded(
+      _allAuthenticatedRoles,
+      (_) => const NotificationSettingsScreen(),
     ),
 
     // Profile
@@ -698,7 +718,7 @@ class AppRouter {
     // Notifications
     '/doctor/notifications': _guarded(
       _doctorRoles,
-      (_) => const DoctorNotificationsScreen(),
+      (_) => const PatientNotificationsScreen(userRole: 'doctor'),
     ),
 
     // Profile
@@ -788,7 +808,7 @@ class AppRouter {
 
     '/admin/notifications': _guarded(
       _clinicRoles,
-      (_) => const AdminNotificationsScreen(),
+      (_) => const PatientNotificationsScreen(userRole: 'admin'),
     ),
 
     '/admin/reports': _guarded(
@@ -910,7 +930,7 @@ class AppRouter {
 
     '/clinic/notifications': _guarded(
       _clinicRoles,
-      (_) => const clinic_ui.AdminNotificationsScreen(),
+      (_) => const PatientNotificationsScreen(userRole: 'clinic'),
     ),
 
     '/clinic/reports': _guarded(
@@ -1008,7 +1028,7 @@ class AppRouter {
 
     '/shared/notifications': _guarded(
       _allAuthenticatedRoles,
-      (_) => const NotificationsScreen(),
+      (_) => const PatientNotificationsScreen(userRole: 'patient'),
     ),
 
     '/shared/pdf': _guarded(

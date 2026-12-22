@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../../../repositories/notifications_repository.dart';
 import 'clinic_search_screen.dart';
 
 class DoctorDetailsScreen extends StatelessWidget {
@@ -59,8 +60,15 @@ class DoctorDetailsScreen extends StatelessWidget {
     final age = args['age']?.toString() ?? '';
     final bio = args['bio']?.toString().trim() ?? '';
 
+    final doctorId = (args['id'] ?? args['doctor_id'] ?? '').toString().trim();
+
     return Scaffold(
-      appBar: AppBar(title: Text(name)),
+      appBar: AppBar(
+        title: Text(name),
+        actions: [
+          if (doctorId.isNotEmpty) _FollowDoctorBellButton(doctorId: doctorId),
+        ],
+      ),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -212,6 +220,77 @@ class DoctorDetailsScreen extends StatelessWidget {
             label: const Text('Book Clinic Visit'),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _FollowDoctorBellButton extends StatefulWidget {
+  final String doctorId;
+  const _FollowDoctorBellButton({required this.doctorId});
+
+  @override
+  State<_FollowDoctorBellButton> createState() =>
+      _FollowDoctorBellButtonState();
+}
+
+class _FollowDoctorBellButtonState extends State<_FollowDoctorBellButton> {
+  final NotificationsRepository _repo = NotificationsRepository();
+  bool _following = false;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final res = await _repo.isFollowingDoctor(doctorId: widget.doctorId);
+    if (mounted) setState(() => _following = res);
+  }
+
+  Future<void> _toggle() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final next = await _repo.toggleFollowDoctor(
+        doctorId: widget.doctorId,
+        currentlyFollowing: _following,
+      );
+      if (mounted) {
+        setState(() => _following = next);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              next
+                  ? 'Following doctor. You\'ll get alerts when available.'
+                  : 'Unfollowed doctor alerts.',
+            ),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
+    } catch (_) {
+      // Gracefully ignore if table isn't migrated yet
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      key: const Key('follow_doctor_bell_btn'),
+      tooltip: _following
+          ? 'Following availability alerts'
+          : 'Notify me when doctor is available',
+      onPressed: _busy ? null : _toggle,
+      icon: Icon(
+        _following
+            ? Icons.notifications_active_rounded
+            : Icons.notifications_none_rounded,
+        color: _following ? Colors.blue : null,
       ),
     );
   }

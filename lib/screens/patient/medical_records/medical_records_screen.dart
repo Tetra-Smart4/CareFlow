@@ -6,6 +6,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../models/report.dart';
 import '../../../repositories/report_repository.dart';
+import '../../../services/careflow_ai_preferences.dart';
 import '../../../services/report_analysis_service.dart';
 
 class MedicalRecordsScreen extends StatefulWidget {
@@ -31,6 +32,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
 
   bool _loading = true;
   bool _uploading = false;
+  String _uploadStage = 'Uploading file...';
   String _searchQuery = '';
   DateTime? _filterDate;
 
@@ -165,7 +167,7 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     try {
       final PlatformFile? file = await FilePicker.pickFile(
         type: FileType.custom,
-        allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png'],
+        allowedExtensions: ['pdf', 'jpg', 'jpeg', 'png', 'webp', 'heic', 'heif'],
       );
 
       if (file == null) return;
@@ -194,11 +196,18 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
               ? 'image/png'
               : 'image/jpeg';
 
+      final language = await CareFlowAiPreferences.loadLanguage();
+      final detailLevel = await CareFlowAiPreferences.loadDetailLevel();
       final extraction = await _reportService.uploadAndAnalyze(
         patientId: user.id,
         fileName: file.name,
         bytes: bytes,
         mimeType: mimeType,
+        language: language,
+        detailLevel: detailLevel,
+        onStageChanged: (stage) {
+          if (mounted) setState(() => _uploadStage = stage);
+        },
       );
 
       final persistence = extraction['persistence'] is Map
@@ -213,7 +222,11 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
 
       if (mounted) {
         setState(() => _uploading = false);
-        _showExtractionDialog(extraction);
+        Navigator.pushNamed(
+          context,
+          '/patient/reports/summary',
+          arguments: {'report': extraction},
+        );
       }
     } catch (e) {
       if (mounted) {
@@ -330,7 +343,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
           description: descCtrl.text,
         );
         await _loadData();
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[MedicalRecordsScreen] editPatientReport failed: $e');
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not update report: $e')),
+          );
+        }
+      }
     }
     titleCtrl.dispose();
     condCtrl.dispose();
@@ -352,283 +372,14 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
           );
         });
       }
-    } catch (_) {}
-  }
-
-  void _showExtractionDialog(Map<String, dynamic> report) {
-    final title = (report['title'] ??
-            report['file_name'] ??
-            report['report_type'] ??
-            'Report Summary')
-        .toString();
-    final summary = (report['plain_summary'] ??
-            report['summary'] ??
-            report['description'] ??
-            'Uploaded medical report.')
-        .toString();
-    final date = (report['report_date'] ?? '').toString();
-    final metrics = report['extracted_metrics'] is List
-        ? List<Map<String, dynamic>>.from(report['extracted_metrics'])
-        : <Map<String, dynamic>>[];
-    final flagged = report['flagged_findings'] is List
-        ? List<String>.from(report['flagged_findings'])
-        : <String>[];
-    final steps = report['numbered_steps'] is List
-        ? List<String>.from(report['numbered_steps'].map((e) => e.toString()))
-        : <String>[];
-    final fileUrl =
-        (report['signed_url'] ?? report['file_url'] ?? '').toString();
-    final mime = (report['mime_type'] ?? '').toString().toLowerCase();
-    final isImage = mime.startsWith('image/') ||
-        RegExp(r'\.(png|jpe?g|webp)', caseSensitive: false).hasMatch(fileUrl);
-    final zoomCtrl = TransformationController();
-
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog.fullscreen(
-        child: Scaffold(
-          backgroundColor: const Color(0xFFF8FAFC),
-          appBar: AppBar(
-            title: Text(title, overflow: TextOverflow.ellipsis),
-            leading: IconButton(
-              icon: const Icon(Icons.close_rounded),
-              onPressed: () => Navigator.pop(ctx),
-            ),
-            actions: [
-              IconButton(
-                key: const Key('report_zoom_in_btn'),
-                tooltip: 'Zoom In',
-                icon: const Icon(Icons.zoom_in_rounded),
-                onPressed: () {
-                  zoomCtrl.value = zoomCtrl.value.clone()
-                    ..scaleByDouble(1.25, 1.25, 1.0, 1.0);
-                },
-              ),
-              IconButton(
-                key: const Key('report_zoom_out_btn'),
-                tooltip: 'Zoom Out',
-                icon: const Icon(Icons.zoom_out_rounded),
-                onPressed: () {
-                  zoomCtrl.value = zoomCtrl.value.clone()
-                    ..scaleByDouble(0.8, 0.8, 1.0, 1.0);
-                },
-              ),
-              IconButton(
-                key: const Key('report_zoom_reset_btn'),
-                tooltip: 'Reset Zoom',
-                icon: const Icon(Icons.restart_alt_rounded),
-                onPressed: () {
-                  zoomCtrl.value = Matrix4.identity();
-                },
-              ),
-            ],
-          ),
-          body: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (date.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      'Report Date: $date',
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        color: AppColors.textSecondary,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                if (fileUrl.startsWith('http') && isImage)
-                  Container(
-                    height: 260,
-                    width: double.infinity,
-                    margin: const EdgeInsets.only(bottom: 14),
-                    decoration: BoxDecoration(
-                      color: Colors.black87,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: InteractiveViewer(
-                      key: const Key('report_interactive_viewer'),
-                      transformationController: zoomCtrl,
-                      minScale: 0.7,
-                      maxScale: 4.5,
-                      child: Image.network(
-                        fileUrl,
-                        fit: BoxFit.contain,
-                        errorBuilder: (_, _, _) => const Center(
-                          child: Icon(Icons.broken_image_outlined,
-                              color: Colors.white54, size: 42),
-                        ),
-                      ),
-                    ),
-                  ),
-                const Text(
-                  'Simple Summary',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.primaryBlue,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                InteractiveViewer(
-                  minScale: 0.9,
-                  maxScale: 3.0,
-                  child: Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: AppColors.border),
-                    ),
-                    child: Text(
-                      summary,
-                      style: const TextStyle(fontSize: 13.5, height: 1.45),
-                    ),
-                  ),
-                ),
-                if (flagged.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    'Values That Need Attention',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.error,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  ...flagged.map(
-                    (f) => Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: Text('• $f', style: const TextStyle(fontSize: 13)),
-                    ),
-                  ),
-                ],
-                if (metrics.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    'Structured Test Values',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  ...metrics.map((m) {
-                    final status =
-                        (m['status'] ?? m['flag'] ?? 'Normal').toString();
-                    final range =
-                        (m['reference_range'] ?? m['normal_range'] ?? '')
-                            .toString();
-                    return Container(
-                      margin: const EdgeInsets.only(bottom: 6),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: AppColors.border),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  (m['name'] ?? m['test_name'] ?? 'Test')
-                                      .toString(),
-                                  style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 13),
-                                ),
-                                if (range.isNotEmpty)
-                                  Text(
-                                    'Normal: $range',
-                                    style: const TextStyle(
-                                        fontSize: 11,
-                                        color: AppColors.textSecondary),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          Text(
-                            '${m['value'] ?? m['result'] ?? ''} ${m['unit'] ?? ''}',
-                            style: const TextStyle(
-                                fontWeight: FontWeight.w800, fontSize: 13),
-                          ),
-                          const SizedBox(width: 8),
-                          _statusChip(status),
-                        ],
-                      ),
-                    );
-                  }),
-                ],
-                if (steps.isNotEmpty) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    'Simple Next Steps',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w800,
-                      color: AppColors.primaryGreen,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  ...steps.asMap().entries.map(
-                        (e) => Padding(
-                          padding: const EdgeInsets.only(bottom: 4),
-                          child: Text('${e.key + 1}. ${e.value}',
-                              style: const TextStyle(fontSize: 13)),
-                        ),
-                      ),
-                ],
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  child: ElevatedButton.icon(
-                    key: const Key('viewer_continue_with_careflow_ai_btn'),
-                    onPressed: () {
-                      Navigator.pop(ctx);
-                      _continueWithCareFlowAi(report);
-                    },
-                    icon: const Icon(Icons.auto_awesome_rounded, size: 18),
-                    label: const Text('Continue with CareFlow AI'),
-                  ),
-                ),
-                if (fileUrl.startsWith('http') && !isImage) ...[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: OutlinedButton.icon(
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        Navigator.pushNamed(
-                          context,
-                          '/shared/pdf',
-                          arguments: {
-                            'url': fileUrl,
-                            'title': report['file_name'] ?? title,
-                            'summary': summary,
-                            'mime_type': report['mime_type'],
-                          },
-                        );
-                      },
-                      icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                      label: const Text('Open PDF Document'),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
+    } catch (e) {
+      debugPrint('[MedicalRecordsScreen] deletePatientReport failed: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not delete report: $e')),
+        );
+      }
+    }
   }
 
   Widget _statusChip(String status) {
@@ -640,8 +391,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
         fg = AppColors.error;
         break;
       case 'low':
-        bg = const Color(0xFFEFF6FF);
-        fg = AppColors.primaryBlue;
+        bg = const Color(0xFFFFFBEB);
+        fg = const Color(0xFFB45309);
         break;
       case 'normal':
         bg = const Color(0xFFF0FDF4);
@@ -762,13 +513,13 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                     children: [
                       const CircularProgressIndicator(),
                       const SizedBox(height: 16),
-                      const Text(
-                        'Uploading & Analyzing Report...',
-                        style: TextStyle(fontWeight: FontWeight.bold),
+                      Text(
+                        _uploadStage,
+                        style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Powered by $kAiAssistantName & Gemini Flash',
+                        'Powered by $kAiAssistantName',
                         style: const TextStyle(
                           fontSize: 11,
                           color: AppColors.textSecondary,
@@ -911,7 +662,11 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
-        onTap: () => _showExtractionDialog(report),
+        onTap: () => Navigator.pushNamed(
+          context,
+          '/patient/reports/summary',
+          arguments: {'report': report},
+        ),
         child: Padding(
           padding: const EdgeInsets.all(14),
           child: Column(

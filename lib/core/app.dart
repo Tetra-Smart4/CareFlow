@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 
+import 'navigation/navigator_key.dart';
 import 'routing/app_router.dart';
 import 'theme/app_theme.dart';
 
-final GlobalKey<NavigatorState> careFlowNavigatorKey =
-    GlobalKey<NavigatorState>();
+export 'navigation/navigator_key.dart';
 
 class CareFlowApp extends StatelessWidget {
   const CareFlowApp({super.key});

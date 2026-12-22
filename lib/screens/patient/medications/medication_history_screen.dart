@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../models/medication_reminder.dart';
 import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/medication_repository.dart';
 
@@ -13,6 +14,50 @@ class MedicationHistoryScreen extends StatefulWidget {
     this.initialLoadingForTesting,
     this.initialHistoryForTesting,
   });
+
+  /// Filters raw dose history rows to taken-only entries sorted newest-first
+  /// (excludes future `pending`, `scheduled`, and `cancelled` rows).
+  static List<Map<String, dynamic>> filterTakenHistory(
+    List<Map<String, dynamic>> raw,
+  ) {
+    final filtered = raw.where((item) {
+      final status = (item['status'] ?? '').toString().trim().toLowerCase();
+      return status == 'taken';
+    }).toList();
+
+    filtered.sort((a, b) {
+      final rawB = (b['taken_at'] ??
+              b['scheduled_at'] ??
+              b['scheduled_time'] ??
+              b['date'] ??
+              b['created_at'] ??
+              '')
+          .toString();
+      final rawA = (a['taken_at'] ??
+              a['scheduled_at'] ??
+              a['scheduled_time'] ??
+              a['date'] ??
+              a['created_at'] ??
+              '')
+          .toString();
+      return rawB.compareTo(rawA);
+    });
+    return filtered;
+  }
+
+  /// Formats a UTC/ISO timestamp into IST date (`22 Dec 2026`) and 12h time (`07:30 PM`).
+  static ({String dateLabel, String timeLabel}) formatIstDateAndTime(
+    String? raw,
+  ) {
+    final text = (raw ?? '').trim();
+    if (text.isEmpty) return (dateLabel: '—', timeLabel: '—');
+    final parsed = DateTime.tryParse(text);
+    if (parsed == null) return (dateLabel: text, timeLabel: '—');
+    return (
+      dateLabel: MedicationReminder.formatIstDate(parsed),
+      timeLabel: MedicationReminder.formatIstTime12h(parsed, padHour: true),
+    );
+  }
 
   @override
   State<MedicationHistoryScreen> createState() =>
@@ -33,8 +78,8 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
       _loading = widget.initialLoadingForTesting!;
     }
     if (widget.initialHistoryForTesting != null) {
-      _history = List<Map<String, dynamic>>.from(
-        widget.initialHistoryForTesting!,
+      _history = MedicationHistoryScreen.filterTakenHistory(
+        List<Map<String, dynamic>>.from(widget.initialHistoryForTesting!),
       );
     }
     if (widget.initialLoadingForTesting == null &&
@@ -71,9 +116,12 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
             (item['adherence_id'] ?? item['dose_id'] ?? item['id'] ?? '')
                 .toString();
         final med = (item['medicine_name'] ?? item['name'] ?? '').toString();
-        final time =
-            (item['scheduled_time'] ?? item['date'] ?? item['created_at'] ?? '')
-                .toString();
+        final time = (item['scheduled_at'] ??
+                item['scheduled_time'] ??
+                item['date'] ??
+                item['created_at'] ??
+                '')
+            .toString();
         final compositeKey = keyId.isNotEmpty
             ? 'id:$keyId'
             : 'med:${med.toLowerCase()}|$time';
@@ -92,15 +140,11 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
         addUnique(d);
       }
 
-      merged.sort((a, b) {
-        final tB = (b['scheduled_time'] ?? b['date'] ?? b['created_at'] ?? '')
-            .toString();
-        final tA = (a['scheduled_time'] ?? a['date'] ?? a['created_at'] ?? '')
-            .toString();
-        return tB.compareTo(tA);
-      });
-
-      if (mounted) setState(() => _history = merged);
+      if (mounted) {
+        setState(
+          () => _history = MedicationHistoryScreen.filterTakenHistory(merged),
+        );
+      }
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -142,7 +186,7 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                         ),
                         const SizedBox(height: 16),
                         const Text(
-                          'No Medication History Yet',
+                          'No Taken Doses Logged Yet',
                           style: TextStyle(
                             fontSize: 18,
                             fontWeight: FontWeight.bold,
@@ -150,7 +194,7 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                         ),
                         const SizedBox(height: 8),
                         const Text(
-                          'Recorded doses and adherence logs will appear here as you take or log your medicines.',
+                          'Only doses you mark as Taken appear here with their scheduled and actual IST times.',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 13,
@@ -166,82 +210,156 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                   itemCount: _history.length,
                   itemBuilder: (context, index) {
                     final item = _history[index];
-                    final medName = item['medicine_name'] ?? item['name'] ?? 'Prescribed Medicine';
-                    final date = item['date'] ?? item['scheduled_time'] ?? item['created_at'] ?? '';
-                    final status = (item['status'] ?? 'taken').toString().toLowerCase();
-                    final isTaken = status == 'taken';
-                    final isMissed = status == 'missed' ||
-                        status == 'skipped' ||
-                        status == 'not_taken' ||
-                        status == 'unconfirmed';
+                    final medName = (item['medicine_name'] ??
+                            item['name'] ??
+                            'Prescribed Medicine')
+                        .toString();
+                    final dosage = (item['dosage'] ?? '').toString().trim();
+                    final foodTiming = (item['meal_instruction'] ??
+                            item['notes'] ??
+                            item['instructions'] ??
+                            '')
+                        .toString()
+                        .trim();
+
+                    final schedRaw = (item['scheduled_at'] ??
+                            item['scheduled_time'] ??
+                            item['date'] ??
+                            item['created_at'])
+                        ?.toString();
+                    final takenRaw =
+                        (item['taken_at'] ?? item['reported_at'])?.toString();
+                    final schedFmt =
+                        MedicationHistoryScreen.formatIstDateAndTime(schedRaw);
+                    final takenFmt =
+                        MedicationHistoryScreen.formatIstDateAndTime(takenRaw);
+                    final displayDate = takenFmt.dateLabel != '—'
+                        ? takenFmt.dateLabel
+                        : schedFmt.dateLabel;
 
                     return Container(
+                      key: Key('history_card_${item['id'] ?? index}'),
                       margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
                         color: Colors.white,
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(color: AppColors.border),
                       ),
-                      child: ListTile(
-                        leading: Container(
-                          width: 40,
-                          height: 40,
-                          decoration: BoxDecoration(
-                            color: isTaken
-                                ? const Color(0xFFF0FDF4)
-                                : isMissed
-                                    ? const Color(0xFFFEF2F2)
-                                    : AppColors.lightBlue,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Icon(
-                            isTaken
-                                ? Icons.check_circle_outline
-                                : isMissed
-                                    ? Icons.cancel_outlined
-                                    : Icons.access_time_rounded,
-                            color: isTaken
-                                ? AppColors.primaryGreen
-                                : isMissed
-                                    ? AppColors.error
-                                    : AppColors.primaryBlue,
-                            size: 22,
-                          ),
-                        ),
-                        title: Text(
-                          medName,
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 14,
-                          ),
-                        ),
-                        subtitle: Text(
-                          date.toString().replaceAll('T', ' ').substring(0, date.toString().length >= 16 ? 16 : null),
-                          style: const TextStyle(fontSize: 12, color: AppColors.textSecondary),
-                        ),
-                        trailing: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: isTaken
-                                ? const Color(0xFFDCFCE7)
-                                : isMissed
-                                    ? const Color(0xFFFEE2E2)
-                                    : const Color(0xFFFEF3C7),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            status.toUpperCase(),
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              color: isTaken
-                                  ? const Color(0xFF166534)
-                                  : isMissed
-                                      ? const Color(0xFF991B1B)
-                                      : const Color(0xFF92400E),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFF0FDF4),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Icon(
+                              Icons.check_circle_outline,
+                              color: AppColors.primaryGreen,
+                              size: 22,
                             ),
                           ),
-                        ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        dosage.isNotEmpty
+                                            ? '$medName • $dosage'
+                                            : medName,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.w800,
+                                          fontSize: 14.5,
+                                          color: AppColors.textPrimary,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFDCFCE7),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: const Text(
+                                        'TAKEN',
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w800,
+                                          color: Color(0xFF166534),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  displayDate,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.textSecondary,
+                                  ),
+                                ),
+                                const SizedBox(height: 6),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 4,
+                                  children: [
+                                    Text(
+                                      'Scheduled: ${schedFmt.timeLabel}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: Color(0xFF1E3A8A),
+                                      ),
+                                    ),
+                                    Text(
+                                      'Taken at: ${takenFmt.timeLabel != '—' ? takenFmt.timeLabel : 'Logged'}',
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: Color(0xFF166534),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                if (foodTiming.isNotEmpty) ...[
+                                  const SizedBox(height: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 3,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.lightGreen,
+                                      borderRadius: BorderRadius.circular(6),
+                                    ),
+                                    child: Text(
+                                      foodTiming,
+                                      style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.primaryGreen,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     );
                   },

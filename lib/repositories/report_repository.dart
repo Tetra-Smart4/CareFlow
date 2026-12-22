@@ -1,4 +1,4 @@
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/report.dart';
 import 'notification_repository.dart';
@@ -188,11 +188,14 @@ class ReportRepository {
     required String reportId,
     String? storagePath,
   }) async {
+    // FK report_id -> careflow_reports(id) ON DELETE CASCADE removes linked extraction.
     await client.from('careflow_reports').delete().eq('id', reportId);
     if (storagePath != null && storagePath.isNotEmpty) {
       try {
         await client.storage.from(bucketName).remove([storagePath]);
-      } catch (_) {}
+      } catch (e) {
+        debugPrint('[ReportRepository] Storage cleanup warning for $storagePath: $e');
+      }
     }
   }
 }

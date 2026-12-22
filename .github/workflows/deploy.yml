@@ -27,11 +27,51 @@ jobs:
       - name: Build Dual-Portal Flutter Web (Public + Admin)
         run: bash build.sh
 
-      - name: Deploy to Vercel
+      - name: Pull Vercel Project Settings
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: npx vercel pull --yes --environment=production --token="$VERCEL_TOKEN"
+
+      - name: Prepare Vercel Build Output API v3
         run: |
-          npx vercel pull --yes --environment=production --token=$VERCEL_TOKEN
-          npx vercel deploy --prod --yes --token=$VERCEL_TOKEN
+          rm -rf .vercel/output
+          mkdir -p .vercel/output/static
+          cp -a build/web/. .vercel/output/static/
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("vercel.json", "utf8"));
+            const toRegex = (pattern) => {
+              const escaped = pattern
+                .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+                .replace(/:[A-Za-z0-9_]+\*/g, "(.*)")
+                .replace(/:[A-Za-z0-9_]+/g, "([^/]+)");
+              return "^" + escaped + "$";
+            };
+            const routes = [];
+            for (const h of cfg.headers || []) {
+              const headerMap = {};
+              for (const kv of h.headers || []) headerMap[kv.key] = kv.value;
+              routes.push({ src: toRegex(h.source), headers: headerMap, continue: true });
+            }
+            for (const r of cfg.redirects || []) {
+              routes.push({
+                src: toRegex(r.source),
+                status: r.permanent ? 308 : 307,
+                headers: { Location: r.destination },
+              });
+            }
+            routes.push({ handle: "filesystem" });
+            for (const rw of cfg.rewrites || []) {
+              routes.push({ src: toRegex(rw.source), dest: rw.destination });
+            }
+            fs.writeFileSync(".vercel/output/config.json", JSON.stringify({ version: 3, routes }, null, 2) + "\n");
+          '
+
+      - name: Deploy Prebuilt Output to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: npx vercel deploy --prebuilt --prod --yes --token="$VERCEL_TOKEN"

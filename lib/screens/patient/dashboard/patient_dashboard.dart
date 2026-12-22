@@ -4,11 +4,16 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../models/medication_reminder.dart';
 import '../../../repositories/emergency_repository.dart';
+import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/nextgen_preventive_service.dart';
+import '../../../services/notification_service.dart';
 import '../../../services/profile_service.dart';
 import '../../../services/report_analysis_service.dart';
+import '../../../widgets/common/notification_bell_button.dart';
+import '../../../widgets/medication/notification_permission_card.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 
 class PatientDashboard extends StatefulWidget {
@@ -16,6 +21,8 @@ class PatientDashboard extends StatefulWidget {
   final List<Map<String, dynamic>>? initialUpcomingVisitsForTesting;
   final List<Map<String, dynamic>>? initialPastHistoryForTesting;
   final List<Map<String, dynamic>>? initialMedicationsForTesting;
+  final List<Map<String, dynamic>>? initialTodayDosesForTesting;
+  final DateTime? nowOverrideForTesting;
 
   const PatientDashboard({
     super.key,
@@ -23,6 +30,8 @@ class PatientDashboard extends StatefulWidget {
     this.initialUpcomingVisitsForTesting,
     this.initialPastHistoryForTesting,
     this.initialMedicationsForTesting,
+    this.initialTodayDosesForTesting,
+    this.nowOverrideForTesting,
   });
 
   @override
@@ -45,13 +54,18 @@ class _PatientDashboardState extends State<PatientDashboard> {
   final ScrollController _scrollController = ScrollController();
 
   bool _loading = true;
+  bool _medicationsLoading = true;
   bool _uploadingReport = false;
+  bool _showPermissionCard = false;
+  bool _requestingPermission = false;
 
   String _patientName = 'Patient';
   Map<String, dynamic>? _upcomingAppointment;
   List<Map<String, dynamic>> _upcomingAppointments = [];
   List<Map<String, dynamic>> _pastVisits = [];
   List<Map<String, dynamic>> _activeMedications = [];
+  List<Map<String, dynamic>> _todayDoses = [];
+  int _completedCoursesCount = 0;
   List<Map<String, dynamic>> _emergencyContacts = [];
   List<Map<String, dynamic>> _earlyRiskAlerts = [];
 
@@ -75,11 +89,49 @@ class _PatientDashboardState extends State<PatientDashboard> {
       _activeMedications = List<Map<String, dynamic>>.from(
         widget.initialMedicationsForTesting!,
       );
+      _medicationsLoading = false;
+    }
+    if (widget.initialTodayDosesForTesting != null) {
+      _todayDoses = List<Map<String, dynamic>>.from(
+        widget.initialTodayDosesForTesting!,
+      );
+      _medicationsLoading = false;
     }
     if (widget.initialLoadingForTesting == false) {
       _loading = false;
+      _medicationsLoading = false;
     } else {
       _loadPatient();
+      _checkNotificationPermissionCard();
+    }
+  }
+
+  Future<void> _checkNotificationPermissionCard() async {
+    try {
+      final show =
+          await NotificationService.instance.shouldShowPermissionCard();
+      if (mounted && show) {
+        setState(() => _showPermissionCard = true);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _allowReminders() async {
+    setState(() => _requestingPermission = true);
+    try {
+      await NotificationService.instance
+          .requestPermissions(userInitiated: true);
+      final user = _safeSupabase?.auth.currentUser;
+      if (user != null) {
+        await NotificationService.instance.onUserAuthenticated(user.id);
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _requestingPermission = false;
+          _showPermissionCard = false;
+        });
+      }
     }
   }
 
@@ -274,14 +326,89 @@ class _PatientDashboardState extends State<PatientDashboard> {
           _pastVisits = pastList;
         } catch (_) {}
 
-        // Live medications: load 100% of doctor prescriptions first, then merge pending doses
+        // Live medications: load active medication_reminders (patient + doctor)
+        // AND active non-expired doctor prescriptions in IST.
         try {
-          final prescriptions = await PrescriptionRepository().list(
-            patientId: user.id,
-          );
+          final remRepo = MedicationReminderRepository();
+          final [rxListRaw, remListRaw, doseLogsRaw] = await Future.wait<dynamic>([
+            PrescriptionRepository().list(patientId: user.id),
+            remRepo.listReminders(patientId: user.id),
+            remRepo.listDoseLogsForDay(
+              patientId: user.id,
+              day: MedicationReminder.istToday(
+                override: widget.nowOverrideForTesting,
+              ),
+            ),
+          ]);
+
+          final prescriptions = List<Map<String, dynamic>>.from(rxListRaw as List);
+          final reminders = List<MedicationReminder>.from(remListRaw as List);
+          final doseLogs = List<Map<String, dynamic>>.from(doseLogsRaw as List);
+
           final expanded = <Map<String, dynamic>>[];
           final seenMedKeys = <String>{};
+          var completedCount = 0;
+
+          // 1. Active reminders first (includes BOTH self-added and doctor-added)
+          for (final rem in reminders) {
+            final remMap = rem.toJson();
+            if (MedicationReminder.isCourseCompletedOn(
+              remMap,
+              nowOverride: widget.nowOverrideForTesting,
+            )) {
+              completedCount++;
+              continue;
+            }
+            if (!rem.isActive) continue;
+            if (!MedicationReminder.isCourseActiveOn(
+              remMap,
+              nowOverride: widget.nowOverrideForTesting,
+            )) {
+              continue;
+            }
+            final medKey = rem.medicineName.trim().toLowerCase();
+            if (medKey.isEmpty) continue;
+            seenMedKeys.add(medKey);
+            final timesLabel = rem.reminderTimes
+                .map((t) => MedicationReminder.formatTime12h(t))
+                .join(' • ');
+            final endIso = rem.endDate != null
+                ? MedicationReminder.formatDateIso(rem.endDate!)
+                : null;
+            final startIso = MedicationReminder.formatDateIso(rem.startDate);
+            final durationLabel = rem.endDate != null
+                ? '${(rem.endDate!.difference(rem.startDate).inDays + 1).clamp(1, 365)} days'
+                : 'Ongoing';
+            expanded.add({
+              'id': rem.id,
+              'medicine_name': rem.medicineName,
+              'dosage': rem.dosage,
+              'frequency': timesLabel,
+              'meal_timing': rem.mealInstruction,
+              'duration': durationLabel,
+              'doctor_name': rem.isDoctorPrescribed ? (rem.doctorName ?? '') : '',
+              'source': rem.source,
+              'start_date': startIso,
+              'end_date': ?endIso,
+              'instructions': rem.mealInstruction,
+            });
+          }
+
+          // 2. Active non-expired doctor prescriptions not already in reminders
           for (final rx in prescriptions) {
+            if (MedicationReminder.isCourseCompletedOn(
+              rx,
+              nowOverride: widget.nowOverrideForTesting,
+            )) {
+              completedCount++;
+              continue;
+            }
+            if (!MedicationReminder.isCourseActiveOn(
+              rx,
+              nowOverride: widget.nowOverrideForTesting,
+            )) {
+              continue;
+            }
             final meds = rx['medicines'];
             if (meds is List && meds.isNotEmpty) {
               for (final m in meds) {
@@ -291,7 +418,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
                       (medMap['medicine_name'] ?? medMap['name'] ?? '')
                           .toString()
                           .trim();
-                  if (name.isEmpty) continue;
+                  if (name.isEmpty || seenMedKeys.contains(name.toLowerCase())) {
+                    continue;
+                  }
                   seenMedKeys.add(name.toLowerCase());
                   expanded.add({
                     ...rx,
@@ -303,31 +432,28 @@ class _PatientDashboardState extends State<PatientDashboard> {
             } else {
               final name =
                   (rx['medicine_name'] ?? rx['name'] ?? '').toString().trim();
-              if (name.isNotEmpty) seenMedKeys.add(name.toLowerCase());
-              expanded.add(rx);
+              if (name.isNotEmpty && !seenMedKeys.contains(name.toLowerCase())) {
+                seenMedKeys.add(name.toLowerCase());
+                expanded.add(rx);
+              }
             }
           }
 
-          try {
-            final doses = await client
-                .from('careflow_scheduled_doses')
-                .select()
-                .eq('patient_id', user.id)
-                .inFilter('status', ['pending', 'scheduled'])
-                .order('scheduled_time', ascending: true)
-                .limit(10);
-            for (final d in List<Map<String, dynamic>>.from(doses)) {
-              final name =
-                  (d['medicine_name'] ?? '').toString().trim().toLowerCase();
-              if (name.isNotEmpty && !seenMedKeys.contains(name)) {
-                seenMedKeys.add(name);
-                expanded.add(d);
-              }
-            }
-          } catch (_) {}
+          // 3. Today's active dose statuses for Home card & smart meal nudge
+          final todayDoses = MedicationReminderRepository.buildTodayDoseMaps(
+            reminders: reminders,
+            doseLogs: doseLogs,
+            day: MedicationReminder.istToday(
+              override: widget.nowOverrideForTesting,
+            ),
+          );
 
           _activeMedications = expanded;
-        } catch (_) {}
+          _todayDoses = todayDoses;
+          _completedCoursesCount = completedCount;
+        } catch (_) {} finally {
+          _medicationsLoading = false;
+        }
 
         // Live emergency contacts
         try {
@@ -347,6 +473,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
       if (mounted) {
         setState(() {
           _loading = false;
+          _medicationsLoading = false;
         });
       }
     }
@@ -460,6 +587,18 @@ class _PatientDashboardState extends State<PatientDashboard> {
                     sliver: SliverList(
                       delegate: SliverChildListDelegate(
                         [
+                          if (_showPermissionCard) ...[
+                            NotificationPermissionCard(
+                              requesting: _requestingPermission,
+                              onAllow: _allowReminders,
+                              onDismiss: () {
+                                NotificationService.instance
+                                    .dismissPermissionCard();
+                                setState(() => _showPermissionCard = false);
+                              },
+                            ),
+                            const SizedBox(height: 14),
+                          ],
                           if (_earlyRiskAlerts.isNotEmpty) ...[
                             EarlyRiskRadarCard(
                               alerts: _earlyRiskAlerts,
@@ -535,9 +674,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
                 onTap: () => _open('/patient/emergency'),
               ),
               const SizedBox(width: 8),
-              _buildHeaderButton(
-                icon: Icons.notifications_none_rounded,
-                onTap: () => _open('/patient/notifications'),
+              NotificationBellButton(
+                boxed: true,
+                onPressed: () => _open('/patient/notifications'),
               ),
               const SizedBox(width: 8),
               _buildHeaderButton(
@@ -1032,9 +1171,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
                           const SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              docName.toLowerCase().startsWith('dr.')
-                                  ? docName
-                                  : 'Dr. $docName',
+                                MedicationReminder.formatDoctorName(docName),
                               style: const TextStyle(
                                 color: AppColors.textPrimary,
                                 fontSize: 14,
@@ -1184,9 +1321,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
           : Column(
               children: _pastVisits.take(5).map((visit) {
                 final docRaw = (visit['doctor_name'] ?? 'Doctor').toString();
-                final docLabel = docRaw.toLowerCase().startsWith('dr.')
-                    ? docRaw
-                    : 'Dr. $docRaw';
+                final docLabel = MedicationReminder.formatDoctorName(docRaw);
                 final rawDate = (visit['visit_date'] ??
                         visit['consultation_date'] ??
                         visit['created_at'] ??
@@ -1329,7 +1464,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
                                       ),
                                     ),
                                     Text(
-                                      'Pinch or scroll to zoom • Prescribed by ${doctor.toLowerCase().startsWith('dr.') ? doctor : 'Dr. $doctor'}',
+                                      'Pinch or scroll to zoom • ${doctor.isEmpty ? 'Added by You' : 'Prescribed by ${MedicationReminder.formatDoctorName(doctor)}'}',
                                       style: const TextStyle(
                                         fontSize: 12,
                                         color: AppColors.textSecondary,
@@ -1414,7 +1549,75 @@ class _PatientDashboardState extends State<PatientDashboard> {
     );
   }
 
+  Future<void> _markHomeDoseTaken(Map<String, dynamic> dose) async {
+    final user = _safeSupabase?.auth.currentUser;
+    if (user == null) {
+      _open('/patient/medications/reminder');
+      return;
+    }
+    try {
+      await MedicationReminderRepository().markDoseTaken(
+        logId: dose['log_id']?.toString(),
+        reminderId: dose['reminder_id']?.toString(),
+        patientId: user.id,
+        medicineName: (dose['medicine_name'] ?? 'Medicine').toString(),
+        dosage: dose['dosage']?.toString(),
+        mealInstruction: dose['meal_instruction']?.toString(),
+        scheduledAt:
+            DateTime.tryParse((dose['scheduled_at'] ?? '').toString()),
+      );
+      if (mounted) {
+        final nowIso = DateTime.now().toUtc().toIso8601String();
+        setState(() {
+          _todayDoses = _todayDoses.map((d) {
+            if ((d['id'] ?? '').toString() == (dose['id'] ?? '').toString()) {
+              return {...d, 'status': 'taken', 'taken_at': nowIso};
+            }
+            return d;
+          }).toList();
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: const Color(0xFF15803D),
+            content: Text(
+              'Marked ${dose['medicine_name'] ?? 'medicine'} as Taken.',
+            ),
+          ),
+        );
+      }
+    } catch (_) {
+      _open('/patient/medications/reminder');
+    }
+  }
+
+  Widget _buildMedicationLoadingSkeleton() {
+    return Column(
+      key: const Key('home_medications_skeleton'),
+      children: List.generate(
+        2,
+        (_) => Container(
+          height: 62,
+          width: double.infinity,
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFFF1F5F9),
+            borderRadius: BorderRadius.circular(13),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildMedicationCard() {
+    final nudgeText = MedicationReminder.buildHomeDoseNudge(
+      activeTodayDoses: _todayDoses,
+      hasActiveCourses: _activeMedications.isNotEmpty,
+      nowOverride: widget.nowOverrideForTesting,
+    );
+    final nowIst = MedicationReminder.istNow(
+      override: widget.nowOverrideForTesting,
+    );
+
     return _sectionCard(
       title: 'Medications',
       icon: Icons.medication_outlined,
@@ -1429,67 +1632,242 @@ class _PatientDashboardState extends State<PatientDashboard> {
           ),
         ),
       ),
-      child: _activeMedications.isEmpty
-          ? InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: () => _open('/patient/medications/reminder'),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: AppColors.background,
-                  borderRadius: BorderRadius.circular(14),
+      child: _medicationsLoading
+          ? _buildMedicationLoadingSkeleton()
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                // Smart upcoming-dose & meal nudge banner
+                Container(
+                  key: const Key('home_smart_dose_nudge'),
+                  width: double.infinity,
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEFF6FF),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFBFDBFE)),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        Icons.alarm_rounded,
+                        size: 18,
+                        color: AppColors.primaryBlue,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          nudgeText,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF1E3A8A),
+                            height: 1.35,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        color: AppColors.white,
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Icon(
-                        Icons.medication_outlined,
-                        color: AppColors.primaryGreen,
-                        size: 22,
-                      ),
+
+                // Today's Medicine Status rows
+                if (_todayDoses.isNotEmpty) ...[
+                  const Text(
+                    "Today's Medicine Status",
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.textPrimary,
                     ),
-                    const SizedBox(width: 12),
-                    const Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                  ),
+                  const SizedBox(height: 8),
+                  ..._todayDoses.take(6).map((dose) {
+                    final status =
+                        (dose['status'] ?? 'pending').toString().toLowerCase();
+                    final hhmm = (dose['time_hhmm'] ?? '09:30').toString();
+                    final parsedTime = MedicationReminder.parseHhmm(hhmm);
+                    final schedIst = DateTime(
+                      nowIst.year,
+                      nowIst.month,
+                      nowIst.day,
+                      parsedTime.hour,
+                      parsedTime.minute,
+                    );
+                    final isTaken = status == 'taken';
+                    final isMissed = status == 'missed' || status == 'not_taken';
+                    final isUpcoming =
+                        !isTaken && !isMissed && schedIst.isAfter(nowIst);
+
+                    String statusLabel;
+                    Color badgeBg;
+                    Color badgeFg;
+                    if (isTaken) {
+                      final takenDt = DateTime.tryParse(
+                        (dose['taken_at'] ?? '').toString(),
+                      );
+                      statusLabel = takenDt != null
+                          ? 'Taken at ${MedicationReminder.formatIstTime12h(takenDt)}'
+                          : 'Taken';
+                      badgeBg = const Color(0xFFDCFCE7);
+                      badgeFg = const Color(0xFF166534);
+                    } else if (isMissed) {
+                      statusLabel = 'Missed';
+                      badgeBg = const Color(0xFFFEE2E2);
+                      badgeFg = const Color(0xFF991B1B);
+                    } else if (isUpcoming) {
+                      statusLabel =
+                          'Upcoming • ${MedicationReminder.formatTime12h(hhmm)}';
+                      badgeBg = const Color(0xFFDBEAFE);
+                      badgeFg = const Color(0xFF1D4ED8);
+                    } else {
+                      statusLabel =
+                          'Pending • ${MedicationReminder.formatTime12h(hhmm)}';
+                      badgeBg = const Color(0xFFFEF3C7);
+                      badgeFg = const Color(0xFF92400E);
+                    }
+
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.background,
+                        borderRadius: BorderRadius.circular(11),
+                        border: Border.all(color: AppColors.border),
+                      ),
+                      child: Row(
                         children: [
-                          Text(
-                            'No active medications',
-                            style: TextStyle(
-                              color: AppColors.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  (dose['medicine_name'] ?? 'Medicine')
+                                      .toString(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                    color: AppColors.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: badgeBg,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    statusLabel,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: badgeFg,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          SizedBox(height: 3),
-                          Text(
-                            'Medicines added by your doctor or clinic will appear here.',
-                            style: TextStyle(
-                              color: AppColors.textSecondary,
-                              fontSize: 11.5,
-                              height: 1.3,
+                          if (!isTaken)
+                            TextButton(
+                              onPressed: () => _markHomeDoseTaken(dose),
+                              style: TextButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: const Text(
+                                'Mark Taken',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF15803D),
+                                ),
+                              ),
                             ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const SizedBox(height: 8),
+                ],
+
+                if (_activeMedications.isEmpty)
+                  InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => _open('/patient/medications/reminder'),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: AppColors.background,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: AppColors.white,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Icon(
+                              Icons.medication_outlined,
+                              color: AppColors.primaryGreen,
+                              size: 22,
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'No active medicines right now',
+                                  style: TextStyle(
+                                    color: AppColors.textPrimary,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  _completedCoursesCount > 0
+                                      ? '$_completedCoursesCount completed course${_completedCoursesCount == 1 ? '' : 's'} saved in Past History.'
+                                      : 'Doctor prescriptions and self-added reminders appear here.',
+                                  style: const TextStyle(
+                                    color: AppColors.textSecondary,
+                                    fontSize: 11.5,
+                                    height: 1.3,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Icon(
+                            Icons.chevron_right_rounded,
+                            color: AppColors.textSecondary,
                           ),
                         ],
                       ),
                     ),
-                    const Icon(
-                      Icons.chevron_right_rounded,
-                      color: AppColors.textSecondary,
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : Column(
-              children: _activeMedications.map((med) {
+                  )
+                else
+                  ..._activeMedications.map((med) {
                 final name =
                     (med['medicine_name'] ?? med['name'] ?? 'Prescribed Medicine')
                         .toString();
@@ -1558,9 +1936,9 @@ class _PatientDashboardState extends State<PatientDashboard> {
                                     Text(
                                       [
                                         if (doctor.isNotEmpty)
-                                          doctor.toLowerCase().startsWith('dr.')
-                                              ? doctor
-                                              : 'Dr. $doctor',
+                                          MedicationReminder.formatDoctorName(
+                                            doctor,
+                                          ),
                                         if (dateStr.isNotEmpty) dateStr,
                                       ].join(' • '),
                                       style: const TextStyle(
@@ -1607,7 +1985,8 @@ class _PatientDashboardState extends State<PatientDashboard> {
                     ),
                   ),
                 );
-              }).toList(),
+              }),
+              ],
             ),
     );
   }

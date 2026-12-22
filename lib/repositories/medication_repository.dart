@@ -3,7 +3,22 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class MedicationRepository {
   SupabaseClient get client => Supabase.instance.client;
 
-  /// Pure formatter for the urgent Caretaker Missed Medicine Alert message.
+  /// Privacy-safe missed-dose alert text (omits medicine name, dosage & diagnosis).
+  static String formatPrivacySafeMissedAlert({
+    required String patientName,
+    required String scheduledTimeLabel,
+  }) {
+    final trimmed = patientName.trim();
+    final firstName =
+        trimmed.isEmpty ? 'Your family member' : trimmed.split(RegExp(r'\s+')).first;
+    final cleanTime = scheduledTimeLabel.trim().isEmpty
+        ? 'scheduled'
+        : scheduledTimeLabel.trim();
+    return '$firstName missed their scheduled $cleanTime medicine reminder.';
+  }
+
+  /// Pure formatter for legacy callers/tests. New escalation paths use
+  /// [formatPrivacySafeMissedAlert] so medicine names never leak on lock screens.
   static String formatMissedMedicineAlert({
     required String patientName,
     required String medicineName,
@@ -131,10 +146,8 @@ class MedicationRepository {
     final contactName =
         emergencyContact?['name']?.toString() ?? 'Emergency Contact';
     final contactPhone = emergencyContact?['phone']?.toString() ?? '';
-    final alertMsg = formatMissedMedicineAlert(
+    final alertMsg = formatPrivacySafeMissedAlert(
       patientName: patientName,
-      medicineName: medicineName,
-      dosage: dosage,
       scheduledTimeLabel: scheduledTime ?? 'today',
     );
 
@@ -150,12 +163,11 @@ class MedicationRepository {
                   : patientId,
           'delivery_channel': 'in_app',
           'payload': {
-            'title': 'Missed Medicine Alert',
+            'title': 'CareFlow Alert',
             'body': alertMsg,
             'contact_name': contactName,
             'contact_phone': contactPhone,
             'patient_id': patientId,
-            'medicine_name': medicineName,
           },
           'status': 'delivered',
           'dispatched_at': DateTime.now().toUtc().toIso8601String(),
@@ -171,7 +183,7 @@ class MedicationRepository {
       if (caretakerUserId != null && caretakerUserId.isNotEmpty) {
         await client.from('careflow_notifications').insert({
           'user_id': caretakerUserId,
-          'title': 'Missed Medicine Alert',
+          'title': 'CareFlow Alert',
           'body': alertMsg,
           'message': alertMsg,
           'type': 'caregiver_alert',

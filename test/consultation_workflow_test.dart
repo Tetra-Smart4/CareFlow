@@ -108,9 +108,11 @@ void main() {
         await tester.ensureVisible(find.byKey(const Key('freq_chip_1-0-1')));
         await tester.tap(find.byKey(const Key('freq_chip_1-0-1')));
         await tester.ensureVisible(
-          find.byKey(const Key('timing_chip_After Food')),
+          find.byKey(const Key('doctor_reminder_meal_After food')),
         );
-        await tester.tap(find.byKey(const Key('timing_chip_After Food')));
+        await tester.tap(
+          find.byKey(const Key('doctor_reminder_meal_After food')),
+        );
         await tester.ensureVisible(
           find.byKey(const Key('duration_chip_5 Days')),
         );
@@ -167,7 +169,7 @@ void main() {
         expect(meds.length, 1);
         expect(meds.first['medicine_name'], 'Dolo 650');
         expect(meds.first['frequency'], '1-0-1');
-        expect(meds.first['timing'], 'After Food');
+        expect(meds.first['timing'], 'After food');
         expect(meds.first['duration'], '5 Days');
 
         expect(tester.takeException(), isNull);

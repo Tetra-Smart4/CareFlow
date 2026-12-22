@@ -5,12 +5,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/color_tokens.dart';
 import '../../../repositories/follow_up_repository.dart';
 import '../../../repositories/medication_adherence_repository.dart';
+import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/notification_repository.dart';
 import '../../../repositories/patient_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../repositories/report_repository.dart';
 import '../../../services/consultation_service.dart';
 import '../../../services/queue_service.dart';
+import '../../../widgets/medication/doctor_reminder_timing_section.dart';
 
 /// Marks appointment/queue in-consultation (best-effort) and navigates to the
 /// Doctor Consultation screen with all patient & booked symptom details prefilled.
@@ -685,7 +687,9 @@ Future<bool> showDoctorAddPrescriptionDialog({
   final instrCtrl = TextEditingController(text: 'After Food');
   final caretakerNameCtrl = TextEditingController();
   final caretakerPhoneCtrl = TextEditingController();
-  var selectedTiming = 'After Food';
+  var selectedTiming = 'After food';
+  var addToReminders = true;
+  var reminderTimes = <String>['09:00', '21:00'];
   var saving = false;
   var saved = false;
 
@@ -724,21 +728,22 @@ Future<bool> showDoctorAddPrescriptionDialog({
                     border: OutlineInputBorder(),
                   ),
                 ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 6,
-                  children: ['After Food', 'Before Food'].map((t) {
-                    return ChoiceChip(
-                      label: Text(t, style: const TextStyle(fontSize: 11.5)),
-                      selected: selectedTiming == t,
-                      onSelected: (_) => setDialogState(() {
-                        selectedTiming = t;
-                        instrCtrl.text = t;
-                      }),
-                    );
-                  }).toList(),
+                const SizedBox(height: 10),
+                DoctorReminderTimingSection(
+                  addToReminders: addToReminders,
+                  onToggleChanged: (v) =>
+                      setDialogState(() => addToReminders = v),
+                  selectedTimes: reminderTimes,
+                  onTimesChanged: (times) =>
+                      setDialogState(() => reminderTimes = times),
+                  mealInstruction: selectedTiming,
+                  onMealInstructionChanged: (meal) => setDialogState(() {
+                    selectedTiming = meal;
+                    instrCtrl.text = meal;
+                  }),
+                  compact: true,
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 TextField(
                   controller: durCtrl,
                   decoration: const InputDecoration(
@@ -816,16 +821,19 @@ Future<bool> showDoctorAddPrescriptionDialog({
                           .split('T')
                           .first;
                       final lowerFreq = frequency.toLowerCase();
-                      final adminTimes = (lowerFreq.contains('1-1-1') ||
-                              lowerFreq.contains('thrice'))
-                          ? const ['08:00', '14:00', '20:00']
-                          : (lowerFreq.contains('0-0-1') ||
-                                  lowerFreq.contains('night'))
-                              ? const ['21:00']
-                              : (lowerFreq.contains('1-0-0') ||
-                                      lowerFreq.contains('once'))
-                                  ? const ['08:00']
-                                  : const ['08:00', '20:00'];
+                      final adminTimes = addToReminders &&
+                              reminderTimes.isNotEmpty
+                          ? reminderTimes
+                          : ((lowerFreq.contains('1-1-1') ||
+                                  lowerFreq.contains('thrice'))
+                              ? const ['09:00', '14:00', '21:00']
+                              : (lowerFreq.contains('0-0-1') ||
+                                      lowerFreq.contains('night'))
+                                  ? const ['21:00']
+                                  : (lowerFreq.contains('1-0-0') ||
+                                          lowerFreq.contains('once'))
+                                      ? const ['09:00']
+                                      : const ['09:00', '21:00']);
 
                       final rx = await PrescriptionRepository().create({
                         'patient_id': patientId,
@@ -881,12 +889,53 @@ Future<bool> showDoctorAddPrescriptionDialog({
                         } catch (_) {}
                       }
 
+                      if (addToReminders && patientId.isNotEmpty) {
+                        try {
+                          String docName = '';
+                          try {
+                            final prof = await client
+                                .from('profiles')
+                                .select('full_name')
+                                .eq('id', doctor.id)
+                                .maybeSingle();
+                            docName = (prof?['full_name'] ?? '').toString().trim();
+                          } catch (_) {}
+                          if (docName.isEmpty) {
+                            docName = (doctor.userMetadata?['full_name'] ??
+                                    doctor.userMetadata?['name'] ??
+                                    '')
+                                .toString()
+                                .trim();
+                          }
+                          final startDt = DateTime.now();
+                          final endDt = DateTime(
+                            startDt.year,
+                            startDt.month,
+                            startDt.day,
+                          ).add(Duration(days: (durDays - 1).clamp(0, 90)));
+
+                          await MedicationReminderRepository().createReminder(
+                            patientId: patientId,
+                            addedByUserId: doctor.id,
+                            source: 'doctor',
+                            medicineName: medName,
+                            dosage: dosage.isEmpty ? '1 tablet' : dosage,
+                            mealInstruction: selectedTiming,
+                            reminderTimes: adminTimes,
+                            startDate: startDt,
+                            endDate: endDt,
+                            prescriptionId: rxId,
+                            doctorName: docName.isNotEmpty ? docName : null,
+                          );
+                        } catch (_) {}
+                      }
+
                       if (patientId.isNotEmpty) {
                         await NotificationRepository().notifyPatient(
                           patientId: patientId,
                           title: 'New Prescription Added',
                           body:
-                              '$medName ($dosage, $frequency) has been added to your CareFlow prescriptions.',
+                              'Your doctor added a new prescription. Open CareFlow to view details.',
                           type: 'prescription',
                           referenceId: rxId,
                         );
