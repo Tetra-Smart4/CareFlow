@@ -33,14 +33,11 @@ typedef OutboxDispatcher = Future<void> Function(
 ///   and cached report files/images for the departing user.
 class OfflineSyncService with WidgetsBindingObserver {
   OfflineSyncService({
-    CareFlowLocalDb? dbOverride,
+    this._dbOverride,
     OfflineFileCacheService? fileCacheOverride,
-    OutboxDispatcher? dispatcherOverride,
-    bool observeLifecycle = true,
-  })  : _dbOverride = dbOverride,
-        _fileCache = fileCacheOverride ?? OfflineFileCacheService.instance,
-        _dispatcherOverride = dispatcherOverride,
-        _observeLifecycle = observeLifecycle;
+    this._dispatcherOverride,
+    this._observeLifecycle = true,
+  }) : _fileCache = fileCacheOverride ?? OfflineFileCacheService.instance;
 
   static final OfflineSyncService instance = OfflineSyncService();
 

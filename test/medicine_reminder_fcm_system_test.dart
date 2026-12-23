@@ -82,7 +82,7 @@ void main() {
         {
           'id': 'log-1',
           'reminder_id': 'rem-doc-1',
-          'scheduled_at': DateTime(2026, 12, 22, 9, 30).toIso8601String(),
+          'scheduled_at': '2026-12-22T09:30:00+05:30', // 2026-12-22T04:00:00Z
           'status': 'taken',
         },
       ];
