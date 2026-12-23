@@ -1,12 +1,16 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/constants/app_constants.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../models/report.dart';
 import '../../../repositories/report_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
+import '../../../services/offline_file_cache_service.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/report_analysis_service.dart';
 
 class MedicalRecordsScreen extends StatefulWidget {
@@ -37,6 +41,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
   DateTime? _filterDate;
 
   List<Map<String, dynamic>> _reports = [];
+  final Set<String> _offlineAvailablePaths = <String>{};
+  final Set<String> _savingOfflinePaths = <String>{};
 
   @override
   void initState() {
@@ -90,8 +96,78 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     }
   }
 
+  Future<void> _refreshOfflineAvailability(
+    String userId,
+    List<Map<String, dynamic>> reports,
+  ) async {
+    final found = <String>{};
+    for (final r in reports) {
+      final path = (r['storage_path'] ?? '').toString().trim();
+      if (path.isEmpty) continue;
+      final ok = await OfflineFileCacheService.instance.isAvailableOffline(
+        userId: userId,
+        storagePath: path,
+        mimeType: r['mime_type']?.toString(),
+      );
+      if (ok) found.add(path);
+    }
+    if (mounted) {
+      setState(() {
+        _offlineAvailablePaths
+          ..clear()
+          ..addAll(found);
+      });
+    }
+  }
+
+  Future<void> _saveReportForOffline(Map<String, dynamic> report) async {
+    final path = (report['storage_path'] ?? '').toString().trim();
+    if (path.isEmpty || _savingOfflinePaths.contains(path)) return;
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      user = null;
+    }
+    if (user == null) return;
+    if (!OfflineSyncService.instance.isOnline.value) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Connect to the internet once to save this report offline.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    setState(() => _savingOfflinePaths.add(path));
+    final bytes = await OfflineFileCacheService.instance.downloadAndCache(
+      userId: user.id,
+      storagePath: path,
+      signedUrl: (report['signed_url'] ?? report['file_url'])?.toString(),
+      mimeType: report['mime_type']?.toString(),
+    );
+    if (mounted) {
+      setState(() {
+        _savingOfflinePaths.remove(path);
+        if (bytes != null && bytes.isNotEmpty) {
+          _offlineAvailablePaths.add(path);
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            bytes != null && bytes.isNotEmpty
+                ? 'Report saved for offline viewing.'
+                : 'Could not save report offline right now.',
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> _loadData() async {
-    setState(() => _loading = true);
     User? user;
     try {
       user = Supabase.instance.client.auth.currentUser;
@@ -99,68 +175,127 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       if (mounted) setState(() => _loading = false);
       return;
     }
-    if (user != null) {
-      final results = await Future.wait([
-        _reportService
-            .loadPatientReports(patientId: user.id)
-            .catchError((_) => <Map<String, dynamic>>[]),
-        _reportRepo
-            .listForPatient(user.id)
-            .catchError((_) => <Report>[]),
-      ]);
-
-      final extractions = List<Map<String, dynamic>>.from(results[0] as List);
-      final rawReports = results[1] as List;
-      final byReportId = <String, Map<String, dynamic>>{};
-
-      for (final ex in extractions) {
-        final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
-        if (rid.isNotEmpty) byReportId[rid] = Map<String, dynamic>.from(ex);
-      }
-
-      final mergedReports = <Map<String, dynamic>>[];
-      final seenIds = <String>{};
-      for (final r in rawReports) {
-        final rMap = r.toJson() as Map<String, dynamic>;
-        final rid = (rMap['id'] ?? '').toString();
-        final ext = byReportId[rid];
-        seenIds.add(rid);
-        mergedReports.add({
-          ...?ext,
-          ...rMap,
-          'report_id': rid,
-          'signed_url': rMap['file_url'] ?? ext?['signed_url'],
-          'plain_summary': ext?['plain_summary'] ??
-              rMap['structured_data']?['plain_summary'] ??
-              rMap['description'] ??
-              '',
-          'extracted_metrics': ext?['extracted_metrics'] ??
-              rMap['structured_data']?['extracted_metrics'] ??
-              const <Map<String, dynamic>>[],
-          'flagged_findings': ext?['flagged_findings'] ??
-              rMap['structured_data']?['flagged_findings'] ??
-              const <String>[],
-          'numbered_steps': rMap['structured_data']?['numbered_steps'] ??
-              ext?['numbered_steps'] ??
-              const <String>[],
-        });
-      }
-      for (final ex in extractions) {
-        final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
-        if (!seenIds.contains(rid)) {
-          mergedReports.add(ex);
-        }
-      }
-
-      if (mounted) {
-        setState(() {
-          _reports = mergedReports;
-          _loading = false;
-        });
-      }
-    } else {
+    if (user == null) {
       if (mounted) setState(() => _loading = false);
+      return;
     }
+
+    // 1. Stale-while-revalidate: render cached Drift reports & extractions first.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cachedExtractions = await db.getReportExtractions(user.id);
+      final cachedReports = await db.getReports(user.id);
+      if (cachedExtractions.isNotEmpty || cachedReports.isNotEmpty) {
+        final mergedCached = _mergeReportsAndExtractions(
+          rawReportMaps: cachedReports,
+          extractions: cachedExtractions,
+        );
+        if (mounted) {
+          setState(() {
+            _reports = mergedCached;
+            _loading = false;
+          });
+        }
+        unawaited(_refreshOfflineAvailability(user.id, mergedCached));
+      }
+    } catch (_) {}
+
+    if (_reports.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+
+    // 2. Pull-after-push refresh from Supabase when online.
+    if (OfflineSyncService.instance.isOnline.value) {
+      try {
+        await OfflineSyncService.instance.drainOutbox(
+          userId: user.id,
+          entityType: 'report_extractions',
+        );
+        final results = await Future.wait([
+          _reportService
+              .loadPatientReports(patientId: user.id)
+              .timeout(OfflineSyncService.networkTimeout)
+              .catchError((_) => <Map<String, dynamic>>[]),
+          _reportRepo
+              .listForPatient(user.id)
+              .timeout(OfflineSyncService.networkTimeout)
+              .catchError((_) => <Report>[]),
+        ]);
+
+        final extractions = List<Map<String, dynamic>>.from(results[0] as List);
+        final rawReports = results[1] as List<Report>;
+        final rawReportMaps = rawReports.map((r) => r.toJson()).toList();
+        final mergedReports = _mergeReportsAndExtractions(
+          rawReportMaps: rawReportMaps,
+          extractions: extractions,
+        );
+
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          if (rawReportMaps.isNotEmpty) {
+            await db.upsertReports(user.id, rawReportMaps);
+          }
+          if (extractions.isNotEmpty) {
+            await db.upsertReportExtractions(user.id, extractions);
+          }
+        } catch (_) {}
+
+        if (mergedReports.isNotEmpty && mounted) {
+          setState(() {
+            _reports = mergedReports;
+            _loading = false;
+          });
+          unawaited(_refreshOfflineAvailability(user.id, mergedReports));
+        }
+      } catch (_) {}
+    }
+
+    if (mounted) setState(() => _loading = false);
+  }
+
+  List<Map<String, dynamic>> _mergeReportsAndExtractions({
+    required List<Map<String, dynamic>> rawReportMaps,
+    required List<Map<String, dynamic>> extractions,
+  }) {
+    final byReportId = <String, Map<String, dynamic>>{};
+    for (final ex in extractions) {
+      final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
+      if (rid.isNotEmpty) byReportId[rid] = Map<String, dynamic>.from(ex);
+    }
+
+    final mergedReports = <Map<String, dynamic>>[];
+    final seenIds = <String>{};
+    for (final rMap in rawReportMaps) {
+      final rid = (rMap['id'] ?? '').toString();
+      final ext = byReportId[rid];
+      seenIds.add(rid);
+      mergedReports.add({
+        ...?ext,
+        ...rMap,
+        'report_id': rid,
+        'signed_url': rMap['file_url'] ?? ext?['signed_url'],
+        'plain_summary': ext?['plain_summary'] ??
+            rMap['structured_data']?['plain_summary'] ??
+            rMap['description'] ??
+            '',
+        'extracted_metrics': ext?['extracted_metrics'] ??
+            rMap['structured_data']?['extracted_metrics'] ??
+            const <Map<String, dynamic>>[],
+        'flagged_findings': ext?['flagged_findings'] ??
+            rMap['structured_data']?['flagged_findings'] ??
+            const <String>[],
+        'numbered_steps': rMap['structured_data']?['numbered_steps'] ??
+            ext?['numbered_steps'] ??
+            const <String>[],
+      });
+    }
+    for (final ex in extractions) {
+      final rid = (ex['report_id'] ?? ex['id'] ?? '').toString();
+      if (!seenIds.contains(rid)) {
+        mergedReports.add(ex);
+      }
+    }
+    return mergedReports;
   }
 
   Future<void> _pickAndUploadReport() async {
@@ -754,6 +889,97 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
                         ),
                       ),
                     ),
+                  Builder(
+                    builder: (_) {
+                      final storagePath =
+                          (report['storage_path'] ?? '').toString().trim();
+                      if (storagePath.isEmpty) return const SizedBox.shrink();
+                      final isSaved =
+                          _offlineAvailablePaths.contains(storagePath);
+                      final isSaving =
+                          _savingOfflinePaths.contains(storagePath);
+                      if (isSaved) {
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFECFDF5),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: const Color(0xFF10B981),
+                              width: 0.6,
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.offline_pin_rounded,
+                                  size: 12, color: Color(0xFF059669)),
+                              SizedBox(width: 4),
+                              Text(
+                                'Available Offline',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF047857),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }
+                      if (!OfflineFileCacheService
+                          .instance.supportsPersistentFiles) {
+                        return const SizedBox.shrink();
+                      }
+                      return InkWell(
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: isSaving
+                            ? null
+                            : () => _saveReportForOffline(report),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: const Color(0xFFCBD5E1),
+                              width: 0.6,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (isSaving)
+                                const SizedBox(
+                                  width: 11,
+                                  height: 11,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.5,
+                                  ),
+                                )
+                              else
+                                const Icon(
+                                  Icons.download_for_offline_outlined,
+                                  size: 12,
+                                  color: Color(0xFF334155),
+                                ),
+                              const SizedBox(width: 4),
+                              Text(
+                                isSaving ? 'Saving...' : 'Save Offline',
+                                style: const TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Color(0xFF334155),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                 ],
               ),
               if (summary.isNotEmpty) ...[

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../models/medication_reminder.dart';
 import '../../../repositories/emergency_repository.dart';
 import '../../../repositories/medication_adherence_repository.dart';
@@ -11,6 +12,7 @@ import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/medication_repository.dart';
 import '../../../services/medication_reminder_service.dart';
 import '../../../services/notification_service.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../widgets/medication/notification_permission_card.dart';
 
 class MedicationReminderScreen extends StatefulWidget {
@@ -236,23 +238,99 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
     }
 
     try {
+      // 1. Stale-while-revalidate: render cached Drift reminders & dose logs immediately.
+      try {
+        final db = await CareFlowLocalDb.getInstance();
+        final cachedProf = await db.getProfile(user.id);
+        final cachedName = (cachedProf?['full_name'] ?? '').toString().trim();
+        if (cachedName.isNotEmpty) _patientName = cachedName;
+        final cachedRemMaps = await db.getReminders(user.id);
+        final cachedLogs = await db.getDoseLogs(user.id, limit: 150);
+        final cachedContacts = await db.getEmergencyContacts(user.id);
+        if (cachedRemMaps.isNotEmpty) {
+          final cachedReminders = cachedRemMaps
+              .map((m) => MedicationReminder.fromJson(m))
+              .toList();
+          final istToday = MedicationReminder.istToday();
+          final cachedDoseMaps =
+              MedicationReminderRepository.buildTodayDoseMaps(
+            reminders: cachedReminders,
+            doseLogs: cachedLogs,
+            day: istToday,
+          );
+          if (mounted) {
+            setState(() {
+              _doses = cachedDoseMaps;
+              _pausedReminders =
+                  MedicationReminderRepository.buildPausedReminders(
+                cachedReminders,
+              );
+              _completedReminders =
+                  MedicationReminderRepository.buildCompletedReminders(
+                cachedReminders,
+              );
+              if (cachedContacts.isNotEmpty) {
+                _emergencyContact = cachedContacts.first;
+              }
+              _loading = false;
+            });
+          }
+        }
+      } catch (_) {}
+
+      if (!OfflineSyncService.instance.isOnline.value) {
+        if (mounted) setState(() => _loading = false);
+        return;
+      }
+
       final client = Supabase.instance.client;
       await NotificationService.instance.flushPendingOfflineTakenLogs();
+      // Pull-after-push: drain queued offline taps before overwriting from server.
+      await OfflineSyncService.instance.drainOutbox(
+        userId: user.id,
+        entityType: 'medication_reminders',
+      );
+      await OfflineSyncService.instance.drainOutbox(
+        userId: user.id,
+        entityType: 'medication_dose_logs',
+      );
 
       try {
         final prof = await client
             .from('profiles')
             .select('full_name')
             .eq('id', user.id)
-            .maybeSingle();
+            .maybeSingle()
+            .timeout(OfflineSyncService.networkTimeout);
         final full = (prof?['full_name'] ?? '').toString().trim();
         if (full.isNotEmpty) _patientName = full;
+        if (prof != null) {
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertProfile(userId: user.id, profile: Map<String, dynamic>.from(prof));
+          } catch (_) {}
+        }
       } catch (_) {}
 
       // 1. Primary source: medication_reminders + medication_dose_logs
-      final reminders = await _reminderRepo.listReminders(patientId: user.id);
-      await _reminderRepo.generateDoseLogs(daysAhead: 1);
-      final doseLogs = await _reminderRepo.listDoseLogsForDay(patientId: user.id);
+      final reminders = await _reminderRepo
+          .listReminders(patientId: user.id)
+          .timeout(OfflineSyncService.networkTimeout);
+      await _reminderRepo
+          .generateDoseLogs(daysAhead: 1)
+          .timeout(OfflineSyncService.networkTimeout);
+      final doseLogs = await _reminderRepo
+          .listDoseLogsForDay(patientId: user.id)
+          .timeout(OfflineSyncService.networkTimeout);
+
+      try {
+        final db = await CareFlowLocalDb.getInstance();
+        await db.upsertReminders(
+          user.id,
+          reminders.map((r) => r.toJson()).toList(),
+        );
+        await db.upsertDoseLogs(user.id, doseLogs);
+      } catch (_) {}
 
       // Keep device local exact-time alarms synced with Supabase
       unawaited(
@@ -281,8 +359,13 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
             .from('careflow_prescriptions')
             .select()
             .eq('patient_id', user.id)
-            .order('created_at', ascending: false);
+            .order('created_at', ascending: false)
+            .timeout(OfflineSyncService.networkTimeout);
         prescriptions = List<Map<String, dynamic>>.from(rawRx);
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          await db.upsertPrescriptions(user.id, prescriptions);
+        } catch (_) {}
       } catch (_) {}
 
       final activeRemNames = reminders
@@ -588,41 +671,83 @@ class _MedicationReminderScreenState extends State<MedicationReminderScreen> {
         if (user == null) return;
 
         if (source == 'reminder') {
-          if (actionStatus == 'taken') {
-            result = await _reminderRepo.markDoseTaken(
+          if (!OfflineSyncService.instance.isOnline.value) {
+            result = await OfflineSyncService.instance.queueDoseStatusChange(
+              userId: user.id,
               logId: logId,
               reminderId: reminderId,
-              patientId: user.id,
               medicineName: medName,
               dosage: dosage,
               mealInstruction: meal,
               scheduledAt: schedDt,
+              status: actionStatus == 'taken' ? 'taken' : 'missed',
+              reason: actionStatus == 'taken'
+                  ? null
+                  : 'Marked not taken by patient',
             );
           } else {
-            result = await _reminderRepo.markDoseMissed(
-              logId: logId,
-              reminderId: reminderId,
-              patientId: user.id,
-              medicineName: medName,
-              dosage: dosage,
-              mealInstruction: meal,
-              scheduledAt: schedDt,
-              reason: 'Marked not taken by patient',
-            );
-            // Best-effort caretaker in-app alert
-            final fallback = await _repo.logMissedDoseEscalation(
-              patientId: user.id,
-              medicineName: medName,
-              dosage: dosage,
-              scheduledTime: schedLabel,
-            );
-            if (fallback != null) {
-              result = {
-                ...result,
-                'caretaker_notified': true,
-                'caretaker_name': fallback['name']?.toString(),
-                'caretaker_phone': fallback['phone']?.toString(),
-              };
+            try {
+              if (actionStatus == 'taken') {
+                result = await _reminderRepo
+                    .markDoseTaken(
+                      logId: logId,
+                      reminderId: reminderId,
+                      patientId: user.id,
+                      medicineName: medName,
+                      dosage: dosage,
+                      mealInstruction: meal,
+                      scheduledAt: schedDt,
+                    )
+                    .timeout(OfflineSyncService.networkTimeout);
+              } else {
+                result = await _reminderRepo
+                    .markDoseMissed(
+                      logId: logId,
+                      reminderId: reminderId,
+                      patientId: user.id,
+                      medicineName: medName,
+                      dosage: dosage,
+                      mealInstruction: meal,
+                      scheduledAt: schedDt,
+                      reason: 'Marked not taken by patient',
+                    )
+                    .timeout(OfflineSyncService.networkTimeout);
+                // Best-effort caretaker in-app alert
+                final fallback = await _repo
+                    .logMissedDoseEscalation(
+                      patientId: user.id,
+                      medicineName: medName,
+                      dosage: dosage,
+                      scheduledTime: schedLabel,
+                    )
+                    .timeout(OfflineSyncService.networkTimeout);
+                if (fallback != null) {
+                  result = {
+                    ...result,
+                    'caretaker_notified': true,
+                    'caretaker_name': fallback['name']?.toString(),
+                    'caretaker_phone': fallback['phone']?.toString(),
+                  };
+                }
+              }
+            } catch (e) {
+              if (OfflineSyncService.isNetworkError(e)) {
+                result = await OfflineSyncService.instance.queueDoseStatusChange(
+                  userId: user.id,
+                  logId: logId,
+                  reminderId: reminderId,
+                  medicineName: medName,
+                  dosage: dosage,
+                  mealInstruction: meal,
+                  scheduledAt: schedDt,
+                  status: actionStatus == 'taken' ? 'taken' : 'missed',
+                  reason: actionStatus == 'taken'
+                      ? null
+                      : 'Marked not taken by patient',
+                );
+              } else {
+                rethrow;
+              }
             }
           }
         } else {
@@ -2168,23 +2293,44 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
         contactPhone: contactPhone,
       );
 
-      // Merge into local offline cache without blocking sheet close or wiping other reminders
-      unawaited(
-        NotificationService.instance.upsertCachedReminderAndReschedule(
-          MedicationReminder(
-            id: widget.existingReminder?.id ??
-                'local-${DateTime.now().millisecondsSinceEpoch}',
-            patientId: widget.existingReminder?.patientId ?? 'offline',
-            source: 'patient',
-            medicineName: medName,
-            dosage: dosage,
-            mealInstruction: _mealInstruction,
-            reminderTimes: List<String>.from(_reminderTimes),
-            startDate: _startDate,
-            endDate: effectiveEndDate,
-          ),
-        ),
+      User? currentUser;
+      try {
+        currentUser = Supabase.instance.client.auth.currentUser;
+      } catch (_) {
+        currentUser = null;
+      }
+      final ownerId =
+          currentUser?.id ?? widget.existingReminder?.patientId ?? 'offline';
+      final clientId = widget.existingReminder?.id ??
+          OfflineSyncService.generateUuidV4();
+      final offlineReminder = MedicationReminder(
+        id: clientId,
+        patientId: ownerId,
+        addedByUserId: ownerId,
+        source: widget.existingReminder?.source ?? 'patient',
+        medicineName: medName,
+        dosage: dosage,
+        mealInstruction: _mealInstruction,
+        reminderTimes: List<String>.from(_reminderTimes),
+        startDate: _startDate,
+        endDate: effectiveEndDate,
       );
+
+      if (currentUser != null) {
+        unawaited(
+          OfflineSyncService.instance.queueUpsertReminder(
+            userId: currentUser.id,
+            reminder: offlineReminder,
+            isNew: widget.existingReminder == null,
+          ),
+        );
+      } else {
+        // Merge into local offline cache without blocking sheet close
+        unawaited(
+          NotificationService.instance
+              .upsertCachedReminderAndReschedule(offlineReminder),
+        );
+      }
     }
 
     if (mounted) {

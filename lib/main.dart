@@ -6,9 +6,11 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'core/app.dart';
 import 'core/config/supabase_config.dart';
 import 'services/notification_service.dart';
+import 'services/offline_sync_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  unawaited(OfflineSyncService.instance.initialize());
   if (SupabaseConfig.isConfigured) {
     await Supabase.initialize(
       url: SupabaseConfig.url,
@@ -22,6 +24,11 @@ Future<void> main() async {
         unawaited(
           NotificationService.instance.onUserAuthenticated(data.session!.user.id),
         );
+        unawaited(
+          OfflineSyncService.instance.checkConnectivityAndSync(
+            userId: data.session!.user.id,
+          ),
+        );
       }
     });
   }
@@ -32,6 +39,9 @@ Future<void> main() async {
       : null;
   if (existingUser != null) {
     unawaited(NotificationService.instance.onUserAuthenticated(existingUser.id));
+    unawaited(
+      OfflineSyncService.instance.refreshPendingCount(userId: existingUser.id),
+    );
   }
 
   runApp(const CareFlowApp());

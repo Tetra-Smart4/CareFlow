@@ -3,6 +3,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/config/supabase_config.dart';
 import '../repositories/auth_repository.dart';
 import 'notification_service.dart';
+import 'offline_sync_service.dart';
 
 class AuthResult {
   final bool success;
@@ -59,9 +60,18 @@ class AuthService {
   }
 
   Future<void> signOut() async {
+    String? userId;
+    try {
+      userId = currentUser?.id;
+    } catch (_) {}
     try {
       await NotificationService.instance.clearCurrentDeviceToken();
     } catch (_) {}
+    if (userId != null && userId.isNotEmpty) {
+      try {
+        await OfflineSyncService.instance.clearUserCacheOnSignOut(userId);
+      } catch (_) {}
+    }
     if (SupabaseConfig.isConfigured) await _repo.signOut();
   }
 

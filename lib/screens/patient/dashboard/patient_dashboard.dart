@@ -4,12 +4,14 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../models/medication_reminder.dart';
 import '../../../repositories/emergency_repository.dart';
 import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/notification_service.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/profile_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/common/notification_bell_button.dart';
@@ -451,20 +453,41 @@ class _PatientDashboardState extends State<PatientDashboard> {
           _activeMedications = expanded;
           _todayDoses = todayDoses;
           _completedCoursesCount = completedCount;
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertReminders(
+              user.id,
+              reminders.map((r) => r.toJson()).toList(),
+            );
+            await db.upsertDoseLogs(user.id, doseLogs);
+            await db.upsertPrescriptions(user.id, prescriptions);
+          } catch (_) {}
         } catch (_) {} finally {
           _medicationsLoading = false;
         }
 
         // Live emergency contacts
         try {
-          _emergencyContacts = await _emergencyRepo.list(patientId: user.id);
+          final contacts = await _emergencyRepo
+              .list(patientId: user.id)
+              .timeout(OfflineSyncService.networkTimeout);
+          _emergencyContacts = contacts;
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertEmergencyContacts(user.id, contacts);
+          } catch (_) {}
         } catch (_) {}
 
         // Early Risk Radar alerts
         try {
-          _earlyRiskAlerts = await _nextGenService.loadActiveEarlyRiskAlerts(
-            user.id,
-          );
+          final alerts = await _nextGenService
+              .loadActiveEarlyRiskAlerts(user.id)
+              .timeout(OfflineSyncService.networkTimeout);
+          _earlyRiskAlerts = alerts;
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertEarlyRiskAlerts(user.id, alerts);
+          } catch (_) {}
         } catch (_) {}
       }
     } catch (_) {

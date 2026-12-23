@@ -1,9 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../repositories/report_extraction_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
+import '../../../services/offline_file_cache_service.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
 import '../ai_assistant/careflow_ai_widgets.dart';
@@ -89,17 +94,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     super.didChangeDependencies();
     if (_argsHandled) return;
     _argsHandled = true;
-    if (_report != null) return;
+    if (_report != null) {
+      _cacheCurrentReportFileInBackground();
+      return;
+    }
 
     final args = ModalRoute.of(context)?.settings.arguments;
     if (args is Map) {
       final mapArgs = Map<String, dynamic>.from(args);
       if (mapArgs['report'] is Map) {
         _report = Map<String, dynamic>.from(mapArgs['report'] as Map);
+        _cacheCurrentReportFileInBackground();
       } else if (mapArgs.containsKey('extracted_metrics') ||
           mapArgs.containsKey('plain_summary') ||
           mapArgs.containsKey('structured_data')) {
         _report = mapArgs;
+        _cacheCurrentReportFileInBackground();
       } else {
         final reportId = (mapArgs['target_id'] ??
                 mapArgs['report_id'] ??
@@ -116,21 +126,94 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     }
   }
 
-  Future<void> _fetchReportById(String reportId) async {
-    setState(() {
-      _loadingRemote = true;
-      _loadError = null;
-    });
+  void _cacheCurrentReportFileInBackground() {
+    final r = _report;
+    if (r == null || widget.onReviewStatusChangedForTesting != null) return;
+    final storagePath = (r['storage_path'] ?? '').toString().trim();
+    if (storagePath.isEmpty) return;
     try {
-      final user = Supabase.instance.client.auth.currentUser;
-      if (user == null) {
+      final uid = Supabase.instance.client.auth.currentUser?.id;
+      if (uid != null && OfflineSyncService.instance.isOnline.value) {
+        unawaited(
+          OfflineFileCacheService.instance.downloadAndCache(
+            userId: uid,
+            storagePath: storagePath,
+            signedUrl: (r['signed_url'] ?? r['file_url'])?.toString(),
+            mimeType: r['mime_type']?.toString(),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fetchReportById(String reportId) async {
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      user = null;
+    }
+    if (user == null) {
+      if (mounted) {
         setState(() {
           _loadingRemote = false;
           _loadError = 'Please sign in to view this report summary.';
         });
-        return;
       }
-      final list = await _analysisService.loadPatientReports(patientId: user.id);
+      return;
+    }
+
+    // 1. Stale-while-revalidate from local Drift cache.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getReportExtractions(user.id);
+      final cachedMatch = cached.where((r) {
+        final rid = (r['report_id'] ?? '').toString();
+        final id = (r['id'] ?? '').toString();
+        return rid == reportId || id == reportId;
+      }).toList();
+      if (cachedMatch.isNotEmpty && mounted) {
+        setState(() {
+          _report = Map<String, dynamic>.from(cachedMatch.first);
+          _loadingRemote = false;
+          _loadError = null;
+        });
+      }
+    } catch (_) {}
+
+    if (_report == null && mounted) {
+      setState(() {
+        _loadingRemote = true;
+        _loadError = null;
+      });
+    }
+
+    // 2. Pull-after-push background refresh when online.
+    if (!OfflineSyncService.instance.isOnline.value) {
+      if (_report == null && mounted) {
+        setState(() {
+          _loadingRemote = false;
+          _loadError =
+              'You are offline and this report summary is not saved locally yet.';
+        });
+      }
+      return;
+    }
+
+    try {
+      await OfflineSyncService.instance.drainOutbox(
+        userId: user.id,
+        entityType: 'report_extractions',
+      );
+      final list = await _analysisService
+          .loadPatientReports(patientId: user.id)
+          .timeout(OfflineSyncService.networkTimeout);
+      if (list.isNotEmpty) {
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          await db.upsertReportExtractions(user.id, list);
+        } catch (_) {}
+      }
       final match = list.where((r) {
         final rid = (r['report_id'] ?? '').toString();
         final id = (r['id'] ?? '').toString();
@@ -141,16 +224,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
           _loadingRemote = false;
           if (match.isNotEmpty) {
             _report = Map<String, dynamic>.from(match.first);
-          } else {
+            _loadError = null;
+          } else if (_report == null) {
             _loadError = 'Could not find that report summary.';
           }
         });
+        _cacheCurrentReportFileInBackground();
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _loadingRemote = false;
-          _loadError = 'Failed to load report: $e';
+          if (_report == null) {
+            _loadError = OfflineSyncService.isNetworkError(e)
+                ? 'Offline — this report summary is not saved on this device yet.'
+                : 'Failed to load report: $e';
+          }
         });
       }
     }
@@ -200,14 +289,50 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     if (extractionId.isEmpty || _updatingStatus) return;
 
     setState(() => _updatingStatus = true);
+    var queuedOffline = false;
     try {
       if (widget.onReviewStatusChangedForTesting != null) {
         await widget.onReviewStatusChangedForTesting!(extractionId, newStatus);
       } else {
-        await _extractionRepo.updateReviewStatus(
-          extractionId: extractionId,
-          status: newStatus,
-        );
+        final uid = Supabase.instance.client.auth.currentUser?.id;
+        if (!OfflineSyncService.instance.isOnline.value && uid != null) {
+          await OfflineSyncService.instance.queueExtractionReviewStatus(
+            userId: uid,
+            extractionId: extractionId,
+            status: newStatus,
+          );
+          queuedOffline = true;
+        } else {
+          try {
+            await _extractionRepo
+                .updateReviewStatus(
+                  extractionId: extractionId,
+                  status: newStatus,
+                )
+                .timeout(OfflineSyncService.networkTimeout);
+            if (uid != null) {
+              try {
+                final db = await CareFlowLocalDb.getInstance();
+                await db.updateLocalExtractionReviewStatus(
+                  userId: uid,
+                  extractionId: extractionId,
+                  status: newStatus,
+                );
+              } catch (_) {}
+            }
+          } catch (e) {
+            if (OfflineSyncService.isNetworkError(e) && uid != null) {
+              await OfflineSyncService.instance.queueExtractionReviewStatus(
+                userId: uid,
+                extractionId: extractionId,
+                status: newStatus,
+              );
+              queuedOffline = true;
+            } else {
+              rethrow;
+            }
+          }
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -215,6 +340,7 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         _report = {
           ...?_report,
           'review_status': newStatus,
+          if (queuedOffline) '_pending_sync': true,
           if (_structured.isNotEmpty)
             'structured_data': {..._structured, 'review_status': newStatus},
         };
@@ -222,9 +348,11 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            newStatus == 'confirmed'
-                ? 'Report values confirmed and saved.'
-                : 'Report draft flagged as rejected.',
+            queuedOffline
+                ? 'Saved offline — status will sync automatically.'
+                : (newStatus == 'confirmed'
+                    ? 'Report values confirmed and saved.'
+                    : 'Report draft flagged as rejected.'),
           ),
         ),
       );

@@ -8,9 +8,12 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
+import '../../../models/medication_reminder.dart';
 import '../../../services/ai_health_service.dart';
 import '../../../repositories/ai_daily_log_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
@@ -353,24 +356,82 @@ class _AiChatScreenState extends State<AiChatScreen> {
   String get _todayIstStr => AiDailyLogRepository.currentIstDateStr();
 
   Future<void> _fetchLogs() async {
-    setState(() => _loading = true);
     final user = _currentUser();
-    if (user != null) {
-      final data = await _service.loadLogs(
-        patientId: user.id,
+    if (user == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+
+    // 1. Stale-while-revalidate: render cached Drift chat logs immediately.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getAiDailyLogs(
+        user.id,
         logDate: _selectedDateStr,
       );
-      if (mounted) {
+      if (cached.isNotEmpty && mounted) {
         setState(() {
-          _logs = data;
+          _logs = cached;
           _loading = false;
         });
         _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
-    } else {
-      if (mounted) setState(() => _loading = false);
+    } catch (_) {}
+
+    if (_logs.isEmpty && mounted) {
+      setState(() => _loading = true);
     }
+
+    // 2. Pull-after-push refresh when online.
+    if (OfflineSyncService.instance.isOnline.value) {
+      try {
+        await OfflineSyncService.instance.drainOutbox(
+          userId: user.id,
+          entityType: 'careflow_ai_daily_logs',
+        );
+        final data = await _service
+            .loadLogs(
+              patientId: user.id,
+              logDate: _selectedDateStr,
+            )
+            .timeout(OfflineSyncService.networkTimeout);
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          if (data.isNotEmpty) {
+            await db.upsertAiDailyLogs(user.id, data);
+          }
+          // Merge any still-pending offline messages so they stay visible.
+          final pending = (await db.getAiDailyLogs(
+            user.id,
+            logDate: _selectedDateStr,
+          ))
+              .where((r) => r['_pending_sync'] == true)
+              .toList();
+          final merged = [...data, ...pending];
+          if (mounted) {
+            setState(() {
+              _logs = merged;
+              _loading = false;
+            });
+            _service.updateCachedLogs(_logs);
+            _scrollToBottom();
+          }
+        } catch (_) {
+          if (mounted) {
+            setState(() {
+              _logs = data;
+              _loading = false;
+            });
+            _service.updateCachedLogs(_logs);
+            _scrollToBottom();
+          }
+        }
+        return;
+      } catch (_) {}
+    }
+
+    if (mounted) setState(() => _loading = false);
   }
 
   void _backToToday() {
@@ -674,9 +735,121 @@ class _AiChatScreenState extends State<AiChatScreen> {
     return result;
   }
 
+  Future<String?> _tryBuildOfflineInstantReply(String text) async {
+    final lower = text.toLowerCase().trim();
+    final nowUtc = DateTime.now().toUtc();
+    final ist = nowUtc.add(const Duration(hours: 5, minutes: 30));
+
+    // 1. IST time / date
+    if (RegExp(r'\b(what\s+time|current\s+time|time\s+is\s+it|ist\s+time|what\s+date|today.?s\s+date|what\s+day)\b')
+        .hasMatch(lower)) {
+      final dateLabel = MedicationReminder.formatIstDate(nowUtc);
+      final timeLabel = MedicationReminder.formatIstTime12h(nowUtc, padHour: true);
+      return 'It is **$timeLabel IST** on **$dateLabel**.';
+    }
+
+    // 2. Warm greeting using cached first name
+    if (RegExp(r'^(hi|hello|hey|good\s+morning|good\s+afternoon|good\s+evening|namaste)[!.? ]*$')
+        .hasMatch(lower)) {
+      final greeting = AiDailyLogRepository.istGreetingForNow(nowUtc);
+      final name = (_patientFirstName != null && _patientFirstName!.isNotEmpty)
+          ? ', $_patientFirstName'
+          : '';
+      return '$greeting$name! You are currently offline, so I can still show your saved IST time and today\'s medicines. Connect to the internet to ask medical questions.';
+    }
+
+    // 3. Cached today's medicines
+    if (RegExp(r'\b(today.?s\s+medic|my\s+medic|my\s+pill|my\s+tablet|scheduled\s+dose|reminder)\b')
+        .hasMatch(lower)) {
+      final user = _currentUser();
+      if (user == null) return null;
+      try {
+        final db = await CareFlowLocalDb.getInstance();
+        final remMaps = await db.getReminders(user.id, activeOnly: true);
+        if (remMaps.isEmpty) {
+          return 'No saved medicines found on this device yet. Connect once to sync your reminders.';
+        }
+        final lines = <String>[];
+        for (final m in remMaps) {
+          final rem = MedicationReminder.fromJson(m);
+          if (!rem.isDueOn(ist)) continue;
+          final times = rem.reminderTimes
+              .map((t) => MedicationReminder.formatTime12h(t))
+              .join(', ');
+          lines.add('- **${rem.medicineName}** (${rem.dosage}) — $times • ${rem.mealInstruction}');
+        }
+        if (lines.isEmpty) {
+          return 'You have no active medicine reminders scheduled for today in your saved data.';
+        }
+        return '**Today\'s saved medicines (offline):**\n${lines.join('\n')}';
+      } catch (_) {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
   Future<void> _sendMessage([String? presetMessage]) async {
     final text = (presetMessage ?? _controller.text).trim();
     if (text.isEmpty || _sending) return;
+
+    // Offline-first handling: instant local answers for IST/greeting/saved meds;
+    // otherwise queue the message with a clock icon (NEVER fabricate medical advice).
+    if (!OfflineSyncService.instance.isOnline.value) {
+      _controller.clear();
+      final instantReply = await _tryBuildOfflineInstantReply(text);
+      final nowIso = DateTime.now().toIso8601String();
+      if (instantReply != null) {
+        if (!mounted) return;
+        setState(() {
+          _isNewChatView = false;
+          _logs.add({
+            'raw_message': text,
+            'ai_reply': instantReply,
+            'structured_tags': const <String, dynamic>{'offline_local': true},
+            'saved_memories': const <Map<String, dynamic>>[],
+            'created_at': nowIso,
+            'is_optimistic': false,
+          });
+        });
+        _service.updateCachedLogs(_logs);
+        _scrollToBottom();
+        return;
+      }
+
+      final user = _currentUser();
+      if (user != null) {
+        final queuedRow = await OfflineSyncService.instance.queueAiChatMessage(
+          userId: user.id,
+          message: text,
+          logDate: _selectedDateStr ?? _todayIstStr,
+          language: _language,
+          detailLevel: _detailLevel,
+        );
+        if (!mounted) return;
+        setState(() {
+          _isNewChatView = false;
+          _logs.add(queuedRow);
+        });
+        _service.updateCachedLogs(_logs);
+        _scrollToBottom();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "You're offline — connect to ask CareFlow AI. Message queued to send automatically.",
+            ),
+          ),
+        );
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("You're offline — connect to ask CareFlow AI."),
+          ),
+        );
+      }
+      return;
+    }
 
     final history = _buildHistory();
     _service.updateCachedLogs(_logs);
@@ -1275,6 +1448,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final staged = _stagedAttachment;
     final promptText = _controller.text.trim();
     if (staged != null) {
+      if (!OfflineSyncService.instance.isOnline.value) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                "You're offline — connect to ask CareFlow AI to analyze a new report.",
+              ),
+            ),
+          );
+        }
+        return;
+      }
       setState(() => _stagedAttachment = null);
       await _analyzeAttachment(
         fileName: staged.fileName,
@@ -3131,7 +3316,26 @@ class _AiChatScreenState extends State<AiChatScreen> {
         builder: (ctx, setSheetState) {
           if (sheetLoading && !loadStarted && user != null) {
             loadStarted = true;
-            _service.listPastChatDates(patientId: user.id).then((list) {
+            Future<List<Map<String, dynamic>>> loadDates() async {
+              if (!OfflineSyncService.instance.isOnline.value) {
+                try {
+                  final db = await CareFlowLocalDb.getInstance();
+                  return await db.getAiPastChatDates(user.id);
+                } catch (_) {
+                  return const [];
+                }
+              }
+              final remote = await _service.listPastChatDates(patientId: user.id);
+              if (remote.isNotEmpty) return remote;
+              try {
+                final db = await CareFlowLocalDb.getInstance();
+                return await db.getAiPastChatDates(user.id);
+              } catch (_) {
+                return const [];
+              }
+            }
+
+            loadDates().then((list) {
               if (ctx.mounted) {
                 setSheetState(() {
                   pastDates = list;

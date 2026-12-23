@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:careflow/data/local/careflow_local_db.dart';
 import 'package:careflow/repositories/emergency_repository.dart';
+import 'package:careflow/services/offline_sync_service.dart';
 
 class EmergencyContactScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
@@ -37,16 +39,47 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
   }
 
   Future<void> _fetch() async {
-    setState(() => _loading = true);
     User? user;
     try {
       user = Supabase.instance.client.auth.currentUser;
     } catch (_) {
       user = null;
     }
-    if (user != null) {
-      final list = await _repo.list(patientId: user.id);
-      if (mounted) setState(() => _contacts = list);
+    if (user == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+
+    // 1. Stale-while-revalidate: render cached Drift rows immediately.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getEmergencyContacts(user.id);
+      if (cached.isNotEmpty && mounted) {
+        setState(() {
+          _contacts = cached;
+          _loading = false;
+        });
+      }
+    } catch (_) {}
+
+    if (_contacts.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
+
+    // 2. Refresh in background when online.
+    if (OfflineSyncService.instance.isOnline.value) {
+      try {
+        final list = await _repo
+            .list(patientId: user.id)
+            .timeout(OfflineSyncService.networkTimeout);
+        if (list.isNotEmpty) {
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertEmergencyContacts(user.id, list);
+          } catch (_) {}
+          if (mounted) setState(() => _contacts = list);
+        }
+      } catch (_) {}
     }
     if (mounted) setState(() => _loading = false);
   }
