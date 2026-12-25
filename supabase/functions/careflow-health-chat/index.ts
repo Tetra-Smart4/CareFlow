@@ -1773,7 +1773,7 @@ async function stage2Retrieve(params: {
       supabaseClient
         .from("early_risk_alerts")
         .select(
-          "id, report_id, risk_category, risk_level, marker_comparison, plain_summary, numbered_actions, recommended_specialty, doctor_reviewed, created_at",
+          "id, report_id, risk_category, risk_level, status, resolved_at, resolution_note, marker_comparison, plain_summary, numbered_actions, recommended_specialty, doctor_reviewed, created_at",
         )
         .eq("patient_id", patientId)
         .order("created_at", { ascending: false })
@@ -1822,7 +1822,10 @@ async function stage2Retrieve(params: {
   const medicationRemindersRes = unwrapSettledRows(settledQueries[27]);
   const medicationDoseLogsRes = unwrapSettledRows(settledQueries[28]);
   const rangeMedicationDoseLogsRes = unwrapSettledRows(settledQueries[29]);
-  const earlyRiskAlertsRes = unwrapSettledRows(settledQueries[30]);
+  const earlyRiskAlertsRes = unwrapSettledRows(settledQueries[30]).filter((a) => {
+    const st = String(a.status ?? "active").trim().toLowerCase();
+    return st !== "resolved" && st !== "dismissed";
+  });
   const symptomTriageLogsRes = unwrapSettledRows(settledQueries[31]);
 
   // Fetch doctor profile names if doctor matches are relevant
@@ -2686,7 +2689,10 @@ function buildPersonalHealthDigest(
       daily_advice: tips.slice(0, 3).join(" "),
       has_abnormal_report_or_alert: hasAbnormalOrAlert,
       biomarker_trends: retrieved.biomarkerTrends.slice(0, 6).map((t) => t.citation),
-      open_early_risk_alerts: retrieved.earlyRiskAlerts.filter((a) => a.doctor_reviewed !== true).length,
+      open_early_risk_alerts: retrieved.earlyRiskAlerts.filter((a) => {
+        const st = String(a.status ?? "active").trim().toLowerCase();
+        return st === "active" || st === "booked";
+      }).length,
       counts: {
         conditions: conditionLabels.length,
         recent_first_person_symptoms: recentSymptomLabels.length,
@@ -5017,31 +5023,20 @@ SAFETY & PERSISTENCE RULES:
     console.log(
       JSON.stringify({
         fn: "careflow-health-chat",
+        event: "timing",
         route: finalRoute,
+        language,
         model: modelUsed,
         status: llmStatus ?? (isAiError ? 503 : 200),
-        elapsed_ms: elapsedMs,
+        router_ms: routerMs,
+        db_fetch_ms: dbFetchMs,
+        llm_attempt_ms: llmAttemptMs,
+        total_ms: elapsedMs,
         fallback_reason: fallbackReason,
       }),
     );
 
-      console.log(
-        JSON.stringify({
-          fn: "careflow-health-chat",
-          event: "timing",
-          route: finalRoute,
-          language,
-          model: modelUsed,
-          status: isAiError ? 502 : 200,
-          router_ms: routerMs,
-          db_fetch_ms: dbFetchMs,
-          llm_attempt_ms: llmAttemptMs,
-          total_ms: elapsedMs,
-          fallback_reason: fallbackReason,
-        }),
-      );
-
-      return jsonResponse({
+    return jsonResponse({
       // Standardized v2 response fields
       is_error: isAiError,
       retryable: isAiError,

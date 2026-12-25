@@ -332,6 +332,8 @@ void main() {
         expect(find.text('Paused / Archived (1)'), findsOneWidget);
         expect(find.text('Stopped Course'), findsNothing); // collapsed
 
+        await tester.ensureVisible(find.text('Paused / Archived (1)'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('Paused / Archived (1)'));
         await tester.pumpAndSettle();
         expect(find.text('Stopped Course'), findsOneWidget);

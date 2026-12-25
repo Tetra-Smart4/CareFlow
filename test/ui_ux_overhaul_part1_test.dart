@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:careflow/models/medication_reminder.dart';
 import 'package:careflow/repositories/ai_daily_log_repository.dart';
@@ -91,6 +92,48 @@ void main() {
       expect(text.contains('CBC Blood Test'), isTrue);
       expect(text.contains('Hemoglobin: 10.8 g/dL [LOW]'), isTrue);
       expect(text.trim().endsWith('%%EOF'), isTrue);
+    });
+
+    test('PdfService preserves Telugu & Hindi Unicode via UTF-16BE hex (never space-stripped) and builds A4 Image XObject PDF', () {
+      const teluguTitle = 'రక్త పరీక్ష నివేదిక';
+      const hindiSummary = 'खून की जांच सामान्य है।';
+      final unicodeBytes = PdfService.buildReportPdfBytes({
+        'title': teluguTitle,
+        'report_category': 'blood',
+        'report_date': '2026-12-25',
+        'plain_summary': hindiSummary,
+      });
+      final unicodePdf = latin1.decode(unicodeBytes);
+      expect(unicodePdf.startsWith('%PDF-1.4'), isTrue);
+      expect(unicodePdf.contains('/ActualText <FEFF'), isTrue);
+      expect(
+        unicodePdf.contains(PdfService.encodeUtf16BeHex(teluguTitle)),
+        isTrue,
+      );
+      expect(
+        unicodePdf.contains(PdfService.encodeUtf16BeHex(hindiSummary)),
+        isTrue,
+      );
+      expect(unicodePdf.trim().endsWith('%%EOF'), isTrue);
+
+      // Verify multi-object A4 raster Image XObject path (Web-safe zlib stored blocks)
+      final rgba = Uint8List.fromList(List<int>.filled(4 * 4 * 4, 255));
+      final imgPdfBytes = PdfService.buildImagePdfBytes(
+        rgbaBytes: rgba,
+        width: 4,
+        height: 4,
+        title: teluguTitle,
+      );
+      final imgPdf = latin1.decode(imgPdfBytes);
+      expect(imgPdf.startsWith('%PDF-1.4'), isTrue);
+      expect(imgPdf.contains('/Subtype /Image'), isTrue);
+      expect(imgPdf.contains('/Filter /FlateDecode'), isTrue);
+      expect(imgPdf.contains('/ColorSpace /DeviceRGB'), isTrue);
+      expect(
+        imgPdf.contains(PdfService.encodeUtf16BeHex(teluguTitle)),
+        isTrue,
+      );
+      expect(imgPdf.trim().endsWith('%%EOF'), isTrue);
     });
   });
 

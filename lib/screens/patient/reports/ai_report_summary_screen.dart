@@ -14,6 +14,7 @@ import '../../../services/report_analysis_service.dart';
 import '../../../repositories/ai_daily_log_repository.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
 import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/careflow_motion.dart';
 import '../ai_assistant/careflow_ai_widgets.dart';
 
 /// Dedicated, plain-language AI Report Summary screen designed for children,
@@ -56,6 +57,7 @@ class AiReportSummaryScreen extends StatefulWidget {
 class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
   final ReportExtractionRepository _extractionRepo = ReportExtractionRepository();
   final ReportAnalysisService _analysisService = ReportAnalysisService();
+  final GlobalKey _reportPdfBoundaryKey = GlobalKey();
 
   Map<String, dynamic>? _report;
   bool _argsHandled = false;
@@ -583,7 +585,12 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       children: [
         // 1. Traffic-light Verdict Banner
-        _buildTrafficLightBanner(overallStatus, overallConfidence),
+        CareFlowAnimatedSwap(
+          child: KeyedSubtree(
+            key: ValueKey('traffic_light_swap_$overallStatus'),
+            child: _buildTrafficLightBanner(overallStatus, overallConfidence),
+          ),
+        ),
         const SizedBox(height: 12),
 
         // 2. Always-visible Report Actions: Listen & Continue with CareFlow AI (+ Download PDF)
@@ -621,7 +628,10 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
             OutlinedButton.icon(
               key: const Key('report_download_pdf_btn'),
               onPressed: () async {
-                final saved = await PdfService().downloadReportPdf(report: r);
+                final saved = await PdfService().downloadReportFromBoundary(
+                  boundaryKey: _reportPdfBoundaryKey,
+                  fallbackReport: r,
+                );
                 if (!mounted || !context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -676,9 +686,11 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         ],
         const SizedBox(height: 12),
 
-        // 4. Crisp White PDF-Style Document Page
-        Container(
-          key: const Key('pdf_style_report_page'),
+        // 4. Crisp White PDF-Style Document Page (RepaintBoundary enables pixel-accurate Telugu/Hindi PDF export)
+        RepaintBoundary(
+          key: _reportPdfBoundaryKey,
+          child: Container(
+            key: const Key('pdf_style_report_page'),
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             color: Colors.white,
@@ -823,6 +835,7 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
               ],
             ],
           ),
+        ),
         ),
 
         // 5. Key Lab Numbers

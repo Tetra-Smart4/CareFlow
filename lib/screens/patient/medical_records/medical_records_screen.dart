@@ -734,8 +734,8 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
     final grouped = <String, List<Map<String, dynamic>>>{};
     for (final r in visibleReports) {
       final date = (r['report_date'] ?? r['created_at'] ?? '').toString();
-      final year = date.length >= 4 ? date.substring(0, 4) : 'Other';
-      grouped.putIfAbsent(year, () => []).add(r);
+    final year = date.length >= 4 ? date.substring(0, 4) : 'Other';
+    grouped.putIfAbsent(year, () => []).add(r);
     }
 
     final sortedYears = grouped.keys.toList()
@@ -746,7 +746,12 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
       itemCount: sortedYears.length,
       itemBuilder: (context, yIdx) {
         final year = sortedYears[yIdx];
-        final yearReports = grouped[year]!;
+        final yearReports = grouped[year]!
+          ..sort((a, b) {
+            final db = (b['report_date'] ?? b['created_at'] ?? '').toString();
+            final da = (a['report_date'] ?? a['created_at'] ?? '').toString();
+            return db.compareTo(da);
+          });
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -769,7 +774,52 @@ class _MedicalRecordsScreenState extends State<MedicalRecordsScreen> {
               ),
             ),
 
-            ...yearReports.map((report) => _buildReportTimelineCard(report)),
+            for (int i = 0; i < yearReports.length; i++) ...[
+              Builder(
+                builder: (_) {
+                  final currDate = (yearReports[i]['report_date'] ??
+                          yearReports[i]['created_at'] ??
+                          '')
+                      .toString()
+                      .split('T')
+                      .first;
+                  final prevDate = i > 0
+                      ? (yearReports[i - 1]['report_date'] ??
+                              yearReports[i - 1]['created_at'] ??
+                              '')
+                          .toString()
+                          .split('T')
+                          .first
+                      : '';
+                  final parsed = DateTime.tryParse(currDate);
+                  const months = [
+                    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+                    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+                  ];
+                  final dateLabel = parsed != null
+                      ? '${parsed.day} ${months[parsed.month - 1]} ${parsed.year}'
+                      : currDate;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (currDate.isNotEmpty && currDate != prevDate)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 6, left: 2),
+                          child: Text(
+                            dateLabel,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF334155),
+                            ),
+                          ),
+                        ),
+                      _buildReportTimelineCard(yearReports[i]),
+                    ],
+                  );
+                },
+              ),
+            ],
           ],
         );
       },

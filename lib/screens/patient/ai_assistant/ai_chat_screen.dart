@@ -825,11 +825,15 @@ class _AiChatScreenState extends State<AiChatScreen> {
 
       final user = _currentUser();
       if (user != null) {
+        final detectedOfflineLang = AiDailyLogRepository.detectMessageLanguage(
+          text,
+          fallback: _language,
+        );
         final queuedRow = await OfflineSyncService.instance.queueAiChatMessage(
           userId: user.id,
           message: text,
           logDate: _selectedDateStr ?? _todayIstStr,
-          language: _language,
+          language: detectedOfflineLang,
           detailLevel: _detailLevel,
         );
         if (!mounted) return;
@@ -875,13 +879,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _scrollToBottom();
 
     try {
+      final detectedLang = AiDailyLogRepository.detectMessageLanguage(
+        text,
+        fallback: _language,
+      );
       final locationCtx = await _tryGetLocationContext();
       final rawResult = await _service.sendMessage(
         message: text,
         targetDate: _selectedDateStr,
         history: history,
         location: locationCtx,
-        language: _language,
+        language: detectedLang,
         detailLevel: _detailLevel,
       );
       final result = await _enrichResultWithEmergencyAndHospitals(
@@ -1712,6 +1720,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
         });
         _scrollToBottom();
 
+        final detectedNoteLang = AiDailyLogRepository.detectMessageLanguage(
+          userNote.isNotEmpty ? userNote : displayFileName,
+          fallback: _language,
+        );
         extraction = await _reportService.uploadAndAnalyze(
           patientId: user.id,
           fileName: displayFileName,
@@ -1722,7 +1734,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           retryReportId: retryReportId,
           retryExtractionId: retryExtractionId,
           retryLogId: retryLogId,
-          language: _language,
+          language: detectedNoteLang,
           detailLevel: _detailLevel,
           onStageChanged: (stage) {
             if (mounted) setState(() => _uploadStage = stage);
