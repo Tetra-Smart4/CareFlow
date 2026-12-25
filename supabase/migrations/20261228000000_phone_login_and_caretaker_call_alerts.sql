@@ -308,7 +308,7 @@ UPDATE public.emergency_contacts ec
 SET linked_caretaker_user_id = m.profile_id,
     caretaker_user_id = COALESCE(ec.caretaker_user_id, m.profile_id)
 FROM (
-  SELECT phone_normalized, MIN(id) AS profile_id
+  SELECT phone_normalized, MIN(id::text)::uuid AS profile_id
   FROM public.profiles
   WHERE phone_normalized IS NOT NULL
   GROUP BY phone_normalized
@@ -323,7 +323,7 @@ UPDATE public.emergency_contacts ec
 SET linked_caretaker_user_id = m.profile_id,
     caretaker_user_id = COALESCE(ec.caretaker_user_id, m.profile_id)
 FROM (
-  SELECT lower(trim(email)) AS norm_email, MIN(id) AS profile_id
+  SELECT lower(trim(email)) AS norm_email, MIN(id::text)::uuid AS profile_id
   FROM public.profiles
   WHERE email IS NOT NULL AND trim(email) <> ''
   GROUP BY lower(trim(email))
