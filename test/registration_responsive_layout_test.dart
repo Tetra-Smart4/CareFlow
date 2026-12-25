@@ -136,6 +136,8 @@ void main() {
 
       final tile = find.byKey(const Key('doctor_change_password_tile'));
       await tester.scrollUntilVisible(tile, 200);
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
       await tester.tap(tile);
       await tester.pumpAndSettle();
 

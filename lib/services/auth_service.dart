@@ -985,4 +985,72 @@ class AuthService {
       return forAdminApp ? '/admin/login' : '/patient/dashboard';
     }
   }
+
+  /// Sends a free Supabase Auth recovery email / OTP code (zero SMS cost).
+  /// Keeps `login` / `careflow-auth-login` / `setSession` completely intact.
+  Future<AuthResult> sendPasswordResetOtp({required String email}) async {
+    final cleanEmail = normalizeEmail(email);
+    if (!PhoneUtils.looksLikeEmail(cleanEmail)) {
+      return const AuthResult(
+        success: false,
+        error: 'Please enter a valid email address.',
+      );
+    }
+    try {
+      await _client.auth.resetPasswordForEmail(cleanEmail);
+      return const AuthResult(success: true);
+    } on AuthException catch (e) {
+      return AuthResult(success: false, error: friendlyAuthError(e));
+    } catch (_) {
+      return const AuthResult(
+        success: false,
+        error: 'Unable to send OTP email right now. Please try again.',
+      );
+    }
+  }
+
+  /// Verifies the Email recovery OTP code and updates the account password
+  /// inside the app without requiring a browser redirect.
+  Future<AuthResult> verifyPasswordResetOtpAndUpdatePassword({
+    required String email,
+    required String otp,
+    required String newPassword,
+  }) async {
+    final cleanEmail = normalizeEmail(email);
+    final cleanOtp = otp.trim();
+    if (!PhoneUtils.looksLikeEmail(cleanEmail)) {
+      return const AuthResult(
+        success: false,
+        error: 'Please enter a valid email address.',
+      );
+    }
+    if (cleanOtp.length < 6) {
+      return const AuthResult(
+        success: false,
+        error: 'Please enter the 6-digit OTP code from your email.',
+      );
+    }
+    if (newPassword.length < 6) {
+      return const AuthResult(
+        success: false,
+        error: 'New password must be at least 6 characters.',
+      );
+    }
+    try {
+      await _client.auth.verifyOTP(
+        email: cleanEmail,
+        token: cleanOtp,
+        type: OtpType.recovery,
+      );
+      await _client.auth.updateUser(UserAttributes(password: newPassword));
+      return const AuthResult(success: true);
+    } on AuthException catch (e) {
+      return AuthResult(success: false, error: friendlyAuthError(e));
+    } catch (_) {
+      return const AuthResult(
+        success: false,
+        error: 'Unable to verify OTP or update password. Please try again.',
+      );
+    }
+  }
 }

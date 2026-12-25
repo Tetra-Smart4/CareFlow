@@ -33,9 +33,9 @@ class DoctorReminderTimingSection extends StatelessWidget {
   ];
 
   static const List<String> mealOptions = [
+    'Empty stomach',
     'Before food',
     'After food',
-    'Anytime',
   ];
 
   Future<void> _pickCustomTime(BuildContext context) async {

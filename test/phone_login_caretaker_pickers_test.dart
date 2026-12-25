@@ -1,4 +1,5 @@
 import 'package:careflow/core/utils/phone_utils.dart';
+import 'package:careflow/screens/auth/forgot_password_screen.dart';
 import 'package:careflow/screens/auth/login_screen.dart';
 import 'package:careflow/screens/auth/patient_registration_screen.dart';
 import 'package:careflow/screens/doctor/consultation/prescription_screen.dart';
@@ -464,9 +465,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('simple_dose_quantity_stepper')), findsOneWidget);
       expect(find.byKey(const Key('simple_days_stepper_wheel')), findsOneWidget);
-      expect(find.text('Before Food'), findsOneWidget);
-      expect(find.text('After Food'), findsOneWidget);
-      expect(find.text('Anytime'), findsOneWidget);
+      expect(find.text('Empty stomach'), findsOneWidget);
+      expect(find.text('Before food'), findsOneWidget);
+      expect(find.text('After food'), findsOneWidget);
       expect(find.byIcon(Icons.delete), findsNothing);
       expect(tester.takeException(), isNull);
 
@@ -485,11 +486,91 @@ void main() {
 
       expect(find.byKey(const Key('simple_dose_quantity_stepper')), findsOneWidget);
       expect(find.byKey(const Key('simple_days_stepper_wheel')), findsOneWidget);
-      expect(find.text('Before Food'), findsOneWidget);
-      expect(find.text('After Food'), findsOneWidget);
-      expect(find.text('Anytime'), findsOneWidget);
+      expect(find.text('Empty stomach'), findsOneWidget);
+      expect(find.text('Before food'), findsOneWidget);
+      expect(find.text('After food'), findsOneWidget);
       expect(find.byIcon(Icons.delete), findsNothing);
       expect(find.byIcon(Icons.delete_outline), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('ForgotPasswordScreen supports Email OTP Change Password cleanly on 360x800', (tester) async {
+      await _setPhoneSize(tester);
+      String? sentEmail;
+      String? verifiedOtp;
+      String? updatedPassword;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ForgotPasswordScreen(
+            onSendOtpForTesting: ({required String email}) async {
+              sentEmail = email;
+              return const AuthResult(success: true);
+            },
+            onVerifyAndUpdateForTesting: ({
+              required String email,
+              required String otp,
+              required String newPassword,
+            }) async {
+              verifiedOtp = otp;
+              updatedPassword = newPassword;
+              return const AuthResult(success: true);
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('otp_reset_email_field')),
+        'venkat@example.com',
+      );
+      await tester.tap(find.byKey(const Key('otp_send_btn')));
+      await tester.pumpAndSettle();
+      expect(sentEmail, 'venkat@example.com');
+      expect(find.byKey(const Key('otp_code_field')), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('otp_code_field')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('otp_code_field')), '654321');
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('otp_new_password_field')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('otp_new_password_field')),
+        'NewPass@123',
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('otp_confirm_password_field')),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('otp_confirm_password_field')),
+        'NewPass@123',
+      );
+      final verifyBtn = find.byKey(const Key('otp_verify_update_btn'));
+      await tester.scrollUntilVisible(
+        verifyBtn,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(verifyBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(verifyBtn);
+      await tester.pumpAndSettle();
+
+      expect(verifiedOtp, '654321');
+      expect(updatedPassword, 'NewPass@123');
+      expect(find.text('Password changed'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

@@ -1003,7 +1003,7 @@ Future<String?> showSimpleAmPmTimeWheelSheet(
   );
 }
 
-/// 4) Clear 3-pill selector for Food Timing (`Before Food`, `After Food`, `Anytime`).
+/// 4) Clear 3-pill selector for Food Timing (`Empty stomach`, `Before food`, `After food`).
 class SimpleFoodTimingPills extends StatelessWidget {
   final String value;
   final ValueChanged<String> onChanged;
@@ -1011,19 +1011,19 @@ class SimpleFoodTimingPills extends StatelessWidget {
 
   static const List<({String label, String stored, IconData icon})> options = [
     (
-      label: 'Before Food',
+      label: 'Empty stomach',
+      stored: 'Empty stomach',
+      icon: Icons.water_drop_outlined,
+    ),
+    (
+      label: 'Before food',
       stored: 'Before food',
       icon: Icons.no_meals_outlined,
     ),
     (
-      label: 'After Food',
+      label: 'After food',
       stored: 'After food',
       icon: Icons.restaurant_rounded,
-    ),
-    (
-      label: 'Anytime',
-      stored: 'Anytime',
-      icon: Icons.schedule_rounded,
     ),
   ];
 
