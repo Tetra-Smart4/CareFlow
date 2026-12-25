@@ -181,9 +181,11 @@ void main() {
           expect(find.text('Blood Pressure'), findsNothing);
           expect(find.text('SpO₂'), findsNothing);
 
-          // Core sections visible
-          expect(find.text('Upcoming Clinic Visits'), findsOneWidget);
-          expect(find.textContaining('04023456789'), findsOneWidget);
+          // Core sections visible (Upcoming Clinic Visits moved onto Doctors hub)
+          expect(find.text('Upcoming Clinic Visits'), findsNothing);
+          expect(find.text('Book Doctor'), findsOneWidget);
+          expect(find.text('CareFlow AI'), findsWidgets);
+          expect(find.text('Upload Report'), findsOneWidget);
           await tester.scrollUntilVisible(
             find.text('Medications'),
             250,

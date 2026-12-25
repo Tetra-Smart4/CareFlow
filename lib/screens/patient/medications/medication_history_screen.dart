@@ -194,7 +194,13 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Medication History'),
+        leading: IconButton(
+          key: const Key('med_history_back_btn'),
+          tooltip: 'Back',
+          icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+          onPressed: () => Navigator.maybePop(context),
+        ),
+        title: const Text('Past Medicine History'),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
@@ -276,8 +282,26 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                     final displayDate = takenFmt.dateLabel != '—'
                         ? takenFmt.dateLabel
                         : schedFmt.dateLabel;
+                    String? prevDate;
+                    if (index > 0) {
+                      final prev = _history[index - 1];
+                      final pSched = MedicationHistoryScreen.formatIstDateAndTime(
+                        (prev['scheduled_at'] ??
+                                prev['scheduled_time'] ??
+                                prev['date'] ??
+                                prev['created_at'])
+                            ?.toString(),
+                      );
+                      final pTaken = MedicationHistoryScreen.formatIstDateAndTime(
+                        (prev['taken_at'] ?? prev['reported_at'])?.toString(),
+                      );
+                      prevDate = pTaken.dateLabel != '—'
+                          ? pTaken.dateLabel
+                          : pSched.dateLabel;
+                    }
+                    final showDateHeader = index == 0 || prevDate != displayDate;
 
-                    return Container(
+                    final card = Container(
                       key: Key('history_card_${item['id'] ?? index}'),
                       margin: const EdgeInsets.only(bottom: 10),
                       padding: const EdgeInsets.all(14),
@@ -401,6 +425,29 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                           ),
                         ],
                       ),
+                    );
+                    if (!showDateHeader) return card;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            2,
+                            index == 0 ? 0 : 8,
+                            2,
+                            8,
+                          ),
+                          child: Text(
+                            displayDate,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF334155),
+                            ),
+                          ),
+                        ),
+                        card,
+                      ],
                     );
                   },
                 ),

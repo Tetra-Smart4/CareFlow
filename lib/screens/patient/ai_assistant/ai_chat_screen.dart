@@ -16,6 +16,8 @@ import '../../../services/careflow_ai_preferences.dart';
 import '../../../services/offline_sync_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
+import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/careflow_motion.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 import 'careflow_ai_widgets.dart';
 
@@ -650,6 +652,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
         'biomarker_trends': result['biomarker_trends'],
       'log_date': result['log_date'],
       if (result['route'] != null) 'route': result['route'],
+      if (result['detected_language'] != null)
+        'detected_language': result['detected_language'],
+      if (result['language'] != null) 'language': result['language'],
       'created_at': savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
       'is_error':
           result['is_error'] == true ||
@@ -970,6 +975,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
     });
 
     try {
+      final detectedLang = AiDailyLogRepository.detectMessageLanguage(
+        cleanMsg,
+        fallback: _language,
+      );
       final locationCtx = await _tryGetLocationContext();
       final rawResult = (logId != null && logId.isNotEmpty)
           ? await _service.editAndRegenerateMessage(
@@ -978,7 +987,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
-              language: _language,
+              language: detectedLang,
               detailLevel: _detailLevel,
             )
           : await _service.sendMessage(
@@ -986,7 +995,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
-              language: _language,
+              language: detectedLang,
               detailLevel: _detailLevel,
             );
       final result = await _enrichResultWithEmergencyAndHospitals(
@@ -2013,23 +2022,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         ),
         title: Row(
           children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: const Icon(
-                Icons.auto_awesome_rounded,
-                color: Colors.white,
-                size: 20,
-              ),
-            ),
+            const CareFlowAiLogo(size: 36),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -2147,18 +2140,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
       ),
       body: Column(
         children: [
-          CareFlowLanguageAndDetailBar(
-            language: _language,
-            detailLevel: _detailLevel,
-            onLanguageChanged: (code) async {
-              setState(() => _language = code);
-              await CareFlowAiPreferences.saveLanguage(code);
-            },
-            onDetailLevelChanged: (level) async {
-              setState(() => _detailLevel = level);
-              await CareFlowAiPreferences.saveDetailLevel(level);
-            },
-          ),
           if (_isViewingPastDate && _selectedDate != null)
             _buildDateFilterBanner(),
           Expanded(
@@ -2229,26 +2210,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    AppColors.primaryBlue.withValues(alpha: 0.14),
-                    const Color(0xFF7C3AED).withValues(alpha: 0.14),
-                  ],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.auto_awesome_rounded,
-                size: 36,
-                color: AppColors.primaryBlue,
-              ),
-            ),
+            const CareFlowAiLogo(size: 72),
             const SizedBox(height: 16),
             Text(
               _isViewingPastDate && _selectedDateStr != null
@@ -2786,7 +2748,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               CareFlowListenButton(
                                 utteranceId: 'chat_ai_${log['id'] ?? index}',
                                 text: aiReply,
-                                languageCode: _language,
+                                languageCode: (log['detected_language'] ??
+                                        log['language'] ??
+                                        AiDailyLogRepository
+                                            .detectMessageLanguage(
+                                          aiReply,
+                                          fallback: _language,
+                                        ))
+                                    .toString(),
                               ),
                               const SizedBox(width: 4),
                               Tooltip(
@@ -3646,20 +3615,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   child: IconButton(
                     key: const Key('ai_chat_plus_btn'),
                     constraints: const BoxConstraints.tightFor(
-                      width: 38,
-                      height: 38,
+                      width: 48,
+                      height: 48,
                     ),
                     padding: EdgeInsets.zero,
                     icon: const Icon(
-                      Icons.add_rounded,
+                      Icons.attach_file_rounded,
                       color: Color(0xFF0F172A),
                       size: 22,
                     ),
-                    tooltip: 'Attach medical image or report',
+                    tooltip: 'Attach or Camera',
                     onPressed: _sending ? null : _openAttachmentSheet,
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(
                   child: TextField(
                     key: const Key('ai_chat_input_field'),
@@ -3674,7 +3643,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       color: AppColors.textPrimary,
                     ),
                     decoration: const InputDecoration(
-                      hintText: 'Ask CareFlow AI...',
+                      hintText: 'Ask CareFlow AI anything...',
                       hintStyle: TextStyle(
                         fontSize: 14,
                         color: AppColors.textSecondary,
@@ -3683,12 +3652,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       isDense: true,
                       contentPadding: EdgeInsets.symmetric(
                         horizontal: 4,
-                        vertical: 9,
+                        vertical: 12,
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
                 Material(
                   color: _listening
                       ? AppColors.error.withValues(alpha: 0.14)
@@ -3697,8 +3666,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   child: IconButton(
                     key: const Key('ai_chat_voice_btn'),
                     constraints: const BoxConstraints.tightFor(
-                      width: 38,
-                      height: 38,
+                      width: 48,
+                      height: 48,
                     ),
                     padding: EdgeInsets.zero,
                     icon: Icon(
@@ -3706,17 +3675,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       color: _listening
                           ? AppColors.error
                           : AppColors.textSecondary,
-                      size: 21,
+                      size: 22,
                     ),
                     tooltip: _listening ? 'Stop voice input' : 'Voice input',
                     onPressed: _sending ? null : _toggleVoiceInput,
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 160),
-                  width: 38,
-                  height: 38,
+                  width: 48,
+                  height: 48,
                   decoration: BoxDecoration(
                     gradient: canSend
                         ? const LinearGradient(
@@ -3733,8 +3702,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     padding: EdgeInsets.zero,
                     icon: _sending
                         ? const SizedBox(
-                            width: 17,
-                            height: 17,
+                            width: 18,
+                            height: 18,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
                               color: Colors.white,
@@ -3745,7 +3714,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             color: canSend
                                 ? Colors.white
                                 : AppColors.textSecondary,
-                            size: 20,
+                            size: 22,
                           ),
                     onPressed: canSend ? _handleSendOrAnalyze : null,
                   ),
@@ -3877,54 +3846,26 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
           ),
         ],
       ),
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          return Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Transform.scale(
-                scale: 0.9 + 0.15 * (0.5 - (_controller.value - 0.5).abs()),
-                child: const Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 16,
-                  color: Color(0xFF7C3AED),
-                ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CareFlowAiLogo(size: 18, showContainer: false),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              widget.stageText ?? 'Thinking…',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: AppColors.textSecondary,
               ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  widget.stageText ?? 'Checking…',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-              for (int i = 0; i < 3; i++)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                  child: Opacity(
-                    opacity: (((_controller.value * 3 - i) % 3) < 1.2)
-                        ? 1.0
-                        : 0.28,
-                    child: Container(
-                      width: 5,
-                      height: 5,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF7C3AED),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-        },
+            ),
+          ),
+          const SizedBox(width: 6),
+          const CareFlowThinkingDots(color: Color(0xFF4F46E5), dotSize: 5.5),
+        ],
       ),
     );
   }

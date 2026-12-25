@@ -2,13 +2,23 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:careflow/services/auth_service.dart';
+import 'package:careflow/widgets/common/careflow_brand_title.dart';
 
+/// Instagram-style minimalist splash screen: clean white canvas, centered
+/// CareFlow logo with subtle ~1.1s fade & scale animation, then direct routing
+/// to Home (signed in) or Login (signed out).
 class PatientSplashScreen extends StatefulWidget {
-  const PatientSplashScreen({super.key});
+  final Duration splashDelay;
+  final Future<String> Function()? resolveInitialRouteForTesting;
+
+  const PatientSplashScreen({
+    super.key,
+    this.splashDelay = const Duration(milliseconds: 1200),
+    this.resolveInitialRouteForTesting,
+  });
 
   @override
-  State<PatientSplashScreen> createState() =>
-      _PatientSplashScreenState();
+  State<PatientSplashScreen> createState() => _PatientSplashScreenState();
 }
 
 class _PatientSplashScreenState extends State<PatientSplashScreen>
@@ -16,6 +26,7 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
   late final AnimationController _animationController;
   late final Animation<double> _fadeAnimation;
   late final Animation<double> _scaleAnimation;
+  Timer? _navTimer;
 
   @override
   void initState() {
@@ -23,7 +34,7 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
 
     _animationController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 900),
+      duration: const Duration(milliseconds: 1050),
     );
 
     _fadeAnimation = CurvedAnimation(
@@ -32,21 +43,22 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
     );
 
     _scaleAnimation = Tween<double>(
-      begin: 0.92,
+      begin: 0.90,
       end: 1.0,
     ).animate(
       CurvedAnimation(
         parent: _animationController,
-        curve: Curves.easeOutBack,
+        curve: Curves.easeOutCubic,
       ),
     );
 
     _animationController.forward();
 
-    // After the splash screen, check persistent session or open login.
-    Timer(const Duration(seconds: 2), () async {
+    _navTimer = Timer(widget.splashDelay, () async {
       if (!mounted) return;
-      final route = await AuthService().getInitialRoute();
+      final route = widget.resolveInitialRouteForTesting != null
+          ? await widget.resolveInitialRouteForTesting!()
+          : await AuthService().getInitialRoute();
       if (!mounted) return;
       Navigator.pushReplacementNamed(context, route);
     });
@@ -54,6 +66,7 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
 
   @override
   void dispose() {
+    _navTimer?.cancel();
     _animationController.dispose();
     super.dispose();
   }
@@ -61,12 +74,10 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
   @override
   Widget build(BuildContext context) {
     final screenWidth = MediaQuery.sizeOf(context).width;
-
-    final logoWidth = screenWidth < 500
-        ? screenWidth * 0.78
-        : 360.0;
+    final logoWidth = screenWidth < 500 ? screenWidth * 0.68 : 300.0;
 
     return Scaffold(
+      key: const Key('careflow_splash_screen'),
       backgroundColor: Colors.white,
       body: SafeArea(
         child: Center(
@@ -76,28 +87,26 @@ class _PatientSplashScreenState extends State<PatientSplashScreen>
               scale: _scaleAnimation,
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  // ------------------------------------------------
-                  // CAREFLOW LOGO
-                  // ------------------------------------------------
                   Image.asset(
                     'assets/images/careflow_logo.png',
                     width: logoWidth,
                     fit: BoxFit.contain,
+                    errorBuilder: (context, error, stackTrace) =>
+                        const CareFlowBrandTitle(
+                      iconSize: 64,
+                      fontSize: 32,
+                    ),
                   ),
-
-                  const SizedBox(height: 22),
-
-                  // ------------------------------------------------
-                  // TAGLINE
-                  // ------------------------------------------------
+                  const SizedBox(height: 18),
                   const Text(
-                    'Your Health Journey, Our Commitment',
+                    'Your Health Journey, Simple & Safe',
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                      fontSize: 15,
+                      fontSize: 14,
                       fontWeight: FontWeight.w500,
-                      color: Color(0xFF557080),
+                      color: Color(0xFF64748B),
                       letterSpacing: 0.2,
                     ),
                   ),

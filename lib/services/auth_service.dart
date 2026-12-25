@@ -968,7 +968,7 @@ class AuthService {
   /// user based on their persistent session and role in `profiles`.
   Future<String> getInitialRoute({bool forAdminApp = false}) async {
     final user = currentUser;
-    if (user == null) return forAdminApp ? '/admin/login' : '/auth/roles';
+    if (user == null) return forAdminApp ? '/admin/login' : '/auth/login';
     try {
       final profile = await _client
           .from('profiles')

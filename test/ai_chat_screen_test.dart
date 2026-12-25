@@ -286,7 +286,7 @@ void main() {
           expect(find.byKey(const Key('ai_command_bar')), findsOneWidget);
           expect(find.byKey(const Key('ai_chat_plus_btn')), findsOneWidget);
           expect(find.byKey(const Key('ai_chat_input_field')), findsOneWidget);
-          expect(find.text('Ask CareFlow AI...'), findsOneWidget);
+          expect(find.text('Ask CareFlow AI anything...'), findsOneWidget);
           expect(find.byKey(const Key('ai_chat_voice_btn')), findsOneWidget);
           expect(find.byKey(const Key('ai_chat_send_btn')), findsOneWidget);
           expect(find.byKey(const Key('ai_appbar_menu_btn')), findsOneWidget);
@@ -376,7 +376,7 @@ void main() {
             findsOneWidget,
           );
           expect(find.text('thyroid_test.png'), findsOneWidget);
-          expect(find.text('Ask CareFlow AI...'), findsOneWidget);
+          expect(find.text('Ask CareFlow AI anything...'), findsOneWidget);
 
           // Send staged attachment cleanly to analyzer
           await tester.tap(find.byKey(const Key('ai_chat_send_btn')));

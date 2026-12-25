@@ -188,20 +188,81 @@ class NextGenPreventiveService {
     );
   }
 
-  /// Loads active `early_risk_alerts` for [patientId].
+  /// Loads open (`active` or `booked`) `early_risk_alerts` for [patientId].
+  /// Excludes `resolved` and `dismissed` alerts so stale "Book now" prompts never repeat.
   Future<List<Map<String, dynamic>>> loadActiveEarlyRiskAlerts(
     String patientId,
   ) async {
     try {
-      final rows = await client
-          .from('early_risk_alerts')
-          .select()
-          .eq('patient_id', patientId)
-          .order('created_at', ascending: false)
-          .limit(5);
-      return List<Map<String, dynamic>>.from(rows);
+      dynamic rows;
+      try {
+        rows = await client
+            .from('early_risk_alerts')
+            .select()
+            .eq('patient_id', patientId)
+            .inFilter('status', ['active', 'booked'])
+            .order('created_at', ascending: false)
+            .limit(10);
+      } catch (_) {
+        rows = await client
+            .from('early_risk_alerts')
+            .select()
+            .eq('patient_id', patientId)
+            .order('created_at', ascending: false)
+            .limit(10);
+      }
+      return List<Map<String, dynamic>>.from(rows as List).where((a) {
+        final st = (a['status'] ?? 'active').toString().trim().toLowerCase();
+        if (st == 'resolved' || st == 'dismissed') return false;
+        if (a['doctor_reviewed'] == true && !a.containsKey('status')) {
+          return false;
+        }
+        return true;
+      }).toList();
     } catch (_) {
       return const [];
+    }
+  }
+
+  /// Transitions an `early_risk_alerts` row to `active`, `booked`, `resolved`, or `dismissed`.
+  Future<bool> updateAlertStatus({
+    required String alertId,
+    required String status,
+    String? resolutionNote,
+  }) async {
+    final norm = status.trim().toLowerCase();
+    if (!const {'active', 'booked', 'resolved', 'dismissed'}.contains(norm)) {
+      return false;
+    }
+    try {
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      final payload = <String, dynamic>{
+        'status': norm,
+        'updated_at': nowIso,
+        if (norm == 'resolved' || norm == 'dismissed') 'resolved_at': nowIso,
+        if (resolutionNote != null && resolutionNote.trim().isNotEmpty)
+          'resolution_note': resolutionNote.trim(),
+      };
+      await client
+          .from('early_risk_alerts')
+          .update(payload)
+          .eq('id', alertId);
+      return true;
+    } catch (_) {
+      // Fallback if 20261229000000 status column is not yet deployed
+      try {
+        if (norm == 'resolved' || norm == 'dismissed') {
+          await client
+              .from('early_risk_alerts')
+              .update({
+                'doctor_reviewed': true,
+                'reviewed_at': DateTime.now().toUtc().toIso8601String(),
+              })
+              .eq('id', alertId);
+          return true;
+        }
+      } catch (_) {}
+      return false;
     }
   }
 

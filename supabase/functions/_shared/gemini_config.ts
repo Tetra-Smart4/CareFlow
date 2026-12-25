@@ -11,9 +11,9 @@ export const DEFAULT_ANALYZE_MODELS = [
 ] as const;
 
 export const DEFAULT_CHAT_MODELS = [
+  "gemini-3.5-flash-lite",
   "gemini-3.6-flash",
   "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
 ] as const;
 
 export const DEFAULT_DOCTOR_BRIEF_MODELS = [
@@ -320,11 +320,79 @@ export async function fetchWithTotalTimeout(
   }
 }
 
+export type CareFlowReportCategory =
+  | "blood"
+  | "thyroid"
+  | "urine"
+  | "prescription"
+  | "imaging"
+  | "bill"
+  | "other";
+
 export function normalizeLanguage(raw: unknown): CareFlowLanguage {
   const lower = String(raw ?? "en").trim().toLowerCase();
   if (lower === "te" || lower === "telugu" || lower.startsWith("te-")) return "te";
   if (lower === "hi" || lower === "hindi" || lower.startsWith("hi-")) return "hi";
   return "en";
+}
+
+const TELUGU_SCRIPT_RE = /[\u0C00-\u0C7F]/;
+const DEVANAGARI_SCRIPT_RE = /[\u0900-\u097F]/;
+
+const ROMANIZED_TELUGU_RE =
+  /\b(naku|naaku|nen|nenu|enti|emiti|ela|undi|undhi|unna|unnaru|jwaram|daggu|jalubu|thala\s*noppi|kadupu\s*noppi|mandhu|mandulu|goli|golilu|roju|samayam|bagunnara|cheppandi|emaina|thaggali|tinali|tinakudadhu|neellu|noppiga|raktham|test\s*cheyyali|vaaram|nela|ipudu|ippudu)\b/i;
+
+const ROMANIZED_HINDI_RE =
+  /\b(mujhe|mera|meri|mere|kya|kaise|kaisa|bukhar|bukhaar|khansi|zukam|jukam|dard|sar\s*dard|pet\s*dard|dawai|dava|davaai|goli|khana|samay|tarikh|aaj|kal|batao|bataiye|theek|thik|nahi|nahin|paani|pani|chahiye|kuch|subah|raat|dopahar|sharir|kamzori|doctor\s*ko)\b/i;
+
+/**
+ * Automatically detects English (`en`), Telugu (`te`), or Hindi (`hi`) from
+ * Unicode script first and best-effort Romanized Telugu/Hindi tokens second.
+ */
+export function detectMessageLanguage(
+  rawMessage: unknown,
+  fallback: CareFlowLanguage = "en",
+): CareFlowLanguage {
+  const text = String(rawMessage ?? "").trim();
+  if (!text) return fallback;
+  if (TELUGU_SCRIPT_RE.test(text)) return "te";
+  if (DEVANAGARI_SCRIPT_RE.test(text)) return "hi";
+  const teHits = (text.match(new RegExp(ROMANIZED_TELUGU_RE.source, "gi")) ?? []).length;
+  const hiHits = (text.match(new RegExp(ROMANIZED_HINDI_RE.source, "gi")) ?? []).length;
+  if (teHits > 0 && teHits >= hiHits) return "te";
+  if (hiHits > 0 && hiHits > teHits) return "hi";
+  return fallback;
+}
+
+/**
+ * Classifies a medical document into CareFlow's permanent vault categories.
+ */
+export function inferReportCategory(
+  reportType: unknown,
+  title: unknown,
+  fileName: unknown = "",
+  rawText: unknown = "",
+): CareFlowReportCategory {
+  const combined = `${reportType ?? ""} ${title ?? ""} ${fileName ?? ""} ${String(rawText ?? "").slice(0, 400)}`.toLowerCase();
+  if (/(urine|urinalysis|pus\s*cells?|microalbumin|dipstick)/i.test(combined)) {
+    return "urine";
+  }
+  if (/(thyroid|\btsh\b|\bt3\b|\bt4\b|\bft3\b|\bft4\b)/i.test(combined)) {
+    return "thyroid";
+  }
+  if (/(prescription|\brx\b|opd\s*slip|medication\s*sheet)/i.test(combined)) {
+    return "prescription";
+  }
+  if (/(x-?ray|\bmri\b|\bct\s*scan\b|ultrasound|\busg\b|\becg\b|\becho\b|imaging|radiolog)/i.test(combined)) {
+    return "imaging";
+  }
+  if (/(bill|receipt|invoice|pharmacy\s*bill|payment)/i.test(combined)) {
+    return "bill";
+  }
+  if (/(blood|\bcbc\b|hemoglobin|haemoglobin|platelet|hba1c|glucose|sugar|lipid|cholesterol|liver|\blft\b|kidney|\bkft\b|creatinine|serum|hematology|haematology|lab\s*report)/i.test(combined)) {
+    return "blood";
+  }
+  return "other";
 }
 
 export function normalizeDetailLevel(raw: unknown): CareFlowDetailLevel {

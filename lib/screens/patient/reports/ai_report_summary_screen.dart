@@ -9,8 +9,11 @@ import '../../../repositories/report_extraction_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
 import '../../../services/offline_file_cache_service.dart';
 import '../../../services/offline_sync_service.dart';
+import '../../../services/pdf_service.dart';
 import '../../../services/report_analysis_service.dart';
+import '../../../repositories/ai_daily_log_repository.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
+import '../../../widgets/common/careflow_brand_title.dart';
 import '../ai_assistant/careflow_ai_widgets.dart';
 
 /// Dedicated, plain-language AI Report Summary screen designed for children,
@@ -495,6 +498,13 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
 
     final reportDateRaw = (r['report_date'] ?? s['report_date'] ?? '').toString();
     final reportDateIst = _formatIstDate(reportDateRaw);
+    final reportTime = (r['report_time'] ?? s['report_time'] ?? '').toString().trim();
+    final reportCategory = (r['report_category'] ?? s['report_category'] ?? r['report_type'] ?? 'report')
+        .toString()
+        .toUpperCase();
+    final doctorName = (r['doctor_name'] ?? s['doctor_name'] ?? '').toString().trim();
+    final patientAge = (r['patient_age_at_report'] ?? s['patient_age_at_report'] ?? '').toString().trim();
+    final doctorNotesVerbatim = (r['doctor_notes_verbatim'] ?? s['doctor_notes_verbatim'] ?? '').toString().trim();
     final summary = (r['plain_summary'] ??
             s['plain_summary'] ??
             r['summary'] ??
@@ -502,6 +512,10 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
             '')
         .toString()
         .trim();
+    final autoLang = AiDailyLogRepository.detectMessageLanguage(
+      summary,
+      fallback: _language,
+    );
     final diagnosis = (r['diagnosis'] ?? s['diagnosis'] ?? '').toString().trim();
     final labName = (r['lab_name'] ?? s['lab_name'] ?? '').toString().trim();
     final totalAmount = (r['total_amount'] ?? s['total_amount'] ?? '').toString().trim();
@@ -572,19 +586,60 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         _buildTrafficLightBanner(overallStatus, overallConfidence),
         const SizedBox(height: 12),
 
-        // 2. Language & Simple/Detailed Toggle Bar
-        CareFlowLanguageAndDetailBar(
-          compact: false,
-          language: _language,
-          detailLevel: _detailLevel,
-          onLanguageChanged: (code) async {
-            setState(() => _language = code);
-            await CareFlowAiPreferences.saveLanguage(code);
-          },
-          onDetailLevelChanged: (level) async {
-            setState(() => _detailLevel = level);
-            await CareFlowAiPreferences.saveDetailLevel(level);
-          },
+        // 2. Always-visible Report Actions: Listen & Continue with CareFlow AI (+ Download PDF)
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            CareFlowListenButton(
+              key: const Key('report_always_listen_btn'),
+              utteranceId: 'summary_${r['id'] ?? 'active'}',
+              text: speechText,
+              languageCode: autoLang,
+              compact: false,
+            ),
+            FilledButton.icon(
+              key: const Key('report_continue_ai_btn'),
+              onPressed: () {
+                Navigator.pushNamed(
+                  context,
+                  '/patient/ai-chat',
+                  arguments: {
+                    'initial_prompt':
+                        'Please explain my report "$title" in simple words.',
+                  },
+                );
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF4F46E5),
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 44),
+              ),
+              icon: const CareFlowAiLogo(size: 20, showContainer: false),
+              label: const Text('Continue with CareFlow AI'),
+            ),
+            OutlinedButton.icon(
+              key: const Key('report_download_pdf_btn'),
+              onPressed: () async {
+                final saved = await PdfService().downloadReportPdf(report: r);
+                if (!mounted || !context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      saved != null
+                          ? 'PDF report saved: $saved'
+                          : 'PDF generated for viewing.',
+                    ),
+                  ),
+                );
+              },
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 44),
+              ),
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: const Text('Download PDF'),
+            ),
+          ],
         ),
         if (_reanalyzing)
           const Padding(
@@ -621,38 +676,83 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         ],
         const SizedBox(height: 12),
 
-        // 4. Plain-Language Summary Card + Read Aloud (TTS)
+        // 4. Crisp White PDF-Style Document Page
         Container(
-          padding: const EdgeInsets.all(16),
+          key: const Key('pdf_style_report_page'),
+          padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.border),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFCBD5E1)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.05),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  const Expanded(
-                    child: Text(
-                      'Simple Summary',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFF0F172A),
-                      ),
+                  const CareFlowAiLogo(size: 32),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'CareFlow Medical Report',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF0F172A),
+                          ),
+                        ),
+                        Text(
+                          [
+                            reportCategory,
+                            if (reportDateIst.isNotEmpty) reportDateIst,
+                            if (reportTime.isNotEmpty) reportTime,
+                          ].join(' • '),
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  CareFlowListenButton(
-                    utteranceId: 'summary_${r['id'] ?? 'active'}',
-                    text: speechText,
-                    languageCode: _language,
-                    compact: false,
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              if (patientAge.isNotEmpty || labName.isNotEmpty || doctorName.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  children: [
+                    if (patientAge.isNotEmpty)
+                      Text('Patient: $patientAge', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                    if (labName.isNotEmpty)
+                      Text('Lab/Clinic: $labName', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                    if (doctorName.isNotEmpty)
+                      Text('Doctor: $doctorName', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                  ],
+                ),
+              ],
+              const Divider(height: 22),
+              const Text(
+                'Simple Summary',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 8),
               CareFlowFormattedMessageBody(
                 text: summary.isNotEmpty
                     ? summary
@@ -660,6 +760,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
                 onMedicineTap: _handleMedicineTap,
                 onClinicTap: _handleClinicTap,
               ),
+              if (doctorNotesVerbatim.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                const Text(
+                  'Doctor / Patient Notes',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  doctorNotesVerbatim,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF334155), height: 1.4),
+                ),
+              ],
               if (steps.isNotEmpty) ...[
                 const SizedBox(height: 14),
                 const Text(
@@ -761,26 +877,9 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         if ((r['storage_path'] ?? s['storage_path'] ?? '').toString().isNotEmpty)
           OutlinedButton.icon(
             onPressed: _reanalyzing ? null : _reanalyzeWithPreferences,
-            icon: const Icon(Icons.translate_rounded),
-            label: Text(
-              'Re-explain in ${CareFlowAiPreferences.labelForLanguage(_language)} (${_detailLevel == 'detailed' ? 'Detailed' : 'Simple'})',
-            ),
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('Re-analyze Report'),
           ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () {
-            Navigator.pushNamed(
-              context,
-              '/patient/ai-chat',
-              arguments: {
-                'initial_prompt':
-                    'Please explain my report "$title" in simple words.',
-              },
-            );
-          },
-          icon: const Icon(Icons.auto_awesome_rounded),
-          label: const Text('Ask CareFlow AI About This Report'),
-        ),
       ],
     );
   }

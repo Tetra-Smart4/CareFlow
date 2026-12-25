@@ -19,6 +19,7 @@ class MedicationReminder {
   final DateTime? endDate;
   final int graceMinutes;
   final bool isActive;
+  final DateTime? removedAt;
   final String timezone;
   final DateTime? createdAt;
 
@@ -37,6 +38,7 @@ class MedicationReminder {
     this.endDate,
     this.graceMinutes = 30,
     this.isActive = true,
+    this.removedAt,
     this.timezone = 'Asia/Kolkata',
     this.createdAt,
   });
@@ -85,6 +87,7 @@ class MedicationReminder {
           : null,
       graceMinutes: (json['grace_minutes'] as num?)?.toInt() ?? 30,
       isActive: json['is_active'] != false,
+      removedAt: DateTime.tryParse(json['removed_at']?.toString() ?? ''),
       timezone: (json['timezone'] ?? 'Asia/Kolkata').toString().trim(),
       createdAt: DateTime.tryParse(json['created_at']?.toString() ?? ''),
     );
@@ -111,6 +114,7 @@ class MedicationReminder {
       'end_date': endDate != null ? formatDateIso(endDate!) : null,
       'grace_minutes': graceMinutes,
       'is_active': isActive,
+      if (removedAt != null) 'removed_at': removedAt!.toUtc().toIso8601String(),
       'timezone': timezone,
     };
   }
@@ -126,6 +130,7 @@ class MedicationReminder {
     bool clearEndDate = false,
     int? graceMinutes,
     bool? isActive,
+    DateTime? removedAt,
     String? doctorName,
   }) {
     return MedicationReminder(
@@ -143,6 +148,7 @@ class MedicationReminder {
       endDate: clearEndDate ? null : (endDate ?? this.endDate),
       graceMinutes: graceMinutes ?? this.graceMinutes,
       isActive: isActive ?? this.isActive,
+      removedAt: removedAt ?? this.removedAt,
       timezone: timezone,
       createdAt: createdAt,
     );

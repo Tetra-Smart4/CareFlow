@@ -3,8 +3,8 @@ import '../../core/theme/color_tokens.dart';
 
 /// CareFlow brand logo icon matching the splash screen design.
 ///
-/// Uses the signature CareFlow gradient (primary blue to primary green),
-/// soft elevation shadow, and rounded corner styling from the splash screen.
+/// Uses the signature CareFlow gradient (royal blue to emerald green),
+/// soft elevation shadow, and rounded corner styling.
 class CareFlowLogoIcon extends StatelessWidget {
   final double size;
   final double borderRadius;
@@ -70,6 +70,173 @@ class CareFlowLogoIcon extends StatelessWidget {
     }
 
     return _buildSplashGradientIcon();
+  }
+}
+
+/// Crisp vector CareFlow AI logo pairing CareFlow's blue-to-emerald heart +
+/// medical cross with a luminous violet/indigo 4-point AI sparkle star.
+/// Renders cleanly offline on Android, Web, and tests at any size.
+class CareFlowAiLogo extends StatelessWidget {
+  final double size;
+  final bool showContainer;
+
+  const CareFlowAiLogo({
+    super.key,
+    this.size = 32.0,
+    this.showContainer = true,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final mark = CustomPaint(
+      size: Size.square(showContainer ? size * 0.72 : size),
+      painter: _CareFlowAiMarkPainter(),
+    );
+
+    if (!showContainer) {
+      return SizedBox.square(
+        key: const Key('careflow_ai_logo'),
+        dimension: size,
+        child: mark,
+      );
+    }
+
+    return Container(
+      key: const Key('careflow_ai_logo'),
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(size * 0.28),
+        border: Border.all(
+          color: const Color(0xFFC7D2FE),
+          width: 1.0,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF4F46E5).withValues(alpha: 0.14),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      alignment: Alignment.center,
+      child: mark,
+    );
+  }
+}
+
+class _CareFlowAiMarkPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+
+    // 1. Heart silhouette (left blue half, right emerald half matching CareFlow logo)
+    final heart = Path()
+      ..moveTo(w * 0.48, h * 0.88)
+      ..cubicTo(w * 0.14, h * 0.64, w * 0.04, h * 0.36, w * 0.22, h * 0.21)
+      ..cubicTo(w * 0.34, h * 0.12, w * 0.44, h * 0.20, w * 0.48, h * 0.30)
+      ..cubicTo(w * 0.52, h * 0.20, w * 0.62, h * 0.12, w * 0.74, h * 0.21)
+      ..cubicTo(w * 0.92, h * 0.36, w * 0.82, h * 0.64, w * 0.48, h * 0.88)
+      ..close();
+
+    canvas.save();
+    canvas.clipPath(heart);
+    final leftPaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFF0B5FE5), Color(0xFF1976D2)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      ).createShader(Rect.fromLTWH(0, 0, w * 0.48, h));
+    canvas.drawRect(Rect.fromLTWH(0, 0, w * 0.48, h), leftPaint);
+
+    final rightPaint = Paint()
+      ..shader = const LinearGradient(
+        colors: [Color(0xFF22C55E), Color(0xFF0D9488)],
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+      ).createShader(Rect.fromLTWH(w * 0.48, 0, w * 0.52, h));
+    canvas.drawRect(Rect.fromLTWH(w * 0.48, 0, w * 0.52, h), rightPaint);
+    canvas.restore();
+
+    // 2. Centered crisp white rounded medical cross
+    final crossPaint = Paint()..color = Colors.white;
+    final barThick = w * 0.14;
+    final barLen = w * 0.36;
+    final cx = w * 0.48;
+    final cy = h * 0.48;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset(cx, cy), width: barThick, height: barLen),
+        Radius.circular(barThick * 0.35),
+      ),
+      crossPaint,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset(cx, cy), width: barLen, height: barThick),
+        Radius.circular(barThick * 0.35),
+      ),
+      crossPaint,
+    );
+
+    // 3. Luminous violet/indigo 4-point AI sparkle star at top-right shoulder
+    final sx = w * 0.80;
+    final sy = h * 0.22;
+    final sr = w * 0.20;
+    final inner = sr * 0.30;
+    final sparkle = Path()
+      ..moveTo(sx, sy - sr)
+      ..quadraticBezierTo(sx + inner * 0.5, sy - inner * 0.5, sx + sr, sy)
+      ..quadraticBezierTo(sx + inner * 0.5, sy + inner * 0.5, sx, sy + sr)
+      ..quadraticBezierTo(sx - inner * 0.5, sy + inner * 0.5, sx - sr, sy)
+      ..quadraticBezierTo(sx - inner * 0.5, sy - inner * 0.5, sx, sy - sr)
+      ..close();
+
+    canvas.drawPath(
+      sparkle,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = w * 0.055,
+    );
+    canvas.drawPath(
+      sparkle,
+      Paint()
+        ..shader = const LinearGradient(
+          colors: [Color(0xFF6366F1), Color(0xFF9333EA)],
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+        ).createShader(Rect.fromCircle(center: Offset(sx, sy), radius: sr)),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// Full horizontal CareFlow logo wrapping `assets/images/careflow_logo.png`
+/// with a graceful vector fallback.
+class CareFlowLogo extends StatelessWidget {
+  final double height;
+
+  const CareFlowLogo({
+    super.key,
+    this.height = 32,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.asset(
+      'assets/images/careflow_logo.png',
+      height: height,
+      fit: BoxFit.contain,
+      errorBuilder: (context, error, stackTrace) => CareFlowBrandTitle(
+        iconSize: height * 0.9,
+        fontSize: height * 0.54,
+      ),
+    );
   }
 }
 

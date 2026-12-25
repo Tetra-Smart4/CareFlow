@@ -1,13 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/theme/app_colors.dart';
 import '../../../repositories/clinic_repository.dart';
 import '../../../services/doctor_service.dart';
+import '../../../widgets/nextgen_preventive_widgets.dart';
 import 'clinic_search_screen.dart';
 
 class DoctorSearchScreen extends StatefulWidget {
   final List<Map<String, dynamic>>? initialDoctorsForTesting;
   final List<Map<String, dynamic>>? initialClinicsForTesting;
+  final List<Map<String, dynamic>>? initialUpcomingVisitsForTesting;
+  final List<Map<String, dynamic>>? initialPastVisitsForTesting;
   final String initialSelectedFilterForTesting;
   final bool skipInitialLoadForTesting;
   final Future<void> Function(Uri uri)? onLaunchMapsForTesting;
@@ -18,6 +23,8 @@ class DoctorSearchScreen extends StatefulWidget {
     super.key,
     this.initialDoctorsForTesting,
     this.initialClinicsForTesting,
+    this.initialUpcomingVisitsForTesting,
+    this.initialPastVisitsForTesting,
     this.initialSelectedFilterForTesting = 'doctors',
     this.skipInitialLoadForTesting = false,
     this.onLaunchMapsForTesting,
@@ -36,6 +43,8 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
 
   List<Map<String, dynamic>> doctors = [];
   List<Map<String, dynamic>> clinics = [];
+  List<Map<String, dynamic>> upcomingVisits = [];
+  List<Map<String, dynamic>> pastVisits = [];
   String query = '';
   late String _selectedView; // 'doctors' or 'clinics'
   bool nearMeEnabled = false;
@@ -54,6 +63,16 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
     _lng = widget.initialLongitudeForTesting;
     if (_lat != null && _lng != null) {
       nearMeEnabled = true;
+    }
+    if (widget.initialUpcomingVisitsForTesting != null) {
+      upcomingVisits = List<Map<String, dynamic>>.from(
+        widget.initialUpcomingVisitsForTesting!,
+      );
+    }
+    if (widget.initialPastVisitsForTesting != null) {
+      pastVisits = List<Map<String, dynamic>>.from(
+        widget.initialPastVisitsForTesting!,
+      );
     }
 
     if (widget.initialDoctorsForTesting != null ||
@@ -250,11 +269,51 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
         ),
       ]);
 
+      final loadedUpcoming = <Map<String, dynamic>>[];
+      final loadedPast = <Map<String, dynamic>>[];
+      try {
+        final client = Supabase.instance.client;
+        final user = client.auth.currentUser;
+        if (user != null) {
+          final appts = await client
+              .from('careflow_appointments')
+              .select()
+              .eq('patient_id', user.id)
+              .order('appointment_date', ascending: false)
+              .limit(30);
+          for (final a in List<Map<String, dynamic>>.from(appts)) {
+            final st = (a['status'] ?? '').toString().toLowerCase();
+            if (st == 'completed' || st == 'visited') {
+              loadedPast.add(a);
+            } else if (st == 'confirmed' ||
+                st == 'scheduled' ||
+                st == 'checked_in' ||
+                st == 'called' ||
+                st == 'in_consultation' ||
+                st == 'booked' ||
+                st == 'pending') {
+              loadedUpcoming.add(a);
+            }
+          }
+          loadedUpcoming.sort(
+            (a, b) => (a['appointment_date'] ?? '')
+                .toString()
+                .compareTo((b['appointment_date'] ?? '').toString()),
+          );
+        }
+      } catch (_) {}
+
       if (!mounted) return;
 
       setState(() {
         doctors = results[0];
         clinics = results[1];
+        if (widget.initialUpcomingVisitsForTesting == null) {
+          upcomingVisits = loadedUpcoming;
+        }
+        if (widget.initialPastVisitsForTesting == null) {
+          pastVisits = loadedPast;
+        }
         isLoading = false;
       });
     } catch (error) {
@@ -415,6 +474,68 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
               ),
             ),
 
+            const SizedBox(height: 12),
+
+            // Consolidated Doctors Hub actions: Check Symptoms (pre-booking, zero telemedicine)
+            Material(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              child: InkWell(
+                key: const Key('doctors_check_symptoms_btn'),
+                borderRadius: BorderRadius.circular(14),
+                onTap: _openSymptomTriageSheet,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: AppColors.primaryGreen.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(
+                        Icons.health_and_safety_outlined,
+                        color: AppColors.primaryGreen,
+                        size: 22,
+                      ),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Check Symptoms Before Booking',
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              'Find the right specialty & nearby clinic in person',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: AppColors.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        color: AppColors.textSecondary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 12),
+            _buildUpcomingVisitsCard(),
+            const SizedBox(height: 12),
+            _buildConsultationsAndPastVisitsCard(),
             const SizedBox(height: 16),
 
             if (isLoading)
@@ -634,6 +755,197 @@ class _DoctorSearchScreenState extends State<DoctorSearchScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  void _openSymptomTriageSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (_) => const PreVisitSymptomTriageSheet(),
+    );
+  }
+
+  Widget _buildUpcomingVisitsCard() {
+    final total = upcomingVisits.length;
+    return Container(
+      key: const Key('doctors_upcoming_visits_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.event_available_rounded,
+                color: AppColors.primaryBlue,
+                size: 20,
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'Upcoming Visits',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              Container(
+                key: const Key('doctors_upcoming_count_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: total > 0 ? AppColors.primaryBlue : AppColors.background,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text(
+                  '$total',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                    color: total > 0 ? Colors.white : AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (upcomingVisits.isEmpty)
+            const Text(
+              'No upcoming clinic visits yet. Pick a doctor or clinic below to book.',
+              style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+            )
+          else
+            ...upcomingVisits.take(3).map((v) {
+              final doc = (v['doctor_name'] ?? 'Doctor').toString();
+              final clinic = (v['clinic_name'] ?? 'CareFlow Clinic').toString();
+              final date = (v['appointment_date'] ?? '').toString();
+              final time = (v['time_slot'] ?? v['appointment_time'] ?? '').toString();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () => Navigator.pushNamed(
+                    context,
+                    '/patient/appointments/detail',
+                    arguments: v,
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF3F8FF),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                doc,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              Text(
+                                '$clinic • $date${time.isNotEmpty ? ' $time' : ''}',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: AppColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(
+                          Icons.qr_code_rounded,
+                          size: 18,
+                          color: AppColors.primaryBlue,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: () => Navigator.pushNamed(context, '/patient/appointments'),
+              child: const Text('View all visits'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildConsultationsAndPastVisitsCard() {
+    return Container(
+      key: const Key('doctors_consultations_past_visits_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: const Color(0xFFEEF2FF),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Icon(
+              Icons.history_edu_rounded,
+              color: Color(0xFF4F46E5),
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Consultations & Past Visits',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                Text(
+                  pastVisits.isEmpty
+                      ? 'View past diagnoses, visits & prescriptions'
+                      : '${pastVisits.length} completed visit${pastVisits.length == 1 ? '' : 's'} saved',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pushNamed(context, '/patient/consultations'),
+            child: const Text('Open'),
+          ),
+        ],
       ),
     );
   }
