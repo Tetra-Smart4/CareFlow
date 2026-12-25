@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/phone_utils.dart';
 import '../../../models/careflow_notification.dart';
 import '../../../repositories/notifications_repository.dart';
 import '../../../services/notification_service.dart';
+import '../../../widgets/medication/caretaker_missed_dose_alert_card.dart';
 
 /// Unified CareFlow Notifications Inbox (WhatsApp/Instagram-style Bell inbox).
 /// Reused across Patient, Doctor, Clinic, and Admin roles with `Today`/`Earlier`
@@ -13,12 +15,14 @@ class PatientNotificationsScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
   final List<Map<String, dynamic>>? initialNotificationsForTesting;
   final String userRole;
+  final CallLauncher? onCallForTesting;
 
   const PatientNotificationsScreen({
     super.key,
     this.initialLoadingForTesting,
     this.initialNotificationsForTesting,
     this.userRole = 'patient',
+    this.onCallForTesting,
   });
 
   @override
@@ -252,9 +256,93 @@ class _PatientNotificationsScreenState
     );
   }
 
+  bool _isMissedDoseCallAlert(CareFlowNotification item) {
+    final actionType =
+        (item.dataPayload['action_type'] ?? '').toString().trim().toLowerCase();
+    return actionType == NotificationService.actionTypeMissedDoseCall ||
+        item.type == 'medicine_emergency';
+  }
+
+  Future<void> _markItemRead(CareFlowNotification item) async {
+    if (item.isRead) return;
+    setState(() {
+      _items = _items
+          .map(
+            (n) => n.id == item.id
+                ? n.copyWith(isRead: true, readAt: DateTime.now())
+                : n,
+          )
+          .toList();
+    });
+    if (widget.initialLoadingForTesting == null) {
+      await _repo.markRead(item.id);
+      NotificationService.instance.refreshUnreadCount();
+    }
+  }
+
   Widget _buildNotificationCard(CareFlowNotification item) {
-    final style = _styleForCategory(item.category);
     final timeAgo = CareFlowNotification.relativeTimeLabel(item.createdAt);
+
+    if (_isMissedDoseCallAlert(item)) {
+      final patientName = (item.dataPayload['patient_name'] ??
+              item.dataPayload['patient_first_name'] ??
+              'Family member')
+          .toString();
+      final patientPhone = (item.dataPayload['patient_phone'] ?? '').toString();
+      final scheduledTime =
+          (item.dataPayload['scheduled_time'] ?? '').toString();
+      final relMessage = (item.dataPayload['relationship_message'] ?? item.body)
+          .toString();
+
+      return Padding(
+        key: Key('notif_item_${item.id}'),
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: () {
+            _markItemRead(item);
+            showCaretakerMissedDoseAlertSheet(
+              context,
+              patientName: patientName,
+              patientPhone: patientPhone,
+              scheduledTimeLabel: scheduledTime,
+              relationshipMessage: relMessage,
+              onCallForTesting: widget.onCallForTesting,
+            );
+          },
+          child: CaretakerMissedDoseAlertCard(
+            patientName: patientName,
+            patientPhone: patientPhone,
+            scheduledTimeLabel: scheduledTime,
+            relationshipMessage: relMessage.isNotEmpty
+                ? relMessage
+                : PhoneUtils.formatMissedDoseRelationshipCopy(
+                    patientName: patientName,
+                    scheduledTimeLabel: scheduledTime,
+                  ),
+            isUnread: !item.isRead,
+            timeAgoLabel: timeAgo,
+            callButtonKey: Key('notif_call_btn_${item.id}'),
+            openButtonKey: Key('notif_open_btn_${item.id}'),
+            onCallForTesting: widget.onCallForTesting,
+            onMarkRead: () => _markItemRead(item),
+            onOpenCareFlow: () {
+              _markItemRead(item);
+              showCaretakerMissedDoseAlertSheet(
+                context,
+                patientName: patientName,
+                patientPhone: patientPhone,
+                scheduledTimeLabel: scheduledTime,
+                relationshipMessage: relMessage,
+                onCallForTesting: widget.onCallForTesting,
+              );
+            },
+          ),
+        ),
+      );
+    }
+
+    final style = _styleForCategory(item.category);
 
     return Container(
       key: Key('notif_item_${item.id}'),

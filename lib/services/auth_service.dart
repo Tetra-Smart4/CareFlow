@@ -1,6 +1,7 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../core/config/supabase_config.dart';
+import '../core/utils/phone_utils.dart';
 import '../repositories/auth_repository.dart';
 import 'notification_service.dart';
 import 'offline_sync_service.dart';
@@ -26,17 +27,69 @@ class AuthService {
 
   SupabaseClient get _client => Supabase.instance.client;
 
+  static const String genericInvalidCredentialsMessage =
+      'Invalid email/phone number or password.';
+
   static String normalizeEmail(String email) => email.trim().toLowerCase();
+
+  static String? normalizePhone(String? phone) =>
+      PhoneUtils.normalizePhoneIn(phone);
+
+  static bool looksLikePhone(String raw) => PhoneUtils.looksLikePhone(raw);
+
+  static bool looksLikeEmail(String raw) => PhoneUtils.looksLikeEmail(raw);
+
+  static bool isDuplicatePhoneError(Object error) {
+    final lower = error.toString().toLowerCase();
+    return lower.contains('idx_uq_profiles_phone_normalized') ||
+        lower.contains('phone_normalized') ||
+        (lower.contains('23505') && lower.contains('phone')) ||
+        (lower.contains('duplicate key') && lower.contains('phone')) ||
+        lower.contains('mobile number is already');
+  }
+
+  static String friendlyRegistrationError(
+    Object error, {
+    bool hasPhone = false,
+  }) {
+    if (isDuplicatePhoneError(error)) {
+      return 'This mobile number is already registered with another CareFlow account. Please log in with it or use a different number.';
+    }
+    if (error is AuthException) {
+      final lower = error.message.trim().toLowerCase();
+      if (lower.contains('database error saving new user') && hasPhone) {
+        return 'Could not create account. This mobile number may already be registered with another CareFlow account — try logging in with it instead.';
+      }
+      return friendlyAuthError(error);
+    }
+    if (error is PostgrestException) {
+      final lower = '${error.code ?? ''} ${error.message}'.toLowerCase();
+      if (lower.contains('23505') &&
+          (lower.contains('phone') || lower.contains('mobile'))) {
+        return 'This mobile number is already registered with another CareFlow account. Please log in with it or use a different number.';
+      }
+      return error.message.trim().isNotEmpty
+          ? error.message.trim()
+          : 'Could not save your account details. Please try again.';
+    }
+    final text = error.toString().replaceFirst('Exception: ', '').trim();
+    return text.isNotEmpty
+        ? text
+        : 'Unable to create account. Please try again.';
+  }
 
   static String friendlyAuthError(AuthException e) {
     final raw = e.message.trim();
     final lower = raw.toLowerCase();
+    if (isDuplicatePhoneError(raw)) {
+      return 'This mobile number is already registered with another CareFlow account. Please log in with it or use a different number.';
+    }
     if (lower.contains('email not confirmed')) {
       return 'Your email is not confirmed yet. Please verify your email inbox first, then log in.';
     }
     if (lower.contains('invalid login credentials') ||
         lower.contains('invalid_credentials')) {
-      return 'Invalid email or password ($raw). Please double-check your email/password or confirm your email if you just signed up.';
+      return 'Invalid email/phone number or password ($raw). Please double-check your details or confirm your email if you just signed up.';
     }
     if (lower.contains('user already registered')) {
       return 'An account with this email is already registered. Please log in instead.';
@@ -84,17 +137,84 @@ class AuthService {
     }
   }
 
-  /// Signs in a user cleanly with normalized email, strict role validation,
-  /// Platform Admin approval checks, and first-login metadata provisioning fallback.
+  /// Signs in a user with either Email OR Phone number + Password.
+  ///
+  /// - Email inputs authenticate directly via Supabase `signInWithPassword`.
+  /// - Phone inputs call the zero-SMS `careflow-auth-login` Edge Function and
+  ///   hydrate the persistent local Supabase session with `setSession(...)`
+  ///   so offline-first startup continues working seamlessly.
   Future<AuthResult> login({
-    required String email,
+    String? email,
+    String? identifier,
     required String password,
     String? expectedRole,
   }) async {
     try {
-      final cleanEmail = normalizeEmail(email);
-      final authResponse = await _repo.signIn(cleanEmail, password);
-      final user = authResponse.user;
+      final rawIdentifier = (identifier ?? email ?? '').trim();
+      if (rawIdentifier.isEmpty || password.isEmpty) {
+        return const AuthResult(
+          success: false,
+          error: genericInvalidCredentialsMessage,
+        );
+      }
+
+      User? user;
+      if (rawIdentifier.contains('@')) {
+        if (!PhoneUtils.looksLikeEmail(rawIdentifier)) {
+          return const AuthResult(
+            success: false,
+            error: genericInvalidCredentialsMessage,
+          );
+        }
+        final authResponse = await _repo.signIn(
+          normalizeEmail(rawIdentifier),
+          password,
+        );
+        user = authResponse.user;
+      } else if (PhoneUtils.looksLikePhone(rawIdentifier)) {
+        final normalizedPhone = PhoneUtils.normalizePhoneIn(rawIdentifier);
+        if (normalizedPhone == null) {
+          return const AuthResult(
+            success: false,
+            error: genericInvalidCredentialsMessage,
+          );
+        }
+
+        final fnRes = await _client.functions
+            .invoke(
+              'careflow-auth-login',
+              body: {
+                'identifier': normalizedPhone,
+                'password': password,
+              },
+            )
+            .timeout(const Duration(seconds: 15));
+
+        final data = fnRes.data;
+        if (data is! Map) {
+          return const AuthResult(
+            success: false,
+            error: genericInvalidCredentialsMessage,
+          );
+        }
+
+        final refreshToken = (data['refresh_token'] ?? '').toString().trim();
+        if (refreshToken.isEmpty) {
+          return AuthResult(
+            success: false,
+            error: (data['error'] ?? genericInvalidCredentialsMessage)
+                .toString(),
+          );
+        }
+
+        final hydrated = await _client.auth.setSession(refreshToken);
+        user = hydrated.user ?? _client.auth.currentUser;
+      } else {
+        return const AuthResult(
+          success: false,
+          error: genericInvalidCredentialsMessage,
+        );
+      }
 
       if (user == null) {
         return const AuthResult(
@@ -233,6 +353,23 @@ class AuthService {
         destinationRoute: destination,
         destinationArgs: destinationArgs,
       );
+    } on FunctionException catch (e) {
+      if (e.status == 400 || e.status == 401 || e.status == 403) {
+        return const AuthResult(
+          success: false,
+          error: genericInvalidCredentialsMessage,
+        );
+      }
+      final details = e.details;
+      final serverMsg = details is Map
+          ? (details['error'] ?? '').toString().trim()
+          : '';
+      return AuthResult(
+        success: false,
+        error: serverMsg.isNotEmpty
+            ? serverMsg
+            : 'Unable to sign in right now. Please try again.',
+      );
     } on AuthException catch (e) {
       return AuthResult(success: false, error: friendlyAuthError(e));
     } catch (e) {
@@ -328,7 +465,9 @@ class AuthService {
     try {
       final cleanEmail = normalizeEmail(email);
       final cleanFullName = fullName.trim();
-      final cleanPhone = phone.trim();
+      final rawPhone = phone.trim();
+      final normalizedPhone = PhoneUtils.normalizePhoneIn(rawPhone);
+      final cleanPhone = normalizedPhone ?? rawPhone;
       final effectiveAddress =
           (locationSummary != null && locationSummary.trim().isNotEmpty)
           ? locationSummary.trim()
@@ -341,6 +480,7 @@ class AuthService {
           'full_name': cleanFullName,
           'role': 'patient',
           if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
+          'phone_normalized': ?normalizedPhone,
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
           if (effectiveAddress != null && effectiveAddress.isNotEmpty)
             'address': effectiveAddress,
@@ -386,9 +526,20 @@ class AuthService {
         requiresEmailConfirmation: true,
       );
     } on AuthException catch (e) {
-      return AuthResult(success: false, error: friendlyAuthError(e));
+      return AuthResult(
+        success: false,
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
+      );
+    } on PostgrestException catch (e) {
+      return AuthResult(
+        success: false,
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
+      );
     } catch (e) {
-      return AuthResult(success: false, error: e.toString());
+      return AuthResult(
+        success: false,
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
+      );
     }
   }
 
@@ -407,6 +558,9 @@ class AuthService {
     final dobStr = dateOfBirth == null
         ? null
         : '${dateOfBirth.year.toString().padLeft(4, '0')}-${dateOfBirth.month.toString().padLeft(2, '0')}-${dateOfBirth.day.toString().padLeft(2, '0')}';
+    final rawPhone = phone.trim();
+    final normalizedPhone = PhoneUtils.normalizePhoneIn(rawPhone);
+    final effectivePhone = normalizedPhone ?? rawPhone;
 
     final profilePayload = <String, dynamic>{
       'id': userId,
@@ -414,7 +568,8 @@ class AuthService {
       'email': email,
       'role': 'patient',
       'status': 'active',
-      if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+      if (effectivePhone.isNotEmpty) 'phone': effectivePhone,
+      'phone_normalized': ?normalizedPhone,
       'date_of_birth': ?dobStr,
       if (gender != null && gender.trim().isNotEmpty) 'gender': gender.trim(),
       if (address != null && address.trim().isNotEmpty)
@@ -427,7 +582,8 @@ class AuthService {
 
     try {
       await _client.from('profiles').upsert(profilePayload);
-    } catch (_) {
+    } catch (e) {
+      if (isDuplicatePhoneError(e)) rethrow;
       try {
         await _client.from('profiles').upsert({
           'id': userId,
@@ -435,10 +591,12 @@ class AuthService {
           'email': email,
           'role': 'patient',
           'status': 'active',
-          if (phone.trim().isNotEmpty) 'phone': phone.trim(),
+          if (effectivePhone.isNotEmpty) 'phone': effectivePhone,
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
         });
-      } catch (_) {}
+      } catch (inner) {
+        if (isDuplicatePhoneError(inner)) rethrow;
+      }
     }
 
     try {
@@ -470,7 +628,9 @@ class AuthService {
       final cleanEmail = normalizeEmail(email);
       final cleanClinic = clinicName.trim();
       final cleanContact = contactName.trim();
-      final cleanPhone = phone.trim();
+      final rawPhone = phone.trim();
+      final normalizedPhone = PhoneUtils.normalizePhoneIn(rawPhone);
+      final cleanPhone = normalizedPhone ?? rawPhone;
       final effectiveAddress =
           (locationSummary != null &&
               locationSummary.trim().isNotEmpty &&
@@ -498,6 +658,7 @@ class AuthService {
           'clinic_name': cleanClinic,
           'role': 'clinic',
           if (cleanPhone.isNotEmpty) 'phone': cleanPhone,
+          'phone_normalized': ?normalizedPhone,
           if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
           if (effectiveAddress != null && effectiveAddress.isNotEmpty)
             'address': effectiveAddress,
@@ -553,14 +714,20 @@ class AuthService {
         requiresEmailConfirmation: true,
       );
     } on AuthException catch (e) {
-      return AuthResult(success: false, error: friendlyAuthError(e));
+      return AuthResult(
+        success: false,
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
+      );
     } on PostgrestException catch (e) {
       return AuthResult(
         success: false,
-        error: 'Failed to save clinic profile: ${e.message}',
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
       );
     } catch (e) {
-      return AuthResult(success: false, error: e.toString());
+      return AuthResult(
+        success: false,
+        error: friendlyRegistrationError(e, hasPhone: phone.trim().isNotEmpty),
+      );
     }
   }
 

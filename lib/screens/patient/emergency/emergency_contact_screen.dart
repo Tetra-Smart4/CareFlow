@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:careflow/data/local/careflow_local_db.dart';
+import 'package:careflow/core/utils/phone_utils.dart';
 import 'package:careflow/repositories/emergency_repository.dart';
-import 'package:careflow/services/offline_sync_service.dart';
 
 class EmergencyContactScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
@@ -39,47 +38,16 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
   }
 
   Future<void> _fetch() async {
+    setState(() => _loading = true);
     User? user;
     try {
       user = Supabase.instance.client.auth.currentUser;
     } catch (_) {
       user = null;
     }
-    if (user == null) {
-      if (mounted) setState(() => _loading = false);
-      return;
-    }
-
-    // 1. Stale-while-revalidate: render cached Drift rows immediately.
-    try {
-      final db = await CareFlowLocalDb.getInstance();
-      final cached = await db.getEmergencyContacts(user.id);
-      if (cached.isNotEmpty && mounted) {
-        setState(() {
-          _contacts = cached;
-          _loading = false;
-        });
-      }
-    } catch (_) {}
-
-    if (_contacts.isEmpty && mounted) {
-      setState(() => _loading = true);
-    }
-
-    // 2. Refresh in background when online.
-    if (OfflineSyncService.instance.isOnline.value) {
-      try {
-        final list = await _repo
-            .list(patientId: user.id)
-            .timeout(OfflineSyncService.networkTimeout);
-        if (list.isNotEmpty) {
-          try {
-            final db = await CareFlowLocalDb.getInstance();
-            await db.upsertEmergencyContacts(user.id, list);
-          } catch (_) {}
-          if (mounted) setState(() => _contacts = list);
-        }
-      } catch (_) {}
+    if (user != null) {
+      final list = await _repo.list(patientId: user.id);
+      if (mounted) setState(() => _contacts = list);
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -110,12 +78,32 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
     }
   }
 
+  static const List<String> _relationshipChoices = [
+    'Father',
+    'Mother',
+    'Son',
+    'Daughter',
+    'Spouse',
+    'Guardian',
+  ];
+
+  static const List<String> _patientSelfRelationChoices = [
+    'Son',
+    'Daughter',
+    'Spouse',
+    'Parent',
+    'Family member',
+  ];
+
   void _showAddDialog() {
     final nameCtrl = TextEditingController();
-    final relationCtrl = TextEditingController();
+    final relationCtrl = TextEditingController(text: 'Father');
     final phoneCtrl = TextEditingController();
     final emailCtrl = TextEditingController();
+    String selectedRelation = 'Father';
+    String patientRelationLabel = 'Family member';
     bool notifyMissed = true;
+    String? dialogError;
 
     showDialog(
       context: context,
@@ -127,18 +115,98 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (dialogError != null) ...[
+                  Text(
+                    dialogError!,
+                    style: const TextStyle(
+                      color: Color(0xFFDC2626),
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
                 TextField(
                   key: const Key('emergency_name_field'),
                   controller: nameCtrl,
+                  textCapitalization: TextCapitalization.words,
                   decoration: const InputDecoration(labelText: 'Full Name *'),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'Relationship',
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _relationshipChoices.map((rel) {
+                    final selected = selectedRelation == rel;
+                    return ChoiceChip(
+                      key: Key('emergency_rel_chip_$rel'),
+                      label: Text(
+                        rel,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: selected
+                              ? Colors.white
+                              : const Color(0xFF1E293B),
+                        ),
+                      ),
+                      selected: selected,
+                      selectedColor: const Color(0xFF1976D2),
+                      backgroundColor: const Color(0xFFF1F5F9),
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setDialogState(() {
+                        selectedRelation = rel;
+                        relationCtrl.text = rel;
+                      }),
+                    );
+                  }).toList(),
                 ),
                 const SizedBox(height: 6),
                 TextField(
                   key: const Key('emergency_relation_field'),
                   controller: relationCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'Relationship (e.g. Parent, Spouse)',
+                    labelText: 'Relationship label',
+                    hintText: 'Father, Mother, Son, Daughter, Spouse, Guardian',
                   ),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  'In alerts sent to them, you are their:',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _patientSelfRelationChoices.map((label) {
+                    final selected = patientRelationLabel == label;
+                    return ChoiceChip(
+                      key: Key('emergency_patient_rel_$label'),
+                      label: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: selected
+                              ? Colors.white
+                              : const Color(0xFF1E293B),
+                        ),
+                      ),
+                      selected: selected,
+                      selectedColor: const Color(0xFF0F766E),
+                      backgroundColor: const Color(0xFFF1F5F9),
+                      visualDensity: VisualDensity.compact,
+                      onSelected: (_) => setDialogState(() {
+                        patientRelationLabel = label;
+                      }),
+                    );
+                  }).toList(),
                 ),
                 const SizedBox(height: 6),
                 TextField(
@@ -147,6 +215,8 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
                   keyboardType: TextInputType.phone,
                   decoration: const InputDecoration(
                     labelText: 'Phone Number *',
+                    prefixText: '+91 ',
+                    hintText: '98765 43210',
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -183,19 +253,41 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
             ElevatedButton(
               key: const Key('emergency_save_btn'),
               onPressed: () async {
+                final cleanName = nameCtrl.text.trim();
+                final rawPhone = phoneCtrl.text.trim();
+                final normalizedPhone = PhoneUtils.normalizePhoneIn(rawPhone);
+                if (cleanName.isEmpty || rawPhone.isEmpty) {
+                  setDialogState(() {
+                    dialogError = 'Please enter full name and phone number.';
+                  });
+                  return;
+                }
+                if (normalizedPhone == null) {
+                  setDialogState(() {
+                    dialogError = 'Please enter a valid 10-digit mobile number.';
+                  });
+                  return;
+                }
+
                 User? user;
                 try {
                   user = Supabase.instance.client.auth.currentUser;
                 } catch (_) {}
-                if (user != null &&
-                    nameCtrl.text.trim().isNotEmpty &&
-                    phoneCtrl.text.trim().isNotEmpty) {
+                if (user != null) {
                   final email = emailCtrl.text.trim().toLowerCase();
+                  final relText = relationCtrl.text.trim().isNotEmpty
+                      ? relationCtrl.text.trim()
+                      : selectedRelation;
                   await _repo.create({
                     'patient_id': user.id,
-                    'name': nameCtrl.text.trim(),
-                    'relationship': relationCtrl.text.trim(),
-                    'phone': phoneCtrl.text.trim(),
+                    'name': cleanName,
+                    'relationship': relText,
+                    'patient_relation_label':
+                        patientRelationLabel == 'Family member'
+                            ? null
+                            : patientRelationLabel,
+                    'phone': normalizedPhone,
+                    'phone_normalized': normalizedPhone,
                     if (email.isNotEmpty) 'caretaker_email': email,
                     'notify_on_missed_dose': notifyMissed,
                   });
@@ -305,6 +397,13 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
                       final contactId = (c['id'] ?? '').toString();
                       final email = (c['caretaker_email'] ?? '').toString().trim();
                       final notifyOn = c['notify_on_missed_dose'] != false;
+                      final linkedUserId =
+                          (c['linked_caretaker_user_id'] ?? c['caretaker_user_id'] ?? '')
+                              .toString()
+                              .trim();
+                      final isLinked = linkedUserId.isNotEmpty;
+                      final displayPhone =
+                          PhoneUtils.formatPhoneDisplay(c['phone']?.toString());
                       return Card(
                         margin: const EdgeInsets.only(bottom: 12),
                         child: Padding(
@@ -345,7 +444,7 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
                                             ),
                                           ),
                                         Text(
-                                          c['phone']?.toString() ?? '',
+                                          displayPhone,
                                           style: const TextStyle(fontSize: 13),
                                         ),
                                         if (email.isNotEmpty)
@@ -356,6 +455,55 @@ class _EmergencyContactScreenState extends State<EmergencyContactScreen> {
                                               color: Color(0xFF1D4ED8),
                                             ),
                                           ),
+                                        const SizedBox(height: 6),
+                                        Container(
+                                          key: Key('emergency_link_pill_$contactId'),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 4,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: isLinked
+                                                ? const Color(0xFFDCFCE7)
+                                                : const Color(0xFFFEF3C7),
+                                            borderRadius:
+                                                BorderRadius.circular(20),
+                                            border: Border.all(
+                                              color: isLinked
+                                                  ? const Color(0xFF86EFAC)
+                                                  : const Color(0xFFFCD34D),
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                isLinked
+                                                    ? Icons.check_circle_rounded
+                                                    : Icons.schedule_rounded,
+                                                size: 13,
+                                                color: isLinked
+                                                    ? const Color(0xFF15803D)
+                                                    : const Color(0xFFB45309),
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Flexible(
+                                                child: Text(
+                                                  isLinked
+                                                      ? 'Linked to CareFlow account'
+                                                      : 'Will link automatically when they register',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: isLinked
+                                                        ? const Color(0xFF166534)
+                                                        : const Color(0xFF92400E),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
                                       ],
                                     ),
                                   ),

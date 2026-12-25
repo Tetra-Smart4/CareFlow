@@ -4,19 +4,23 @@ import 'dart:convert';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
+import 'package:url_launcher/url_launcher.dart';
 
 import '../core/config/supabase_config.dart';
 import '../core/navigation/navigator_key.dart';
+import '../core/utils/phone_utils.dart';
 import '../models/careflow_notification.dart';
 import '../models/medication_reminder.dart';
 import '../repositories/medication_reminder_repository.dart';
 import '../repositories/notification_repository.dart';
 import '../repositories/notifications_repository.dart';
+import '../widgets/medication/caretaker_missed_dose_alert_card.dart';
 import 'push_notification_service.dart';
 
 /// Top-level background handler for FCM messages received when the app is
@@ -32,7 +36,17 @@ Future<void> careflowFirebaseBackgroundHandler(RemoteMessage message) async {
   } catch (_) {}
 
   final action = (message.data['action'] ?? '').toString().trim();
-  if (action == 'sync_reminders') {
+  final actionType = (message.data['action_type'] ?? '').toString().trim();
+  if (actionType == NotificationService.actionTypeMissedDoseCall) {
+    try {
+      await NotificationService.instance.ensureBackgroundIsolateReady();
+      await NotificationService.instance.showMissedDoseCallNotification(
+        Map<String, dynamic>.from(message.data),
+      );
+    } catch (e) {
+      debugPrint('Background missed_dose_call banner skipped: $e');
+    }
+  } else if (action == 'sync_reminders') {
     try {
       // Ensure timezone & local notification plugin are ready in this background isolate
       await NotificationService.instance.ensureBackgroundIsolateReady();
@@ -96,12 +110,16 @@ class NotificationService {
       'Doctor availability, OPD delays, and follow-up visit reminders.';
 
   static const String actionMarkTakenId = 'mark_taken';
+  static const String actionCallPatientId = 'call_patient';
+  static const String actionTypeMissedDoseCall = 'missed_dose_call';
   static const String medicineTrackerRoute = '/patient/medications/reminder';
 
   static const String _prefsScheduledIdsKey = 'careflow_scheduled_alarm_ids_v1';
   static const String _prefsAlarmIdMapKey = 'careflow_alarm_id_map_v1';
   static const String _prefsCachedRemindersKey = 'careflow_cached_reminders_v1';
   static const String _prefsPendingTakenKey = 'careflow_pending_taken_sync_v1';
+  static const String _prefsPendingCallAlertKey =
+      'careflow_pending_missed_dose_call_v1';
   static const String _prefsPermissionPromptKey =
       'careflow_notif_permission_prompt_done_v1';
   static const String _prefsPermissionSnoozeKey =
@@ -141,6 +159,7 @@ class NotificationService {
   StreamSubscription<int>? _unreadSub;
   String? _pendingNavigationRoute;
   Object? _pendingNavigationArgs;
+  Map<String, dynamic>? _pendingCallAlertData;
 
   bool get isFirebaseReady => _firebaseReady;
   bool get isPermissionGranted => _permissionGranted;
@@ -182,6 +201,21 @@ class NotificationService {
         onDidReceiveBackgroundNotificationResponse:
             careflowNotificationBackgroundActionHandler,
       );
+      final androidImpl = _localPlugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      if (androidImpl != null) {
+        await androidImpl.createNotificationChannel(
+          const AndroidNotificationChannel(
+            channelId,
+            channelName,
+            description: channelDescription,
+            importance: Importance.max,
+            playSound: true,
+            enableVibration: true,
+            showBadge: true,
+          ),
+        );
+      }
       _localPluginReady = true;
     } catch (e) {
       debugPrint('Background local plugin init warning: $e');
@@ -273,6 +307,8 @@ class NotificationService {
         if (resp != null) {
           if (resp.actionId == actionMarkTakenId) {
             await _handleMarkTakenPayload(resp.payload);
+          } else if (resp.actionId == actionCallPatientId) {
+            await _handleCallPatientPayload(resp.payload, launchDialerNow: true);
           } else {
             await _routeFromPayloadString(resp.payload);
           }
@@ -356,16 +392,126 @@ class NotificationService {
     );
   }
 
-  /// Runs any pending navigation triggered while the navigator was mounting.
+  /// Runs any pending navigation or missed-dose alert sheet triggered while
+  /// the navigator was mounting.
   void flushPendingNavigation() {
-    final route = _pendingNavigationRoute;
-    if (route == null) return;
     final nav = careFlowNavigatorKey.currentState;
-    if (nav != null) {
+    final ctx = careFlowNavigatorKey.currentContext;
+    if (nav == null) return;
+
+    final pendingCall = _pendingCallAlertData;
+    if (pendingCall != null && ctx != null) {
+      _pendingCallAlertData = null;
+      _presentMissedDoseAlertSheet(ctx, pendingCall);
+    }
+
+    final route = _pendingNavigationRoute;
+    if (route != null) {
       final args = _pendingNavigationArgs;
       _pendingNavigationRoute = null;
       _pendingNavigationArgs = null;
       nav.pushNamed(route, arguments: args);
+    }
+
+    unawaited(_checkAndPresentStoredCallAlert());
+  }
+
+  Future<void> _checkAndPresentStoredCallAlert() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsPendingCallAlertKey);
+      if (raw == null || raw.isEmpty) return;
+      await prefs.remove(_prefsPendingCallAlertKey);
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final data = Map<String, dynamic>.from(decoded);
+        final ctx = careFlowNavigatorKey.currentContext;
+        if (ctx != null && ctx.mounted) {
+          _presentMissedDoseAlertSheet(ctx, data);
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _presentMissedDoseAlertSheet(
+    BuildContext context,
+    Map<String, dynamic> data,
+  ) {
+    final patientName =
+        (data['patient_name'] ?? data['patient_first_name'] ?? 'Family member')
+            .toString();
+    final patientPhone = (data['patient_phone'] ?? '').toString();
+    final schedLabel = (data['scheduled_time'] ?? '').toString();
+    final relMessage = (data['relationship_message'] ??
+            data['body'] ??
+            PhoneUtils.formatMissedDoseRelationshipCopy(
+              patientName: patientName,
+              scheduledTimeLabel: schedLabel,
+            ))
+        .toString();
+
+    showCaretakerMissedDoseAlertSheet(
+      context,
+      patientName: patientName,
+      patientPhone: patientPhone,
+      scheduledTimeLabel: schedLabel,
+      relationshipMessage: relMessage,
+    );
+  }
+
+  /// Launches the Android/iOS pre-filled phone dialer (`ACTION_DIAL`).
+  static Future<bool> launchPhoneDialer(String phone) async {
+    final cleaned = PhoneUtils.sanitizeForDialer(phone);
+    if (cleaned.isEmpty) return false;
+    final uri = Uri(scheme: 'tel', path: cleaned);
+    try {
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Renders a high-priority caretaker missed-dose notification with an
+  /// interactive **`Call Now`** Android action button (works in foreground,
+  /// background, and killed state via data-only FCM).
+  Future<void> showMissedDoseCallNotification(
+    Map<String, dynamic> data,
+  ) async {
+    if (!_isMobilePlatform) return;
+    await ensureBackgroundIsolateReady();
+
+    final title = (data['title'] ?? 'CareFlow Alert — Missed Dose').toString();
+    final body = (data['body'] ??
+            data['relationship_message'] ??
+            PhoneUtils.formatMissedDoseRelationshipCopy(
+              patientName: (data['patient_name'] ?? 'Family member').toString(),
+              scheduledTimeLabel: (data['scheduled_time'] ?? '').toString(),
+            ))
+        .toString();
+    final notifIdStr =
+        (data['notification_id'] ?? data['log_id'] ?? '').toString();
+    final rawHash =
+        (notifIdStr.isNotEmpty ? notifIdStr : DateTime.now().millisecondsSinceEpoch.toString())
+                .hashCode &
+            0x7FFFFFFF;
+    final localId = rawHash == 0 ? 777 : rawHash;
+
+    try {
+      await _localPlugin.show(
+        id: localId,
+        title: title,
+        body: body,
+        notificationDetails: _buildDetailsForChannel(
+          targetChannelId: channelId,
+          withCallAction: true,
+        ),
+        payload: jsonEncode({
+          ...data,
+          'action_type': actionTypeMissedDoseCall,
+        }),
+      );
+    } catch (e) {
+      debugPrint('showMissedDoseCallNotification error: $e');
     }
   }
 
@@ -997,6 +1143,7 @@ class NotificationService {
   NotificationDetails _buildDetailsForChannel({
     required String targetChannelId,
     bool withMarkTakenAction = false,
+    bool withCallAction = false,
   }) {
     String name = channelName;
     String desc = channelDescription;
@@ -1048,16 +1195,25 @@ class NotificationService {
       category: targetChannelId == channelId
           ? AndroidNotificationCategory.reminder
           : AndroidNotificationCategory.status,
-      actions: withMarkTakenAction
+      actions: withCallAction
           ? const <AndroidNotificationAction>[
               AndroidNotificationAction(
-                actionMarkTakenId,
-                'Mark Taken',
-                showsUserInterface: false,
-                cancelNotification: true,
+                actionCallPatientId,
+                'Call Now',
+                showsUserInterface: true,
+                cancelNotification: false,
               ),
             ]
-          : const <AndroidNotificationAction>[],
+          : (withMarkTakenAction
+              ? const <AndroidNotificationAction>[
+                  AndroidNotificationAction(
+                    actionMarkTakenId,
+                    'Mark Taken',
+                    showsUserInterface: false,
+                    cancelNotification: true,
+                  ),
+                ]
+              : const <AndroidNotificationAction>[]),
     );
 
     return NotificationDetails(
@@ -1073,14 +1229,42 @@ class NotificationService {
   Future<void> _handleForegroundFcmMessage(RemoteMessage message) async {
     final data = Map<String, dynamic>.from(message.data);
     final silentAction = (data['action'] ?? '').toString().trim();
+    final actionType = (data['action_type'] ?? '').toString().trim();
 
     if (silentAction == 'sync_reminders') {
-      final uid = Supabase.instance.client.auth.currentUser?.id;
-      if (uid != null && uid.isNotEmpty) {
-        unawaited(syncAndRescheduleReminders(uid));
-      }
+      try {
+        final uid = Supabase.instance.client.auth.currentUser?.id;
+        if (uid != null && uid.isNotEmpty) {
+          unawaited(syncAndRescheduleReminders(uid));
+        }
+      } catch (_) {}
     } else if (silentAction == 'refresh_queue') {
       _queueRefreshController.add(data);
+    }
+
+    if (actionType == actionTypeMissedDoseCall) {
+      final title =
+          (message.notification?.title ?? data['title'] ?? 'CareFlow Alert')
+              .toString();
+      final body = (message.notification?.body ??
+              data['body'] ??
+              data['relationship_message'] ??
+              '')
+          .toString();
+      PushNotificationService().showLocal(
+        title: title,
+        body: body,
+        type: 'medicine_emergency',
+        doseId: data['log_id']?.toString(),
+        payload: data,
+      );
+      unawaited(refreshUnreadCount());
+      await showMissedDoseCallNotification({
+        ...data,
+        'title': title,
+        'body': body,
+      });
+      return;
     }
 
     // Data-only silent messages don't pop up a duplicate banner
@@ -1138,6 +1322,10 @@ class NotificationService {
       await _handleMarkTakenPayload(response.payload);
       return;
     }
+    if (response.actionId == actionCallPatientId) {
+      await _handleCallPatientPayload(response.payload, launchDialerNow: true);
+      return;
+    }
     await _routeFromPayloadString(response.payload);
   }
 
@@ -1183,6 +1371,19 @@ class NotificationService {
 
     final targetId = (data['target_id'] ?? '').toString().trim();
     final depId = (data['dependent_patient_id'] ?? '').toString().trim();
+    final actionType = (data['action_type'] ?? '').toString().trim();
+
+    if (actionType == actionTypeMissedDoseCall) {
+      final ctx = careFlowNavigatorKey.currentContext;
+      if (ctx != null && ctx.mounted) {
+        _presentMissedDoseAlertSheet(ctx, data);
+      } else {
+        _pendingCallAlertData = Map<String, dynamic>.from(data);
+        _queueOrNavigate(resolvedRoute);
+      }
+      return;
+    }
+
     final args = <String, dynamic>{
       if (targetId.isNotEmpty) 'target_id': targetId,
       if (depId.isNotEmpty) 'dependent_patient_id': depId,
@@ -1198,8 +1399,47 @@ class NotificationService {
   static Future<void> handleActionResponseStatic(
     NotificationResponse response,
   ) async {
-    if (response.actionId != actionMarkTakenId) return;
-    await _handleMarkTakenPayload(response.payload);
+    if (response.actionId == actionMarkTakenId) {
+      await _handleMarkTakenPayload(response.payload);
+      return;
+    }
+    if (response.actionId == actionCallPatientId) {
+      await _handleCallPatientPayload(response.payload, launchDialerNow: true);
+      return;
+    }
+  }
+
+  static Future<void> _handleCallPatientPayload(
+    String? rawPayload, {
+    required bool launchDialerNow,
+  }) async {
+    if (rawPayload == null || rawPayload.isEmpty) return;
+    Map<String, dynamic> data;
+    try {
+      final decoded = jsonDecode(rawPayload);
+      if (decoded is! Map) return;
+      data = Map<String, dynamic>.from(decoded);
+    } catch (_) {
+      return;
+    }
+
+    final patientPhone = (data['patient_phone'] ?? '').toString();
+    if (launchDialerNow && patientPhone.trim().isNotEmpty) {
+      await launchPhoneDialer(patientPhone);
+    }
+
+    // Also persist so the Caretaker Missed-Dose Alert sheet shows immediately
+    // when CareFlow finishes launching (or directly if already foregrounded).
+    final ctx = careFlowNavigatorKey.currentContext;
+    if (ctx != null && ctx.mounted) {
+      instance._presentMissedDoseAlertSheet(ctx, data);
+    } else {
+      instance._pendingCallAlertData = data;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_prefsPendingCallAlertKey, jsonEncode(data));
+      } catch (_) {}
+    }
   }
 
   static Future<void> _handleMarkTakenPayload(String? rawPayload) async {

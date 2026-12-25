@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/phone_utils.dart';
 import '../../../data/local/careflow_local_db.dart';
 import '../../../models/medication_reminder.dart';
 import '../../../repositories/emergency_repository.dart';
@@ -14,6 +15,7 @@ import '../../../services/medication_reminder_service.dart';
 import '../../../services/notification_service.dart';
 import '../../../services/offline_sync_service.dart';
 import '../../../widgets/medication/notification_permission_card.dart';
+import '../../../widgets/medication/simple_medication_pickers.dart';
 
 class MedicationReminderScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
@@ -2105,9 +2107,12 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
   late DateTime _startDate;
   DateTime? _endDate;
   late List<String> _reminderTimes;
+  late double _doseQuantity;
+  late String _doseUnit;
+  double _doseStep = 0.5;
+  late int _durationDays;
   bool _saving = false;
 
-  static const _mealOptions = ['After food', 'Before food', 'Empty stomach'];
   static const _presetTimes = [
     (label: 'Morning', hhmm: '09:00'),
     (label: 'Afternoon', hhmm: '14:00'),
@@ -2120,15 +2125,22 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
     final existing = widget.existingReminder;
     final now = DateTime.now();
     _medCtrl = TextEditingController(text: existing?.medicineName ?? '');
-    _dosageCtrl = TextEditingController(text: existing?.dosage ?? '1 tablet');
+    final initialDosage = existing?.dosage ?? '1 tablet';
+    _dosageCtrl = TextEditingController(text: initialDosage);
+    final parsedDose = SimpleDoseQuantityStepper.parseDoseText(initialDosage);
+    _doseQuantity = parsedDose.quantity;
+    _doseUnit = parsedDose.unit;
     _mealInstruction = existing?.mealInstruction ?? 'After food';
     _startDate =
         existing?.startDate ?? DateTime(now.year, now.month, now.day);
     _endDate = existing?.endDate ?? _startDate.add(const Duration(days: 4));
     final initialDays = _endDate != null
-        ? (_endDate!.difference(_startDate).inDays + 1).clamp(1, 365)
+        ? (_endDate!.difference(_startDate).inDays + 1).clamp(1, 180)
         : 5;
-    _durationCtrl = TextEditingController(text: '$initialDays Days');
+    _durationDays = initialDays;
+    _durationCtrl = TextEditingController(
+      text: initialDays == 1 ? '1 Day' : '$initialDays Days',
+    );
     _reminderTimes = existing != null && existing.reminderTimes.isNotEmpty
         ? List<String>.from(existing.reminderTimes)
         : <String>['09:30', '19:30'];
@@ -2165,21 +2177,20 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
         _endDate = picked;
       }
       if (_endDate != null) {
-        final days = (_endDate!.difference(_startDate).inDays + 1).clamp(1, 365);
-        _durationCtrl.text = '$days Days';
+        final days = (_endDate!.difference(_startDate).inDays + 1).clamp(1, 180);
+        _durationDays = days;
+        _durationCtrl.text = days == 1 ? '1 Day' : '$days Days';
       }
     });
   }
 
   Future<void> _pickCustomTime() async {
-    final now = DateTime.now().add(const Duration(minutes: 1));
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: TimeOfDay(hour: now.hour, minute: now.minute),
+    final initial = _reminderTimes.isNotEmpty ? _reminderTimes.last : '09:30';
+    final hhmm = await showSimpleAmPmTimeWheelSheet(
+      context,
+      initialHhmm: initial,
     );
-    if (picked == null) return;
-    final hhmm =
-        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+    if (hhmm == null) return;
     setState(() {
       if (!_reminderTimes.contains(hhmm)) {
         _reminderTimes = [..._reminderTimes, hhmm]..sort();
@@ -2263,12 +2274,15 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
           initialName: widget.initialContactName,
           initialPhone: widget.initialContactPhone,
         )) {
+          final normalizedContactPhone =
+              PhoneUtils.normalizePhoneIn(contactPhone) ?? contactPhone;
           try {
             await client.from('emergency_contacts').insert({
               'patient_id': user.id,
               'name': contactName,
               'relationship': 'Caretaker',
-              'phone': contactPhone,
+              'phone': normalizedContactPhone,
+              'phone_normalized': normalizedContactPhone,
               'notify_on_missed_dose': true,
             });
           } catch (_) {}
@@ -2398,6 +2412,39 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
                 border: OutlineInputBorder(),
               ),
             ),
+            const SizedBox(height: 12),
+            SimpleDoseQuantityStepper(
+              quantity: _doseQuantity,
+              unit: _doseUnit,
+              step: _doseStep,
+              onStepChanged: (s) => setState(() => _doseStep = s),
+              onQuantityChanged: (q) => setState(() {
+                _doseQuantity = q;
+                _dosageCtrl.text =
+                    SimpleDoseQuantityStepper.formatDoseSummary(q, _doseUnit);
+              }),
+              onUnitChanged: (u) => setState(() {
+                _doseUnit = u;
+                _dosageCtrl.text = SimpleDoseQuantityStepper.formatDoseSummary(
+                  _doseQuantity,
+                  u,
+                );
+              }),
+            ),
+            const SizedBox(height: 10),
+            SimpleDaysStepperWheel(
+              days: _durationDays,
+              startDate: _startDate,
+              onChanged: (d) => setState(() {
+                _durationDays = d;
+                _durationCtrl.text = d == 1 ? '1 Day' : '$d Days';
+                _endDate = DateTime(
+                  _startDate.year,
+                  _startDate.month,
+                  _startDate.day,
+                ).add(Duration(days: d - 1));
+              }),
+            ),
             const SizedBox(height: 10),
             Row(
               children: [
@@ -2405,10 +2452,18 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
                   child: TextField(
                     key: const Key('patient_add_med_dosage_field'),
                     controller: _dosageCtrl,
+                    onChanged: (v) {
+                      final parsed = SimpleDoseQuantityStepper.parseDoseText(v);
+                      setState(() {
+                        _doseQuantity = parsed.quantity;
+                        _doseUnit = parsed.unit;
+                      });
+                    },
                     decoration: const InputDecoration(
                       labelText: 'Dosage',
                       hintText: '1 tablet / 5 ml',
                       border: OutlineInputBorder(),
+                      isDense: true,
                     ),
                   ),
                 ),
@@ -2417,36 +2472,39 @@ class _AddReminderBottomSheetState extends State<_AddReminderBottomSheet> {
                   child: TextField(
                     key: const Key('patient_add_med_duration_field'),
                     controller: _durationCtrl,
+                    onChanged: (v) {
+                      final days = MedicationReminderScreen.parseDurationDays(v);
+                      if (days != null && days >= 1 && days <= 180) {
+                        setState(() {
+                          _durationDays = days;
+                          _endDate = DateTime(
+                            _startDate.year,
+                            _startDate.month,
+                            _startDate.day,
+                          ).add(Duration(days: days - 1));
+                        });
+                      }
+                    },
                     decoration: const InputDecoration(
                       labelText: 'Duration',
                       hintText: '5 Days',
                       border: OutlineInputBorder(),
+                      isDense: true,
                     ),
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 12),
-            const Text(
-              'Meal Timing',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: _mealOptions.map((meal) {
-                return ChoiceChip(
-                  label: Text(meal),
-                  selected: _mealInstruction.toLowerCase() == meal.toLowerCase(),
-                  onSelected: (_) => setState(() => _mealInstruction = meal),
-                );
-              }).toList(),
+            SimpleFoodTimingPills(
+              value: _mealInstruction,
+              onChanged: (meal) => setState(() => _mealInstruction = meal),
+              keyPrefix: 'patient_food_timing_',
             ),
             const SizedBox(height: 12),
             const Text(
               'Daily Reminder Times',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 6),
             Wrap(

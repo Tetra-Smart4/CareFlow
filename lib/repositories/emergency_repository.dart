@@ -42,23 +42,36 @@ class EmergencyRepository {
           .single();
       return Map<String, dynamic>.from(res);
     } catch (_) {
-      // Handle remote schema where notify_on_missed_dose may not yet be migrated on emergency_contacts
-      final stripped = Map<String, dynamic>.from(values)
-        ..remove('notify_on_missed_dose');
+      // Handle remote schema where newer columns may not yet be migrated on emergency_contacts
+      final strippedNew = Map<String, dynamic>.from(values)
+        ..remove('phone_normalized')
+        ..remove('linked_caretaker_user_id')
+        ..remove('patient_relation_label');
       try {
         final res = await client
             .from('emergency_contacts')
-            .insert(stripped)
+            .insert(strippedNew)
             .select()
             .single();
         return Map<String, dynamic>.from(res);
       } catch (_) {
-        final res = await client
-            .from('careflow_emergency_contacts')
-            .insert(values)
-            .select()
-            .single();
-        return Map<String, dynamic>.from(res);
+        final stripped = Map<String, dynamic>.from(strippedNew)
+          ..remove('notify_on_missed_dose');
+        try {
+          final res = await client
+              .from('emergency_contacts')
+              .insert(stripped)
+              .select()
+              .single();
+          return Map<String, dynamic>.from(res);
+        } catch (_) {
+          final res = await client
+              .from('careflow_emergency_contacts')
+              .insert(strippedNew)
+              .select()
+              .single();
+          return Map<String, dynamic>.from(res);
+        }
       }
     }
   }
@@ -69,7 +82,10 @@ class EmergencyRepository {
     } catch (_) {
       final stripped = Map<String, dynamic>.from(updates)
         ..remove('notify_on_missed_dose')
-        ..remove('caretaker_email');
+        ..remove('caretaker_email')
+        ..remove('phone_normalized')
+        ..remove('linked_caretaker_user_id')
+        ..remove('patient_relation_label');
       if (stripped.isNotEmpty) {
         try {
           await client.from('emergency_contacts').update(stripped).eq('id', id);
