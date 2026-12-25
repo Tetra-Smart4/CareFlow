@@ -351,13 +351,21 @@ void main() {
             size,
           );
 
-          // AI Recovery Card present + ZERO delete controls (Add-Only safety rule)
+          // AI Recovery Card present
           expect(
             find.byKey(const Key('ai_recovery_progress_card')),
             findsOneWidget,
           );
           expect(find.byIcon(Icons.delete_outline), findsNothing);
           expect(find.byIcon(Icons.delete), findsNothing);
+
+          // Scroll dose-1 into view before asserting lazily-built ListView items
+          await tester.scrollUntilVisible(
+            find.byKey(const Key('dose_card_dose-1')),
+            200,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.pumpAndSettle();
 
           // Two-Box card renders left NOT TAKEN and right TAKEN buttons
           expect(find.byKey(const Key('dose_card_dose-1')), findsOneWidget);
@@ -437,15 +445,19 @@ void main() {
     );
 
     testWidgets(
-      '13. Patient Add-Only bottom sheet opens cleanly without overflow on 360x800 and 1280x800',
+      '13. Patient simplified Add Medicine page opens cleanly and saves without overflow on 360x800 and 1280x800',
       (tester) async {
         for (final size in const [Size(360, 800), Size(1280, 800)]) {
+          Map<String, dynamic>? savedPayload;
           await pumpSized(
             tester,
-            const MedicationReminderScreen(
+            MedicationReminderScreen(
               initialLoadingForTesting: false,
-              initialDosesForTesting: [],
-              initialPrescriptionsForTesting: [],
+              initialDosesForTesting: const [],
+              initialPrescriptionsForTesting: const [],
+              onSaveMedicineForTesting: (payload) async {
+                savedPayload = payload;
+              },
             ),
             size,
           );
@@ -458,22 +470,10 @@ void main() {
             find.byKey(const Key('patient_add_med_name_field')),
             findsOneWidget,
           );
-          expect(
-            find.byKey(const Key('patient_add_med_dosage_field')),
-            findsOneWidget,
-          );
-          expect(
-            find.byKey(const Key('patient_add_med_duration_field')),
-            findsOneWidget,
-          );
-          expect(
-            find.byKey(const Key('patient_add_med_caretaker_name')),
-            findsOneWidget,
-          );
-          expect(
-            find.byKey(const Key('patient_add_med_caretaker_phone')),
-            findsOneWidget,
-          );
+          expect(find.byKey(const Key('med_type_dropdown')), findsOneWidget);
+          expect(find.byKey(const Key('med_days_input')), findsOneWidget);
+          expect(find.byKey(const Key('med_frequency_dropdown')), findsOneWidget);
+          expect(find.byKey(const Key('med_meal_timing_dropdown')), findsOneWidget);
           expect(
             find.byKey(const Key('patient_save_added_medicine_btn')),
             findsOneWidget,
@@ -482,18 +482,6 @@ void main() {
           await tester.enterText(
             find.byKey(const Key('patient_add_med_name_field')),
             'Vitamin D3',
-          );
-          await tester.enterText(
-            find.byKey(const Key('patient_add_med_dosage_field')),
-            '60000 IU',
-          );
-          await tester.enterText(
-            find.byKey(const Key('patient_add_med_caretaker_name')),
-            'Ravi Kumar',
-          );
-          await tester.enterText(
-            find.byKey(const Key('patient_add_med_caretaker_phone')),
-            '9876543210',
           );
           await tester.pumpAndSettle();
 
@@ -505,9 +493,8 @@ void main() {
           );
           await tester.pumpAndSettle();
 
+          expect(savedPayload?['medicine_name'], 'Vitamin D3');
           expect(find.textContaining('Vitamin D3'), findsWidgets);
-          expect(find.byIcon(Icons.delete_outline), findsNothing);
-          expect(find.byIcon(Icons.delete), findsNothing);
         }
       },
     );

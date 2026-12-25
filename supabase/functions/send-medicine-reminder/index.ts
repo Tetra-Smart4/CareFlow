@@ -157,6 +157,38 @@ Deno.serve(async (req: Request) => {
     const errors: string[] = [];
 
     for (const dose of doses) {
+      // Defense-in-depth: re-verify parent reminder is still active, not paused,
+      // not removed/deleted, and not a pre-resume historical dose.
+      let { data: remState, error: remErr } = await supabase
+        .from("medication_reminders")
+        .select("is_active, removed_at, deleted_at, resumed_at")
+        .eq("id", dose.reminder_id)
+        .maybeSingle();
+
+      if (remErr && String(remErr.message || "").toLowerCase().includes("column")) {
+        const fb = await supabase
+          .from("medication_reminders")
+          .select("is_active, removed_at")
+          .eq("id", dose.reminder_id)
+          .maybeSingle();
+        remState = fb.data as typeof remState;
+        remErr = fb.error;
+      }
+
+      if (remErr || !remState || remState.is_active !== true) {
+        continue;
+      }
+      if (remState.removed_at || remState.deleted_at) {
+        continue;
+      }
+      if (
+        remState.resumed_at &&
+        new Date(dose.scheduled_at).getTime() <
+          new Date(String(remState.resumed_at)).getTime()
+      ) {
+        continue;
+      }
+
       const nowIso = new Date().toISOString();
       const { data: claimed, error: claimErr } = await supabase
         .from("medication_dose_logs")

@@ -6,12 +6,46 @@ import '../models/medication_reminder.dart';
 class MedicationReminderRepository {
   SupabaseClient get _client => Supabase.instance.client;
 
-  /// Lists reminders for [patientId] from `public.medication_reminders`.
+  static const Set<String> _optionalColumns = {
+    'medicine_type',
+    'frequency',
+    'caretaker_contact_id',
+    'paused_at',
+    'resumed_at',
+    'removed_at',
+    'deleted_at',
+  };
+
+  static bool _isMissingColumnError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('pgrst204') ||
+        msg.contains('42703') ||
+        (msg.contains('column') && msg.contains('does not exist'));
+  }
+
+  static bool _isMissingFunctionError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('pgrst202') ||
+        msg.contains('42883') ||
+        (msg.contains('function') && msg.contains('does not exist')) ||
+        msg.contains('could not find the function');
+  }
+
+  static Map<String, dynamic> _stripOptionalColumns(Map<String, dynamic> data) {
+    final copy = Map<String, dynamic>.from(data);
+    for (final col in _optionalColumns) {
+      copy.remove(col);
+    }
+    return copy;
+  }
+
+  /// Lists live (non-deleted) reminders for [patientId] from `public.medication_reminders`.
   /// Resolves prescriber names cleanly for `source = 'doctor'` entries when
   /// `doctor_name` is missing.
   Future<List<MedicationReminder>> listReminders({
     required String patientId,
     bool activeOnly = false,
+    bool throwOnError = false,
   }) async {
     try {
       var query = _client
@@ -22,7 +56,9 @@ class MedicationReminderRepository {
         query = query.eq('is_active', true);
       }
       final rows = await query.order('created_at', ascending: false);
-      final rawList = List<Map<String, dynamic>>.from(rows);
+      final rawList = List<Map<String, dynamic>>.from(rows)
+          .where((r) => r['deleted_at'] == null)
+          .toList();
       if (rawList.isEmpty) return [];
 
       // Resolve doctor names when doctor_name column wasn't populated
@@ -64,7 +100,24 @@ class MedicationReminderRepository {
       }).toList();
     } catch (e) {
       debugPrint('Error listing medication_reminders: $e');
+      if (throwOnError) rethrow;
       return [];
+    }
+  }
+
+  /// Upserts a reminder map cleanly (used by offline outbox drain), falling back
+  /// only if optional new columns are not yet present in the remote schema.
+  Future<void> upsertReminderPayload(Map<String, dynamic> payload) async {
+    try {
+      await _client.from('medication_reminders').upsert(payload);
+    } catch (e) {
+      if (_isMissingColumnError(e)) {
+        await _client
+            .from('medication_reminders')
+            .upsert(_stripOptionalColumns(payload));
+        return;
+      }
+      rethrow;
     }
   }
 
@@ -75,13 +128,16 @@ class MedicationReminderRepository {
     required String addedByUserId,
     required String source, // 'doctor' | 'patient'
     required String medicineName,
+    String? medicineType,
     String dosage = '1 tablet',
+    String? frequency,
     String mealInstruction = 'After food',
     required List<String> reminderTimes,
     DateTime? startDate,
     DateTime? endDate,
     int graceMinutes = 30,
     bool isActive = true,
+    String? caretakerContactId,
     String? prescriptionId,
     String? doctorName,
     String timezone = 'Asia/Kolkata',
@@ -114,13 +170,18 @@ class MedicationReminderRepository {
             .eq('patient_id', patientId)
             .eq('prescription_id', prescriptionId);
         for (final row in List<Map<String, dynamic>>.from(existingRows)) {
+          if (row['deleted_at'] != null) continue;
           final existingName =
               (row['medicine_name'] ?? '').toString().trim().toLowerCase();
           if (existingName == cleanMedName.toLowerCase()) {
             final existingId = row['id']?.toString() ?? '';
             if (existingId.isNotEmpty) {
               final updated = await updateReminder(existingId, {
+                if (medicineType != null && medicineType.trim().isNotEmpty)
+                  'medicine_type': medicineType.trim().toLowerCase(),
                 'dosage': dosage.trim().isEmpty ? '1 tablet' : dosage.trim(),
+                if (frequency != null && frequency.trim().isNotEmpty)
+                  'frequency': frequency.trim(),
                 'meal_instruction': mealInstruction.trim().isEmpty
                     ? 'After food'
                     : mealInstruction.trim(),
@@ -133,6 +194,9 @@ class MedicationReminderRepository {
                     : null,
                 'grace_minutes': graceMinutes,
                 'is_active': isActive,
+                if (caretakerContactId != null &&
+                    caretakerContactId.trim().isNotEmpty)
+                  'caretaker_contact_id': caretakerContactId.trim(),
                 if (doctorName != null && doctorName.trim().isNotEmpty)
                   'doctor_name': doctorName.trim(),
                 'timezone': timezone,
@@ -153,7 +217,11 @@ class MedicationReminderRepository {
       if (doctorName != null && doctorName.trim().isNotEmpty)
         'doctor_name': doctorName.trim(),
       'medicine_name': cleanMedName,
+      if (medicineType != null && medicineType.trim().isNotEmpty)
+        'medicine_type': medicineType.trim().toLowerCase(),
       'dosage': dosage.trim().isEmpty ? '1 tablet' : dosage.trim(),
+      if (frequency != null && frequency.trim().isNotEmpty)
+        'frequency': frequency.trim(),
       'meal_instruction': mealInstruction.trim().isEmpty
           ? 'After food'
           : mealInstruction.trim(),
@@ -165,24 +233,40 @@ class MedicationReminderRepository {
         ),
       'grace_minutes': graceMinutes,
       'is_active': isActive,
+      if (caretakerContactId != null && caretakerContactId.trim().isNotEmpty)
+        'caretaker_contact_id': caretakerContactId.trim(),
       'timezone': timezone,
     };
 
-    final inserted = await _client
-        .from('medication_reminders')
-        .insert(payload)
-        .select()
-        .single();
+    Map<String, dynamic> inserted;
+    try {
+      final res = await _client
+          .from('medication_reminders')
+          .insert(payload)
+          .select()
+          .single();
+      inserted = Map<String, dynamic>.from(res);
+    } catch (e) {
+      if (_isMissingColumnError(e)) {
+        final res = await _client
+            .from('medication_reminders')
+            .insert(_stripOptionalColumns(payload))
+            .select()
+            .single();
+        inserted = Map<String, dynamic>.from(res);
+      } else {
+        rethrow;
+      }
+    }
 
-    final reminder =
-        MedicationReminder.fromJson(Map<String, dynamic>.from(inserted));
-
+    final reminder = MedicationReminder.fromJson(inserted);
     await generateDoseLogs(reminderId: reminder.id, daysAhead: 1);
     return reminder;
   }
 
   /// Updates an existing reminder, supersedes stale pending dose logs when
   /// times/end_date/is_active change, and regenerates upcoming pending logs.
+  /// Throws if RLS blocks the update or 0 rows matched.
   Future<MedicationReminder?> updateReminder(
     String reminderId,
     Map<String, dynamic> updates,
@@ -192,20 +276,47 @@ class MedicationReminderRepository {
         updates.containsKey('start_date') ||
         updates.containsKey('is_active');
 
-    final row = await _client
-        .from('medication_reminders')
-        .update(updates)
-        .eq('id', reminderId)
-        .select()
-        .maybeSingle();
-    if (row == null) return null;
-    final reminder = MedicationReminder.fromJson(Map<String, dynamic>.from(row));
+    Map<String, dynamic>? row;
+    try {
+      final res = await _client
+          .from('medication_reminders')
+          .update(updates)
+          .eq('id', reminderId)
+          .select()
+          .maybeSingle();
+      row = res != null ? Map<String, dynamic>.from(res) : null;
+    } catch (e) {
+      if (_isMissingColumnError(e)) {
+        final stripped = _stripOptionalColumns(updates);
+        if (stripped.isEmpty) rethrow;
+        final res = await _client
+            .from('medication_reminders')
+            .update(stripped)
+            .eq('id', reminderId)
+            .select()
+            .maybeSingle();
+        row = res != null ? Map<String, dynamic>.from(res) : null;
+      } else {
+        rethrow;
+      }
+    }
+
+    if (row == null) {
+      throw StateError(
+        'Could not update medicine reminder. Please check your permissions or refresh and try again.',
+      );
+    }
+    final reminder = MedicationReminder.fromJson(row);
 
     if (scheduleChanged) {
       await supersedePendingLogs(reminder.id);
     }
-    if (reminder.isActive) {
-      await generateDoseLogs(reminderId: reminder.id, daysAhead: 1);
+    if (reminder.isActive && !reminder.isDeleted) {
+      await generateDoseLogs(
+        reminderId: reminder.id,
+        daysAhead: 1,
+        skipPast: updates['is_active'] == true,
+      );
     }
     return reminder;
   }
@@ -247,34 +358,193 @@ class MedicationReminderRepository {
   }
 
   /// Pauses or resumes a reminder without deleting dose history.
+  /// Calls `careflow_set_medicine_reminder_active` RPC when available and
+  /// verifies a row was actually updated in fallback mode so RLS rejections
+  /// never silently revert.
   Future<void> setReminderActive(String reminderId, bool isActive) async {
-    await _client
-        .from('medication_reminders')
-        .update({'is_active': isActive})
-        .eq('id', reminderId);
+    if (reminderId.trim().isEmpty) {
+      throw ArgumentError('Reminder ID is required.');
+    }
+
+    try {
+      final res = await _client.rpc(
+        'careflow_set_medicine_reminder_active',
+        params: {
+          'p_reminder_id': reminderId,
+          'p_is_active': isActive,
+        },
+      );
+      if (res is Map && res['success'] == false) {
+        throw StateError(
+          (res['error'] ?? 'Could not update reminder status.').toString(),
+        );
+      }
+      return;
+    } catch (e) {
+      if (!_isMissingFunctionError(e)) {
+        rethrow;
+      }
+    }
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final fullUpdate = <String, dynamic>{
+      'is_active': isActive,
+      if (isActive) ...{
+        'paused_at': null,
+        'resumed_at': nowIso,
+        'removed_at': null,
+      } else ...{
+        'paused_at': nowIso,
+      },
+      'updated_at': nowIso,
+    };
+
+    Map<String, dynamic>? updated;
+    try {
+      final res = await _client
+          .from('medication_reminders')
+          .update(fullUpdate)
+          .eq('id', reminderId)
+          .select('id')
+          .maybeSingle();
+      updated = res != null ? Map<String, dynamic>.from(res) : null;
+    } catch (e) {
+      if (_isMissingColumnError(e)) {
+        final res = await _client
+            .from('medication_reminders')
+            .update({'is_active': isActive})
+            .eq('id', reminderId)
+            .select('id')
+            .maybeSingle();
+        updated = res != null ? Map<String, dynamic>.from(res) : null;
+      } else {
+        rethrow;
+      }
+    }
+
+    if (updated == null) {
+      throw StateError(
+        'Could not ${isActive ? 'resume' : 'pause'} this medicine. Permission was denied or the record no longer exists.',
+      );
+    }
+
     if (isActive) {
-      await generateDoseLogs(reminderId: reminderId, daysAhead: 1);
+      await generateDoseLogs(
+        reminderId: reminderId,
+        daysAhead: 1,
+        skipPast: true,
+      );
     } else {
       await supersedePendingLogs(reminderId);
     }
   }
 
-  /// Soft-removes/archives a reminder while preserving ALL historical `medication_dose_logs`.
-  Future<void> softRemoveReminder(String reminderId) async {
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-    try {
-      await _client
-          .from('medication_reminders')
-          .update({'is_active': false, 'removed_at': nowIso})
-          .eq('id', reminderId);
-    } catch (_) {
-      await _client
-          .from('medication_reminders')
-          .update({'is_active': false})
-          .eq('id', reminderId);
+  /// Soft-deletes a reminder cleanly via `careflow_delete_medicine_reminder`
+  /// RPC so FK-protected permanent taken/missed dose history is preserved
+  /// while pending doses, alerts, and reminders stop immediately.
+  Future<void> deleteReminder(
+    String reminderId, {
+    String? prescriptionId,
+  }) async {
+    if (reminderId.trim().isEmpty) {
+      throw ArgumentError('Reminder ID is required.');
     }
+
+    try {
+      final res = await _client.rpc(
+        'careflow_delete_medicine_reminder',
+        params: {'p_reminder_id': reminderId},
+      );
+      if (res is Map && res['success'] == false) {
+        throw StateError(
+          (res['error'] ?? 'Could not delete medicine.').toString(),
+        );
+      }
+      return;
+    } catch (e) {
+      if (!_isMissingFunctionError(e)) {
+        rethrow;
+      }
+    }
+
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    Map<String, dynamic>? updated;
+    try {
+      final res = await _client
+          .from('medication_reminders')
+          .update({
+            'is_active': false,
+            'removed_at': nowIso,
+            'deleted_at': nowIso,
+            'paused_at': null,
+            'updated_at': nowIso,
+          })
+          .eq('id', reminderId)
+          .select('id')
+          .maybeSingle();
+      updated = res != null ? Map<String, dynamic>.from(res) : null;
+    } catch (e) {
+      if (_isMissingColumnError(e)) {
+        try {
+          final res = await _client
+              .from('medication_reminders')
+              .update({
+                'is_active': false,
+                'removed_at': nowIso,
+              })
+              .eq('id', reminderId)
+              .select('id')
+              .maybeSingle();
+          updated = res != null ? Map<String, dynamic>.from(res) : null;
+        } catch (e2) {
+          if (_isMissingColumnError(e2)) {
+            final res = await _client
+                .from('medication_reminders')
+                .update({'is_active': false})
+                .eq('id', reminderId)
+                .select('id')
+                .maybeSingle();
+            updated = res != null ? Map<String, dynamic>.from(res) : null;
+          } else {
+            rethrow;
+          }
+        }
+      } else {
+        rethrow;
+      }
+    }
+
+    if (updated == null) {
+      throw StateError(
+        'Could not delete this medicine. Permission was denied or the record no longer exists.',
+      );
+    }
+
     await supersedePendingLogs(reminderId);
+
+    if (prescriptionId != null && prescriptionId.isNotEmpty) {
+      try {
+        await _client
+            .from('careflow_prescriptions')
+            .update({'status': 'discontinued'})
+            .eq('id', prescriptionId);
+      } catch (_) {}
+      try {
+        await _client
+            .from('careflow_scheduled_doses')
+            .update({'status': 'skipped'})
+            .eq('prescription_id', prescriptionId)
+            .inFilter('status', ['pending', 'scheduled']);
+      } catch (_) {}
+    }
   }
+
+  /// Backward-compatible wrapper calling [deleteReminder].
+  Future<void> softRemoveReminder(
+    String reminderId, {
+    String? prescriptionId,
+  }) =>
+      deleteReminder(reminderId, prescriptionId: prescriptionId);
 
   /// Fetches full day-by-day `medication_dose_logs` history for a single reminder/medicine.
   Future<List<Map<String, dynamic>>> listDoseLogsForMedicine({
@@ -301,16 +571,11 @@ class MedicationReminderRepository {
     }
   }
 
-  /// Deletes a patient-added reminder. If the database non-deletion trigger
-  /// protects linked historical dose logs, safely pauses it (`is_active = false`).
-  Future<void> deleteReminder(String reminderId) async {
-    await softRemoveReminder(reminderId);
-  }
-
   /// Calls the idempotent Supabase RPC that populates pending `medication_dose_logs`.
   Future<void> generateDoseLogs({
     String? reminderId,
     int daysAhead = 1,
+    bool skipPast = false,
   }) async {
     try {
       await _client.rpc(
@@ -319,9 +584,23 @@ class MedicationReminderRepository {
           if (reminderId != null && reminderId.isNotEmpty)
             'p_reminder_id': reminderId,
           'p_days_ahead': daysAhead,
+          if (skipPast) 'p_skip_past': true,
         },
       );
     } catch (e) {
+      if (skipPast && _isMissingFunctionError(e)) {
+        try {
+          await _client.rpc(
+            'careflow_generate_reminder_dose_logs',
+            params: {
+              if (reminderId != null && reminderId.isNotEmpty)
+                'p_reminder_id': reminderId,
+              'p_days_ahead': daysAhead,
+            },
+          );
+          return;
+        } catch (_) {}
+      }
       debugPrint('careflow_generate_reminder_dose_logs skipped: $e');
     }
   }
@@ -611,7 +890,7 @@ class MedicationReminderRepository {
     final result = <Map<String, dynamic>>[];
 
     for (final rem in reminders) {
-      if (!rem.isActive) continue;
+      if (!rem.isActive || rem.isDeleted) continue;
       if (!rem.isDueOn(target)) continue;
       for (final hhmm in rem.reminderTimes) {
         final parsed = MedicationReminder.parseHhmm(hhmm);
@@ -667,11 +946,11 @@ class MedicationReminderRepository {
     return result;
   }
 
-  /// Returns paused/archived reminders (explicitly paused, not merely finished).
+  /// Returns paused/archived reminders (explicitly paused, not deleted or merely finished).
   static List<MedicationReminder> buildPausedReminders(
     List<MedicationReminder> reminders,
   ) {
-    return reminders.where((r) => !r.isActive).toList();
+    return reminders.where((r) => !r.isActive && !r.isDeleted).toList();
   }
 
   /// Returns active reminders whose fixed-day course finished before IST today.
@@ -681,7 +960,7 @@ class MedicationReminderRepository {
   }) {
     final today = MedicationReminder.istToday(override: nowOverride);
     return reminders.where((r) {
-      if (!r.isActive || r.endDate == null) return false;
+      if (!r.isActive || r.isDeleted || r.endDate == null) return false;
       final endDay =
           DateTime(r.endDate!.year, r.endDate!.month, r.endDate!.day);
       return today.isAfter(endDay);

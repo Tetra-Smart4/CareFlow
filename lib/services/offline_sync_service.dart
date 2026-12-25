@@ -306,9 +306,17 @@ class OfflineSyncService with WidgetsBindingObserver {
     required bool isActive,
   }) async {
     final db = await _db;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
     final map = reminder.toJson()
       ..['is_active'] = isActive
-      ..['updated_at'] = DateTime.now().toUtc().toIso8601String();
+      ..['updated_at'] = nowIso;
+    if (isActive) {
+      map.remove('paused_at');
+      map.remove('removed_at');
+      map['resumed_at'] = nowIso;
+    } else {
+      map['paused_at'] = nowIso;
+    }
 
     await db.upsertReminders(
       userId,
@@ -316,15 +324,13 @@ class OfflineSyncService with WidgetsBindingObserver {
       isPendingSync: true,
       preservePending: false,
     );
+    if (!isActive) {
+      await db.cancelPendingDoseLogsForReminder(userId, reminder.id);
+    }
 
     try {
-      final updated = MedicationReminder.fromJson(map);
-      if (isActive) {
-        await NotificationService.instance
-            .upsertCachedReminderAndReschedule(updated);
-      } else {
-        await NotificationService.instance.cancelReminderAlarms(updated);
-      }
+      await NotificationService.instance
+          .setCachedReminderActiveAndSyncAlarms(reminder, isActive);
     } catch (_) {}
 
     await db.enqueueOutbox(
@@ -335,7 +341,45 @@ class OfflineSyncService with WidgetsBindingObserver {
         'id': reminder.id,
         'patient_id': userId,
         'is_active': isActive,
-        'updated_at': map['updated_at'],
+        'updated_at': nowIso,
+      },
+    );
+    pendingCount.value = await db.countPendingOutbox(userId);
+
+    if (isOnline.value) {
+      unawaited(drainOutbox(userId: userId, entityType: 'medication_reminders'));
+    }
+  }
+
+  /// Soft-deletes a reminder immediately from Drift cache + pending local dose
+  /// logs + SharedPreferences/OS alarms, cancels earlier non-delete outbox
+  /// ops for the same reminder, and queues `delete_reminder` in `sync_outbox`.
+  Future<void> queueDeleteReminder({
+    required String userId,
+    required MedicationReminder reminder,
+  }) async {
+    final db = await _db;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    await db.deleteReminderLocal(userId, reminder.id);
+
+    try {
+      await NotificationService.instance
+          .removeCachedReminderAndCancelAlarms(reminder);
+    } catch (_) {}
+
+    await db.enqueueOutbox(
+      userId: userId,
+      entityType: 'medication_reminders',
+      operation: 'delete_reminder',
+      payload: {
+        'id': reminder.id,
+        'patient_id': userId,
+        if (reminder.prescriptionId != null &&
+            reminder.prescriptionId!.isNotEmpty)
+          'prescription_id': reminder.prescriptionId,
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
       },
     );
     pendingCount.value = await db.countPendingOutbox(userId);
@@ -549,9 +593,8 @@ class OfflineSyncService with WidgetsBindingObserver {
       case 'update_reminder':
         final clean = Map<String, dynamic>.from(payload)
           ..remove('_pending_sync');
-        await Supabase.instance.client
-            .from('medication_reminders')
-            .upsert(clean)
+        await MedicationReminderRepository()
+            .upsertReminderPayload(clean)
             .timeout(networkTimeout);
         await MedicationReminderRepository()
             .generateDoseLogs(
@@ -566,6 +609,15 @@ class OfflineSyncService with WidgetsBindingObserver {
             .setReminderActive(
               (payload['id'] ?? '').toString(),
               payload['is_active'] != false,
+            )
+            .timeout(networkTimeout);
+        return;
+
+      case 'delete_reminder':
+        await MedicationReminderRepository()
+            .deleteReminder(
+              (payload['id'] ?? '').toString(),
+              prescriptionId: payload['prescription_id']?.toString(),
             )
             .timeout(networkTimeout);
         return;

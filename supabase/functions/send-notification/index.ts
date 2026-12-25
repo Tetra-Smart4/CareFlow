@@ -261,6 +261,36 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
+      // Defense-in-depth: skip refill_reminder pushes for paused/removed/deleted medicines.
+      if (row.type === "refill_reminder" && row.target_id) {
+        let { data: remState, error: remErr } = await supabase
+          .from("medication_reminders")
+          .select("is_active, removed_at, deleted_at")
+          .eq("id", row.target_id)
+          .maybeSingle();
+        if (remErr && String(remErr.message || "").toLowerCase().includes("column")) {
+          const fb = await supabase
+            .from("medication_reminders")
+            .select("is_active, removed_at")
+            .eq("id", row.target_id)
+            .maybeSingle();
+          remState = fb.data as typeof remState;
+        }
+        if (
+          !remState ||
+          remState.is_active !== true ||
+          remState.removed_at ||
+          remState.deleted_at
+        ) {
+          await supabase
+            .from("notifications")
+            .update({ delivery_status: "skipped_muted" })
+            .eq("id", row.id);
+          skippedMuted++;
+          continue;
+        }
+      }
+
       const tokens = tokensMap.get(row.user_id);
       const nowIso = new Date().toISOString();
 

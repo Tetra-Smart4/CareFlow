@@ -303,7 +303,7 @@ void main() {
     });
 
     testWidgets(
-      'Paused / Archived section is collapsed with zero delete icons',
+      'Paused / Archived section is collapsed and expands with Paused badge, Resume & Delete',
       (tester) async {
         final pausedRem = MedicationReminder(
           id: 'rem-old-1',
@@ -327,8 +327,6 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byIcon(Icons.delete), findsNothing);
-        expect(find.byIcon(Icons.delete_outline), findsNothing);
         expect(find.text('Paused / Archived (1)'), findsOneWidget);
         expect(find.text('Stopped Course'), findsNothing); // collapsed
 
@@ -337,7 +335,9 @@ void main() {
         await tester.tap(find.text('Paused / Archived (1)'));
         await tester.pumpAndSettle();
         expect(find.text('Stopped Course'), findsOneWidget);
+        expect(find.text('Paused'), findsOneWidget);
         expect(find.text('Resume'), findsOneWidget);
+        expect(find.text('Delete'), findsOneWidget);
         expect(find.text('NOT TAKEN'), findsNothing);
         expect(tester.takeException(), isNull);
       },

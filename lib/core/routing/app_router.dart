@@ -4,6 +4,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:careflow/core/constants/role_constants.dart';
 import 'package:careflow/core/routing/auth_guard.dart';
 import 'package:careflow/core/routing/role_guard.dart';
+import 'package:careflow/models/medication_reminder.dart';
 import 'package:careflow/models/medicine_item.dart';
 
 // ============================================================
@@ -58,6 +59,7 @@ import 'package:careflow/screens/patient/medical_history/medical_questionnaire_s
 import 'package:careflow/screens/patient/prescriptions/prescriptions_screen.dart';
 import 'package:careflow/screens/patient/prescriptions/prescription_details_screen.dart';
 
+import 'package:careflow/screens/patient/medications/add_edit_medicine_screen.dart';
 import 'package:careflow/screens/patient/medications/medication_reminder_screen.dart';
 import 'package:careflow/screens/patient/medications/medication_history_screen.dart';
 import 'package:careflow/screens/patient/medications/missed_dose_screen.dart';
@@ -434,6 +436,31 @@ class AppRouter {
     '/patient/medications/reminder': _guarded(
       _patientRoles,
       (_) => const MedicationReminderScreen(),
+    ),
+
+    '/patient/medications/add': _guarded(
+      _patientRoles,
+      (context) {
+        final args = ModalRoute.of(context)?.settings.arguments;
+        MedicationReminder? existing;
+        List<Map<String, dynamic>> contacts = const [];
+        if (args is Map) {
+          if (args['reminder'] is MedicationReminder) {
+            existing = args['reminder'] as MedicationReminder;
+          }
+          if (args['contacts'] is List) {
+            contacts = List<Map<String, dynamic>>.from(
+              (args['contacts'] as List).whereType<Map>().map(
+                    (m) => Map<String, dynamic>.from(m),
+                  ),
+            );
+          }
+        }
+        return AddEditMedicineScreen(
+          existingReminder: existing,
+          availableContacts: contacts,
+        );
+      },
     ),
 
     '/patient/medications/history': _guarded(

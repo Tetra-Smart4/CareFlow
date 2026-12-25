@@ -327,12 +327,51 @@ class _PatientDashboardState extends State<PatientDashboard> {
           ]);
 
           final prescriptions = List<Map<String, dynamic>>.from(rxListRaw as List);
-          final reminders = List<MedicationReminder>.from(remListRaw as List);
+          final rawReminders = List<MedicationReminder>.from(remListRaw as List);
           final doseLogs = List<Map<String, dynamic>>.from(doseLogsRaw as List);
+
+          Set<String> pendingDeletedIds = <String>{};
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            pendingDeletedIds = await db.getPendingDeletedReminderIds(user.id);
+          } catch (_) {}
+
+          final reminders = rawReminders
+              .where((r) => !r.isDeleted && !pendingDeletedIds.contains(r.id))
+              .toList();
 
           final expanded = <Map<String, dynamic>>[];
           final seenMedKeys = <String>{};
+          final suppressedRxIds = <String>{};
+          final suppressedMedKeys = <String>{};
           var completedCount = 0;
+
+          final activeRemRxIds = reminders
+              .where((r) =>
+                  r.isActive &&
+                  !r.isDeleted &&
+                  (r.prescriptionId ?? '').isNotEmpty)
+              .map((r) => r.prescriptionId!)
+              .toSet();
+          final activeRemNames = reminders
+              .where((r) => r.isActive && !r.isDeleted)
+              .map((r) => r.medicineName.trim().toLowerCase())
+              .toSet();
+
+          for (final rem in rawReminders) {
+            final isSuppressed = !rem.isActive ||
+                rem.isDeleted ||
+                pendingDeletedIds.contains(rem.id);
+            if (!isSuppressed) continue;
+            final rxId = rem.prescriptionId ?? '';
+            if (rxId.isNotEmpty && !activeRemRxIds.contains(rxId)) {
+              suppressedRxIds.add(rxId);
+            }
+            final medKey = rem.medicineName.trim().toLowerCase();
+            if (medKey.isNotEmpty && !activeRemNames.contains(medKey)) {
+              suppressedMedKeys.add(medKey);
+            }
+          }
 
           // 1. Active reminders first (includes BOTH self-added and doctor-added)
           for (final rem in reminders) {
@@ -379,8 +418,10 @@ class _PatientDashboardState extends State<PatientDashboard> {
             });
           }
 
-          // 2. Active non-expired doctor prescriptions not already in reminders
+          // 2. Active non-expired doctor prescriptions not paused/deleted/already shown
           for (final rx in prescriptions) {
+            final rxId = (rx['id'] ?? '').toString();
+            if (suppressedRxIds.contains(rxId)) continue;
             if (MedicationReminder.isCourseCompletedOn(
               rx,
               nowOverride: widget.nowOverrideForTesting,
@@ -403,10 +444,13 @@ class _PatientDashboardState extends State<PatientDashboard> {
                       (medMap['medicine_name'] ?? medMap['name'] ?? '')
                           .toString()
                           .trim();
-                  if (name.isEmpty || seenMedKeys.contains(name.toLowerCase())) {
+                  final nameKey = name.toLowerCase();
+                  if (name.isEmpty ||
+                      seenMedKeys.contains(nameKey) ||
+                      suppressedMedKeys.contains(nameKey)) {
                     continue;
                   }
-                  seenMedKeys.add(name.toLowerCase());
+                  seenMedKeys.add(nameKey);
                   expanded.add({
                     ...rx,
                     ...medMap,
@@ -417,8 +461,11 @@ class _PatientDashboardState extends State<PatientDashboard> {
             } else {
               final name =
                   (rx['medicine_name'] ?? rx['name'] ?? '').toString().trim();
-              if (name.isNotEmpty && !seenMedKeys.contains(name.toLowerCase())) {
-                seenMedKeys.add(name.toLowerCase());
+              final nameKey = name.toLowerCase();
+              if (name.isNotEmpty &&
+                  !seenMedKeys.contains(nameKey) &&
+                  !suppressedMedKeys.contains(nameKey)) {
+                seenMedKeys.add(nameKey);
                 expanded.add(rx);
               }
             }
@@ -438,7 +485,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
           _completedCoursesCount = completedCount;
           try {
             final db = await CareFlowLocalDb.getInstance();
-            await db.upsertReminders(
+            await db.replaceRemindersFromServer(
               user.id,
               reminders.map((r) => r.toJson()).toList(),
             );

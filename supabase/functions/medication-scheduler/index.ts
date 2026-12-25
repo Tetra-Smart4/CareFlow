@@ -554,6 +554,96 @@ Deno.serve(async (req: Request) => {
     if (pendingEvents && pendingEvents.length > 0) {
       for (const ev of pendingEvents) {
         try {
+          // A0. PAUSED / DELETED GUARD: Never dispatch reminders or caretaker alerts
+          //     for paused, removed, deleted, or discontinued medicines.
+          if (ev.dose_id) {
+            const { data: adhRow } = await supabase
+              .from("careflow_medication_adherence")
+              .select("prescription_id, patient_id, medicine_name, scheduled_time, status")
+              .eq("id", ev.dose_id)
+              .maybeSingle();
+
+            if (adhRow) {
+              let skipReason = "";
+              if (adhRow.status === "cancelled" || adhRow.status === "taken") {
+                skipReason = `Dose status is already ${adhRow.status}`;
+              }
+              if (!skipReason && adhRow.prescription_id) {
+                const { data: rxRow } = await supabase
+                  .from("careflow_prescriptions")
+                  .select("status")
+                  .eq("id", adhRow.prescription_id)
+                  .maybeSingle();
+                if (
+                  rxRow &&
+                  rxRow.status &&
+                  String(rxRow.status).toLowerCase() !== "active"
+                ) {
+                  skipReason = `Prescription is ${rxRow.status}`;
+                }
+              }
+              if (!skipReason && adhRow.patient_id) {
+                let { data: remRows, error: remErr } = await supabase
+                  .from("medication_reminders")
+                  .select("id, prescription_id, medicine_name, is_active, removed_at, deleted_at, resumed_at")
+                  .eq("patient_id", adhRow.patient_id);
+
+                if (remErr && String(remErr.message || "").toLowerCase().includes("column")) {
+                  const fb = await supabase
+                    .from("medication_reminders")
+                    .select("id, prescription_id, medicine_name, is_active, removed_at")
+                    .eq("patient_id", adhRow.patient_id);
+                  remRows = fb.data as typeof remRows;
+                  remErr = fb.error;
+                }
+
+                const medLower = String(adhRow.medicine_name || "").trim().toLowerCase();
+                const schedMs = adhRow.scheduled_time
+                  ? new Date(String(adhRow.scheduled_time)).getTime()
+                  : null;
+                for (const r of remRows ?? []) {
+                  const matchesRx =
+                    adhRow.prescription_id &&
+                    r.prescription_id === adhRow.prescription_id;
+                  const matchesName =
+                    medLower &&
+                    String(r.medicine_name || "").trim().toLowerCase() === medLower;
+                  if (!matchesRx && !matchesName) continue;
+                  if (r.deleted_at || r.removed_at || r.is_active === false) {
+                    skipReason = "Medicine is paused or deleted";
+                    break;
+                  }
+                  if (
+                    r.resumed_at &&
+                    schedMs !== null &&
+                    schedMs < new Date(String(r.resumed_at)).getTime()
+                  ) {
+                    skipReason = "Dose precedes medicine resume time";
+                    break;
+                  }
+                }
+              }
+
+              if (skipReason) {
+                await supabase
+                  .from("careflow_medication_alert_events")
+                  .update({
+                    status: "dose_resolved",
+                    failure_reason: skipReason,
+                    updated_at: new Date().toISOString(),
+                  })
+                  .eq("id", ev.id);
+
+                dispatchResults.push({
+                  id: ev.id,
+                  status: "skipped_paused_or_deleted",
+                  channel: ev.delivery_channel,
+                });
+                continue;
+              }
+            }
+          }
+
           // A. IN-APP CHANNEL: Row already saved, mark delivered
           if (ev.delivery_channel === "in_app") {
             await supabase

@@ -399,6 +399,7 @@ class CareFlowLocalDb extends _$CareFlowLocalDb {
   Future<List<Map<String, dynamic>>> getReminders(
     String userId, {
     bool activeOnly = false,
+    bool includeDeleted = false,
   }) async {
     final q = select(cachedMedicationReminders)
       ..where((t) {
@@ -407,14 +408,179 @@ class CareFlowLocalDb extends _$CareFlowLocalDb {
       })
       ..orderBy([(t) => OrderingTerm.desc(t.cachedAt)]);
     final rows = await q.get();
-    final list = rows.map((r) {
+    final list = <Map<String, dynamic>>[];
+    for (final r in rows) {
       final m = _decodeMap(r.rawJson);
+      if (!includeDeleted && m['deleted_at'] != null) continue;
       if (r.isPendingSync) m['_pending_sync'] = true;
-      return m;
-    }).toList();
+      list.add(m);
+    }
     list.sort((a, b) =>
         (b['created_at'] ?? '').toString().compareTo((a['created_at'] ?? '').toString()));
     return list;
+  }
+
+  /// Replaces the user's cached reminders with the authoritative server snapshot
+  /// while preserving rows that still have pending offline outbox operations
+  /// (and excluding rows queued for offline deletion).
+  Future<void> replaceRemindersFromServer(
+    String userId,
+    List<Map<String, dynamic>> serverRows,
+  ) async {
+    final now = DateTime.now().toUtc();
+    final pendingIds = await _pendingEntityIds(userId, 'medication_reminders');
+    final pendingDeleteIds = await getPendingDeletedReminderIds(userId);
+    final serverLiveIds = <String>{};
+
+    await transaction(() async {
+      final existingRows = await (select(cachedMedicationReminders)
+            ..where((t) => t.userId.equals(userId)))
+          .get();
+
+      await batch((b) {
+        for (final raw in serverRows) {
+          final id = (raw['id'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          if (raw['deleted_at'] != null) continue;
+          if (pendingDeleteIds.contains(id)) continue;
+          serverLiveIds.add(id);
+          if (pendingIds.contains(id)) continue;
+          b.insert(
+            cachedMedicationReminders,
+            CachedMedicationRemindersCompanion.insert(
+              id: id,
+              userId: userId,
+              medicineName: Value((raw['medicine_name'] ?? '').toString()),
+              isActive: Value(raw['is_active'] != false),
+              isPendingSync: const Value(false),
+              rawJson: jsonEncode(raw),
+              updatedAt: Value(_parseDate(raw['updated_at'] ?? raw['created_at'])),
+              cachedAt: now,
+            ),
+            mode: InsertMode.insertOrReplace,
+          );
+        }
+      });
+
+      // Prune stale rows deleted on server (or queued for delete locally)
+      for (final existing in existingRows) {
+        final keep = serverLiveIds.contains(existing.id) ||
+            (pendingIds.contains(existing.id) &&
+                !pendingDeleteIds.contains(existing.id));
+        if (!keep) {
+          await (delete(cachedMedicationReminders)
+                ..where((t) =>
+                    t.userId.equals(userId) & t.id.equals(existing.id)))
+              .go();
+        }
+      }
+    });
+  }
+
+  /// Updates a single cached reminder's active/paused state immediately in Drift.
+  Future<void> setReminderActiveLocal({
+    required String userId,
+    required String reminderId,
+    required bool isActive,
+    bool isPendingSync = false,
+  }) async {
+    final row = await (select(cachedMedicationReminders)
+          ..where((t) => t.userId.equals(userId) & t.id.equals(reminderId)))
+        .getSingleOrNull();
+    if (row == null) return;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final m = _decodeMap(row.rawJson)
+      ..['is_active'] = isActive
+      ..['updated_at'] = nowIso;
+    if (isActive) {
+      m.remove('paused_at');
+      m.remove('removed_at');
+      m['resumed_at'] = nowIso;
+    } else {
+      m['paused_at'] = nowIso;
+    }
+    if (isPendingSync) {
+      m['_pending_sync'] = true;
+    } else {
+      m.remove('_pending_sync');
+    }
+    await (update(cachedMedicationReminders)
+          ..where((t) => t.userId.equals(userId) & t.id.equals(reminderId)))
+        .write(
+      CachedMedicationRemindersCompanion(
+        isActive: Value(isActive),
+        isPendingSync: Value(isPendingSync),
+        rawJson: Value(jsonEncode(m)),
+        updatedAt: Value(DateTime.now().toUtc()),
+        cachedAt: Value(DateTime.now().toUtc()),
+      ),
+    );
+  }
+
+  /// Removes a deleted reminder from Drift cache, clears pending/scheduled local
+  /// dose logs (while keeping taken/missed history permanently), and drops any
+  /// earlier queued non-delete outbox mutations for the same reminder.
+  Future<void> deleteReminderLocal(String userId, String reminderId) async {
+    await transaction(() async {
+      await (delete(cachedMedicationReminders)
+            ..where((t) => t.userId.equals(userId) & t.id.equals(reminderId)))
+          .go();
+      await cancelPendingDoseLogsForReminder(userId, reminderId);
+      await removeOutboxMutationsForReminder(userId, reminderId, keepDelete: false);
+    });
+  }
+
+  /// Removes cached pending/scheduled dose logs for [reminderId] while leaving
+  /// permanent taken/missed records untouched in history.
+  Future<void> cancelPendingDoseLogsForReminder(
+    String userId,
+    String reminderId,
+  ) async {
+    if (reminderId.isEmpty) return;
+    await (delete(cachedMedicationDoseLogs)
+          ..where((t) =>
+              t.userId.equals(userId) &
+              t.reminderId.equals(reminderId) &
+              t.status.isIn(const ['pending', 'scheduled'])))
+        .go();
+  }
+
+  /// Removes earlier queued outbox operations targeting [reminderId].
+  Future<void> removeOutboxMutationsForReminder(
+    String userId,
+    String reminderId, {
+    bool keepDelete = false,
+  }) async {
+    final rows = await (select(syncOutbox)
+          ..where((t) =>
+              t.userId.equals(userId) &
+              t.entityType.equals('medication_reminders')))
+        .get();
+    for (final row in rows) {
+      if (keepDelete && row.operation == 'delete_reminder') continue;
+      final p = _decodeMap(row.payloadJson);
+      if ((p['id'] ?? '').toString() == reminderId) {
+        await (delete(syncOutbox)..where((t) => t.id.equals(row.id))).go();
+      }
+    }
+  }
+
+  /// Returns reminder IDs with a queued offline `delete_reminder` mutation so
+  /// pull refreshes never resurrect them before the delete syncs.
+  Future<Set<String>> getPendingDeletedReminderIds(String userId) async {
+    final rows = await (select(syncOutbox)
+          ..where((t) =>
+              t.userId.equals(userId) &
+              t.entityType.equals('medication_reminders') &
+              t.operation.equals('delete_reminder')))
+        .get();
+    final ids = <String>{};
+    for (final row in rows) {
+      final p = _decodeMap(row.payloadJson);
+      final id = (p['id'] ?? '').toString();
+      if (id.isNotEmpty) ids.add(id);
+    }
+    return ids;
   }
 
   // ---------------------------------------------------------------------------

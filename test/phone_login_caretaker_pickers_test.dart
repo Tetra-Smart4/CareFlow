@@ -458,7 +458,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('DoctorPrescriptionScreen & MedicationReminderScreen wire pickers cleanly with zero delete icons', (tester) async {
+    testWidgets('DoctorPrescriptionScreen keeps pickers and MedicationReminderScreen opens simplified dropdown Add Medicine page', (tester) async {
       await _setPhoneSize(tester);
 
       await tester.pumpWidget(const MaterialApp(home: DoctorPrescriptionScreen()));
@@ -484,13 +484,13 @@ void main() {
       await tester.tap(find.byKey(const Key('add_medicine_fab')));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('simple_dose_quantity_stepper')), findsOneWidget);
-      expect(find.byKey(const Key('simple_days_stepper_wheel')), findsOneWidget);
-      expect(find.text('Empty stomach'), findsOneWidget);
-      expect(find.text('Before food'), findsOneWidget);
-      expect(find.text('After food'), findsOneWidget);
-      expect(find.byIcon(Icons.delete), findsNothing);
-      expect(find.byIcon(Icons.delete_outline), findsNothing);
+      expect(find.byKey(const Key('patient_add_med_name_field')), findsOneWidget);
+      expect(find.byKey(const Key('med_type_dropdown')), findsOneWidget);
+      expect(find.byKey(const Key('med_days_input')), findsOneWidget);
+      expect(find.byKey(const Key('med_frequency_dropdown')), findsOneWidget);
+      expect(find.byKey(const Key('med_meal_timing_dropdown')), findsOneWidget);
+      expect(find.byKey(const Key('simple_dose_quantity_stepper')), findsNothing);
+      expect(find.byKey(const Key('simple_days_stepper_wheel')), findsNothing);
       expect(tester.takeException(), isNull);
     });
 

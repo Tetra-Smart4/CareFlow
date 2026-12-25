@@ -859,13 +859,14 @@ class NotificationService {
   }
 
   /// Persists [reminders] locally for offline boot recovery and replaces all
-  /// scheduled local alarms with the active subset.
+  /// scheduled local alarms with the active, non-deleted subset.
   Future<void> cacheAndRescheduleReminders(
     List<MedicationReminder> reminders,
   ) async {
+    final liveReminders = reminders.where((r) => !r.isDeleted).toList();
     try {
       final prefs = await SharedPreferences.getInstance();
-      final jsonList = reminders.map((r) => r.toJson()).toList();
+      final jsonList = liveReminders.map((r) => r.toJson()).toList();
       await prefs.setString(_prefsCachedRemindersKey, jsonEncode(jsonList));
     } catch (_) {}
 
@@ -896,7 +897,7 @@ class NotificationService {
       return allocated;
     }
 
-    for (final rem in reminders) {
+    for (final rem in liveReminders) {
       if (!rem.isActive) continue;
       if (rem.endDate != null) {
         final endDay = DateTime(
@@ -999,13 +1000,58 @@ class NotificationService {
     }
   }
 
+  /// Removes a deleted reminder from SharedPreferences cache AND cancels its
+  /// scheduled OS alarms so it never resurfaces after app restart/reboot.
+  Future<void> removeCachedReminderAndCancelAlarms(
+    MedicationReminder reminder,
+  ) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsCachedRemindersKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is List) {
+          final remaining = decoded
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .where((m) => (m['id'] ?? '').toString() != reminder.id)
+              .toList();
+          await prefs.setString(_prefsCachedRemindersKey, jsonEncode(remaining));
+        }
+      }
+    } catch (_) {}
+    await cancelReminderAlarms(reminder);
+  }
+
+  /// Updates a reminder's active/paused state inside SharedPreferences cache
+  /// AND cancels or reschedules its local alarms immediately.
+  Future<void> setCachedReminderActiveAndSyncAlarms(
+    MedicationReminder reminder,
+    bool isActive,
+  ) async {
+    final nowUtc = DateTime.now().toUtc();
+    final updated = reminder.copyWith(
+      isActive: isActive,
+      pausedAt: isActive ? null : nowUtc,
+      clearPausedAt: isActive,
+      resumedAt: isActive ? nowUtc : null,
+      clearRemovedAt: isActive,
+    );
+    await upsertCachedReminderAndReschedule(updated);
+    if (!isActive) {
+      await cancelReminderAlarms(reminder);
+    }
+  }
+
   Future<void> cancelReminderAlarms(MedicationReminder reminder) async {
     if (!_isMobilePlatform) return;
     final idMap = await _loadAlarmIdMap();
     final prefix = '${reminder.id}|';
     final remaining = <String, int>{};
+    final removedIds = <String>{};
     for (final entry in idMap.entries) {
       if (entry.key.startsWith(prefix)) {
+        removedIds.add(entry.value.toString());
         try {
           await _localPlugin.cancel(id: entry.value);
         } catch (_) {}
@@ -1016,6 +1062,13 @@ class NotificationService {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefsAlarmIdMapKey, jsonEncode(remaining));
+      if (removedIds.isNotEmpty) {
+        final scheduled = prefs.getStringList(_prefsScheduledIdsKey) ?? const [];
+        await prefs.setStringList(
+          _prefsScheduledIdsKey,
+          scheduled.where((id) => !removedIds.contains(id)).toList(),
+        );
+      }
     } catch (_) {}
   }
 
