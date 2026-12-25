@@ -1,18 +1,20 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../models/medication_reminder.dart';
 import '../../../repositories/emergency_repository.dart';
 import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../services/nextgen_preventive_service.dart';
 import '../../../services/notification_service.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/profile_service.dart';
 import '../../../services/report_analysis_service.dart';
-import '../../../widgets/common/notification_bell_button.dart';
+import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/careflow_motion.dart';
 import '../../../widgets/medication/notification_permission_card.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 
@@ -22,6 +24,8 @@ class PatientDashboard extends StatefulWidget {
   final List<Map<String, dynamic>>? initialPastHistoryForTesting;
   final List<Map<String, dynamic>>? initialMedicationsForTesting;
   final List<Map<String, dynamic>>? initialTodayDosesForTesting;
+  final List<Map<String, dynamic>>? initialEarlyRiskAlertsForTesting;
+  final int? initialUnreadCountForTesting;
   final DateTime? nowOverrideForTesting;
 
   const PatientDashboard({
@@ -31,6 +35,8 @@ class PatientDashboard extends StatefulWidget {
     this.initialPastHistoryForTesting,
     this.initialMedicationsForTesting,
     this.initialTodayDosesForTesting,
+    this.initialEarlyRiskAlertsForTesting,
+    this.initialUnreadCountForTesting,
     this.nowOverrideForTesting,
   });
 
@@ -60,25 +66,23 @@ class _PatientDashboardState extends State<PatientDashboard> {
   bool _requestingPermission = false;
 
   String _patientName = 'Patient';
-  Map<String, dynamic>? _upcomingAppointment;
-  List<Map<String, dynamic>> _upcomingAppointments = [];
   List<Map<String, dynamic>> _pastVisits = [];
   List<Map<String, dynamic>> _activeMedications = [];
   List<Map<String, dynamic>> _todayDoses = [];
   int _completedCoursesCount = 0;
-  List<Map<String, dynamic>> _emergencyContacts = [];
   List<Map<String, dynamic>> _earlyRiskAlerts = [];
+  int _unreadCount = 0;
 
   @override
   void initState() {
     super.initState();
-    if (widget.initialUpcomingVisitsForTesting != null) {
-      _upcomingAppointments = List<Map<String, dynamic>>.from(
-        widget.initialUpcomingVisitsForTesting!,
+    if (widget.initialEarlyRiskAlertsForTesting != null) {
+      _earlyRiskAlerts = List<Map<String, dynamic>>.from(
+        widget.initialEarlyRiskAlertsForTesting!,
       );
-      if (_upcomingAppointments.isNotEmpty) {
-        _upcomingAppointment = _upcomingAppointments.first;
-      }
+    }
+    if (widget.initialUnreadCountForTesting != null) {
+      _unreadCount = widget.initialUnreadCountForTesting!;
     }
     if (widget.initialPastHistoryForTesting != null) {
       _pastVisits = List<Map<String, dynamic>>.from(
@@ -153,11 +157,8 @@ class _PatientDashboardState extends State<PatientDashboard> {
       final user = client?.auth.currentUser;
 
       if (client != null && user != null) {
-        _upcomingAppointment = null;
-        _upcomingAppointments = [];
         _pastVisits = [];
         _activeMedications = [];
-        _emergencyContacts = [];
 
         final profile = await _profileService.getCurrentProfile();
 
@@ -260,22 +261,6 @@ class _PatientDashboardState extends State<PatientDashboard> {
                 'clinic_phone': clinicPhones[cid],
             };
           }).toList();
-
-          final upcoming = enriched.where((a) {
-            final s = (a['status'] ?? '').toString().toLowerCase();
-            return s == 'confirmed' ||
-                s == 'scheduled' ||
-                s == 'checked_in' ||
-                s == 'called' ||
-                s == 'in_consultation';
-          }).toList()
-            ..sort((a, b) => (a['appointment_date'] ?? '')
-                .toString()
-                .compareTo((b['appointment_date'] ?? '').toString()));
-          _upcomingAppointments = upcoming;
-          if (upcoming.isNotEmpty) {
-            _upcomingAppointment = upcoming.first;
-          }
 
           final pastAppts = enriched.where((a) {
             final s = (a['status'] ?? '').toString().toLowerCase();
@@ -451,20 +436,51 @@ class _PatientDashboardState extends State<PatientDashboard> {
           _activeMedications = expanded;
           _todayDoses = todayDoses;
           _completedCoursesCount = completedCount;
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertReminders(
+              user.id,
+              reminders.map((r) => r.toJson()).toList(),
+            );
+            await db.upsertDoseLogs(user.id, doseLogs);
+            await db.upsertPrescriptions(user.id, prescriptions);
+          } catch (_) {}
         } catch (_) {} finally {
           _medicationsLoading = false;
         }
 
         // Live emergency contacts
         try {
-          _emergencyContacts = await _emergencyRepo.list(patientId: user.id);
+          final contacts = await _emergencyRepo
+              .list(patientId: user.id)
+              .timeout(OfflineSyncService.networkTimeout);
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertEmergencyContacts(user.id, contacts);
+          } catch (_) {}
         } catch (_) {}
 
-        // Early Risk Radar alerts
+        // Early Risk Radar alerts (only open active/booked — never stale resolved alerts)
         try {
-          _earlyRiskAlerts = await _nextGenService.loadActiveEarlyRiskAlerts(
-            user.id,
-          );
+          final alerts = await _nextGenService
+              .loadActiveEarlyRiskAlerts(user.id)
+              .timeout(OfflineSyncService.networkTimeout);
+          _earlyRiskAlerts = alerts;
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertEarlyRiskAlerts(user.id, alerts);
+          } catch (_) {}
+        } catch (_) {}
+
+        // Unread notification/message badge count for Profile avatar dot
+        try {
+          final unreadRows = await client
+              .from('careflow_notifications')
+              .select('id')
+              .eq('user_id', user.id)
+              .eq('is_read', false)
+              .limit(50);
+          _unreadCount = (unreadRows as List).length;
         } catch (_) {}
       }
     } catch (_) {
@@ -564,8 +580,37 @@ class _PatientDashboardState extends State<PatientDashboard> {
     });
   }
 
+  Future<void> _resolveEarlyRiskAlert(String alertId) async {
+    setState(() {
+      _earlyRiskAlerts = _earlyRiskAlerts
+          .where((a) => (a['id'] ?? '').toString() != alertId)
+          .toList();
+    });
+    final ok = await _nextGenService.updateAlertStatus(
+      alertId: alertId,
+      status: 'resolved',
+      resolutionNote: 'Marked resolved by patient from Home',
+    );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            ok
+                ? 'Alert marked as resolved.'
+                : 'Alert hidden locally. Syncs when online.',
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final openAlerts = _earlyRiskAlerts.where((a) {
+      final st = (a['status'] ?? 'active').toString().trim().toLowerCase();
+      return st != 'resolved' && st != 'dismissed';
+    }).toList();
+
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
@@ -599,23 +644,20 @@ class _PatientDashboardState extends State<PatientDashboard> {
                             ),
                             const SizedBox(height: 14),
                           ],
-                          if (_earlyRiskAlerts.isNotEmpty) ...[
+                          if (openAlerts.isNotEmpty) ...[
                             EarlyRiskRadarCard(
-                              alerts: _earlyRiskAlerts,
+                              alerts: openAlerts,
                               onBookSpecialist: () =>
                                   _open('/patient/doctors/search'),
+                              onMarkResolved: _resolveEarlyRiskAlert,
                             ),
                             const SizedBox(height: 14),
                           ],
                           _buildQuickActionsSection(),
                           const SizedBox(height: 16),
-                          _buildUpcomingClinicVisitsCard(),
-                          const SizedBox(height: 16),
                           _buildMedicationCard(),
                           const SizedBox(height: 16),
                           _buildPastHistoryCard(),
-                          const SizedBox(height: 16),
-                          _buildEmergencyContactsCard(),
                           const SizedBox(height: 12),
                         ],
                       ),
@@ -635,7 +677,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
   Widget _buildHeader() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 14, 20, 16),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
       decoration: const BoxDecoration(
         color: AppColors.white,
         border: Border(
@@ -650,38 +692,35 @@ class _PatientDashboardState extends State<PatientDashboard> {
         children: [
           Row(
             children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: Image.asset(
-                  'assets/images/careflow_logo.png',
-                  height: 34,
-                  fit: BoxFit.contain,
-                ),
-              ),
+              const CareFlowLogo(height: 32),
               const SizedBox(width: 8),
-              const Text(
-                'CareFlow',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
-                  color: AppColors.primaryBlue,
-                  letterSpacing: -0.3,
+              const Flexible(
+                child: Text(
+                  'CareFlow',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.primaryBlue,
+                    letterSpacing: -0.3,
+                  ),
                 ),
               ),
               const Spacer(),
-              _buildHeaderButton(
-                icon: Icons.emergency_outlined,
-                onTap: () => _open('/patient/emergency'),
+              Tooltip(
+                message: 'Emergency (108 / 112)',
+                child: _buildHeaderButton(
+                  key: const Key('home_emergency_top_btn'),
+                  icon: Icons.emergency_outlined,
+                  iconColor: AppColors.error,
+                  onTap: () => _open('/patient/emergency'),
+                ),
               ),
               const SizedBox(width: 8),
-              NotificationBellButton(
-                boxed: true,
-                onPressed: () => _open('/patient/notifications'),
-              ),
-              const SizedBox(width: 8),
-              _buildHeaderButton(
-                icon: Icons.person_outline_rounded,
-                onTap: () => _open('/patient/profile'),
+              Tooltip(
+                message: 'Profile & Messages',
+                child: _buildProfileTopButton(),
               ),
             ],
           ),
@@ -789,48 +828,83 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
 
-  Widget _buildHeaderButton({
-
-    required IconData icon,
-
-    required VoidCallback onTap,
-
-  }) {
-
+  Widget _buildProfileTopButton() {
     return Material(
-
       color: AppColors.background,
-
-      borderRadius: BorderRadius.circular(12),
-
+      borderRadius: BorderRadius.circular(24),
       child: InkWell(
-
-        borderRadius: BorderRadius.circular(12),
-
-        onTap: onTap,
-
+        key: const Key('home_profile_avatar_btn'),
+        borderRadius: BorderRadius.circular(24),
+        onTap: () => _open('/patient/profile'),
         child: SizedBox(
-
-          width: 42,
-
-          height: 42,
-
-          child: Icon(
-
-            icon,
-
-            color: AppColors.textPrimary,
-
-            size: 22,
-
+          width: 48,
+          height: 48,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  gradient: AppColors.primaryGradient,
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  _initial,
+                  style: const TextStyle(
+                    color: AppColors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              if (_unreadCount > 0)
+                Positioned(
+                  right: 7,
+                  top: 7,
+                  child: Container(
+                    key: const Key('home_profile_unread_dot'),
+                    width: 10,
+                    height: 10,
+                    decoration: BoxDecoration(
+                      color: AppColors.error,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 1.5),
+                    ),
+                  ),
+                ),
+            ],
           ),
-
         ),
-
       ),
-
     );
+  }
 
+  Widget _buildHeaderButton({
+    Key? key,
+    required IconData icon,
+    Color? iconColor,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: AppColors.background,
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: Icon(
+            icon,
+            color: iconColor ?? AppColors.textPrimary,
+            size: 22,
+          ),
+        ),
+      ),
+    );
   }
 
 
@@ -852,6 +926,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
           children: [
             Expanded(
               child: _quickActionTile(
+                key: const Key('quick_action_book_doctor'),
                 icon: Icons.calendar_month_rounded,
                 label: 'Book Doctor',
                 color: AppColors.primaryBlue,
@@ -862,8 +937,10 @@ class _PatientDashboardState extends State<PatientDashboard> {
             const SizedBox(width: 10),
             Expanded(
               child: _quickActionTile(
+                key: const Key('quick_action_careflow_ai'),
+                customIcon: const CareFlowAiLogo(size: 38),
                 icon: Icons.auto_awesome_rounded,
-                label: 'Ask CareFlow AI',
+                label: 'CareFlow AI',
                 color: const Color(0xFF5B3DF5),
                 background: const Color(0xFFF1EEFF),
                 onTap: () => _open('/patient/ai-chat'),
@@ -872,6 +949,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
             const SizedBox(width: 10),
             Expanded(
               child: _quickActionTile(
+                key: const Key('quick_action_upload_report'),
                 icon: Icons.upload_file_rounded,
                 label: _uploadingReport ? 'Uploading...' : 'Upload Report',
                 color: AppColors.primaryGreen,
@@ -881,409 +959,65 @@ class _PatientDashboardState extends State<PatientDashboard> {
             ),
           ],
         ),
-        const SizedBox(height: 10),
-        Material(
-          color: AppColors.white,
-          borderRadius: BorderRadius.circular(14),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(14),
-            onTap: () => _open('/patient/clinics/search'),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: AppColors.border),
-              ),
-              child: const Row(
-                children: [
-                  Icon(Icons.local_hospital_outlined, color: AppColors.primaryBlue, size: 20),
-                  SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Nearby Approved Clinics & Google Maps',
-                      style: TextStyle(
-                        color: AppColors.textPrimary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  Icon(Icons.chevron_right_rounded, color: AppColors.textSecondary, size: 20),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        Material(
-          color: AppColors.white,
-          borderRadius: BorderRadius.circular(14),
-          child: InkWell(
-            key: const Key('patient_check_symptoms_triage_btn'),
-            borderRadius: BorderRadius.circular(14),
-            onTap: _openSymptomTriageSheet,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: AppColors.primaryGreen.withValues(alpha: 0.35),
-                ),
-              ),
-              child: const Row(
-                children: [
-                  Icon(Icons.health_and_safety_outlined, color: AppColors.primaryGreen, size: 20),
-                  SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Check Symptoms Before Booking',
-                      style: TextStyle(
-                        color: AppColors.textPrimary,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                  Icon(Icons.chevron_right_rounded, color: AppColors.textSecondary, size: 20),
-                ],
-              ),
-            ),
-          ),
-        ),
       ],
     );
   }
 
-  void _openSymptomTriageSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (_) => const PreVisitSymptomTriageSheet(),
-    );
-  }
-
-  Future<void> _handleOneTapReschedule() async {
-    final appt = _upcomingAppointment;
-    final apptId = appt?['id']?.toString() ?? '';
-    if (apptId.isEmpty) return;
-
-    final action = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Smart Reschedule / Free Slot'),
-        content: const Text(
-          'Reschedule this visit to tomorrow or free the slot so the next waiting patient is automatically notified.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          OutlinedButton(
-            onPressed: () => Navigator.pop(ctx, 'free_slot'),
-            child: const Text('Free Slot for Waitlist'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, 'reschedule'),
-            child: const Text('Move to Tomorrow'),
-          ),
-        ],
-      ),
-    );
-    if (action == null || !mounted) return;
-
-    try {
-      final res = await _nextGenService.rescheduleOrFreeSlot(
-        appointmentId: apptId,
-        newDate: action == 'reschedule'
-            ? DateTime.now().add(const Duration(days: 1))
-            : null,
-        freeSlot: action == 'free_slot',
-      );
-      if (!mounted) return;
-      final filled = res['waitlist_filled'] == true;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            filled
-                ? 'Updated! Next patient on the waitlist was automatically assigned your slot.'
-                : (action == 'free_slot'
-                    ? 'Slot freed for other patients.'
-                    : 'Appointment moved to tomorrow.'),
-          ),
-        ),
-      );
-      _loadPatient();
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Reschedule notice: $e')),
-        );
-      }
-    }
-  }
-
   Widget _quickActionTile({
+    Key? key,
     required IconData icon,
+    Widget? customIcon,
     required String label,
     required Color color,
     required Color background,
     required VoidCallback onTap,
   }) {
-    return Material(
-      color: AppColors.white,
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
+    return CareFlowTapScale(
+      child: Material(
+        color: AppColors.white,
         borderRadius: BorderRadius.circular(16),
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.border),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: background,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: color, size: 21),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                label,
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: AppColors.textPrimary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildUpcomingClinicVisitsCard() {
-    return _sectionCard(
-      title: 'Upcoming Clinic Visits',
-      icon: Icons.event_available_rounded,
-      trailing: TextButton(
-        onPressed: () => _open('/patient/appointments'),
-        child: const Text(
-          'View all',
-          style: TextStyle(
-            color: AppColors.primaryBlue,
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
-      child: _upcomingAppointments.isEmpty
-          ? Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: const Color(0xFFF3F8FF),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: AppColors.primaryBlue.withValues(alpha: 0.14),
-                ),
-              ),
-              child: const Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'No upcoming clinic visit',
-                    style: TextStyle(
-                      color: AppColors.textPrimary,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  SizedBox(height: 4),
-                  Text(
-                    'Book a nearby clinic visit anytime or ask CareFlow AI for simple guidance.',
-                    style: TextStyle(
-                      color: AppColors.textSecondary,
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-            )
-          : Column(
-              children: _upcomingAppointments.take(3).map((appt) {
-                final docName = (appt['doctor_name'] ??
-                        appt['doctor']?['full_name'] ??
-                        'CareFlow Doctor')
-                    .toString();
-                final specialty =
-                    (appt['specialty'] ?? appt['specialization'] ?? 'Specialist')
-                        .toString();
-                final clinicName =
-                    (appt['clinic_name'] ?? 'CareFlow Clinic').toString();
-                final clinicPhone =
-                    (appt['clinic_phone'] ?? appt['phone'] ?? '')
-                        .toString()
-                        .trim();
-                final dateStr = (appt['appointment_date'] ?? '').toString();
-                final timeStr =
-                    (appt['time_slot'] ?? appt['appointment_time'] ?? '')
-                        .toString();
-                final statusStr =
-                    (appt['status'] ?? 'Scheduled').toString().toUpperCase();
-
-                return Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.only(bottom: 10),
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFF3F8FF),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: AppColors.primaryBlue.withValues(alpha: 0.14),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          const Icon(
-                            Icons.local_hospital_outlined,
-                            color: AppColors.primaryBlue,
-                            size: 18,
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                                MedicationReminder.formatDoctorName(docName),
-                              style: const TextStyle(
-                                color: AppColors.textPrimary,
-                                fontSize: 14,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                          _statusPill(
-                            label: statusStr,
-                            color: AppColors.primaryBlue,
-                            background: AppColors.white,
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '$specialty • $clinicName',
-                        style: const TextStyle(
-                          color: AppColors.textSecondary,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '$dateStr${timeStr.isNotEmpty ? ' • $timeStr' : ''}${appt['token_number'] != null ? ' • Token #${appt['token_number']}' : ''}',
-                        style: const TextStyle(
-                          color: AppColors.textPrimary,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      if (clinicPhone.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        InkWell(
-                          onTap: () =>
-                              launchUrl(Uri.parse('tel:$clinicPhone')),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const Icon(
-                                Icons.call_rounded,
-                                size: 14,
-                                color: AppColors.primaryGreen,
-                              ),
-                              const SizedBox(width: 5),
-                              Flexible(
-                                child: Text(
-                                  'Hospital Contact: $clinicPhone',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColors.primaryGreen,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: OutlinedButton.icon(
-                              onPressed: () => _open(
-                                '/patient/appointments/detail',
-                                arguments: appt,
-                              ),
-                              icon: const Icon(Icons.qr_code_rounded, size: 16),
-                              label: const FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text('Ticket & QR',
-                                    style: TextStyle(fontSize: 12)),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: OutlinedButton(
-                              onPressed: () => _open('/patient/queue/live'),
-                              child: const FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text('Live Queue',
-                                    style: TextStyle(fontSize: 12)),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (appt['id'] == _upcomingAppointment?['id']) ...[
-                        const SizedBox(height: 8),
-                        SizedBox(
-                          width: double.infinity,
-                          child: OutlinedButton.icon(
-                            key: const Key('smart_reschedule_btn'),
-                            onPressed: _handleOneTapReschedule,
-                            icon: const Icon(Icons.event_repeat_rounded,
-                                size: 16),
-                            label: const Text(
-                              'Reschedule / Free Slot',
-                              style: TextStyle(fontSize: 12),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                );
-              }).toList(),
+        child: InkWell(
+          key: key,
+          borderRadius: BorderRadius.circular(16),
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 96),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: AppColors.border),
             ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                customIcon ??
+                    Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(
+                        color: background,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Icon(icon, color: color, size: 21),
+                    ),
+                const SizedBox(height: 8),
+                Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AppColors.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1991,136 +1725,6 @@ class _PatientDashboardState extends State<PatientDashboard> {
     );
   }
 
-  Widget _buildEmergencyContactsCard() {
-    return _sectionCard(
-      title: 'Emergency Contacts',
-      icon: Icons.emergency_outlined,
-      trailing: TextButton(
-        onPressed: () => _open('/patient/emergency'),
-        child: Text(
-          _emergencyContacts.isEmpty ? 'Add' : 'Manage',
-          style: const TextStyle(
-            color: AppColors.primaryBlue,
-            fontSize: 12,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      ),
-      child: _emergencyContacts.isEmpty
-          ? InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: () => _open('/patient/emergency'),
-              child: Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFF5F5),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(
-                    color: AppColors.error.withValues(alpha: 0.16),
-                  ),
-                ),
-                child: const Row(
-                  children: [
-                    Icon(
-                      Icons.contact_phone_outlined,
-                      color: AppColors.error,
-                      size: 22,
-                    ),
-                    SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'No emergency contact added',
-                            style: TextStyle(
-                              color: AppColors.textPrimary,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          SizedBox(height: 3),
-                          Text(
-                            'Add a family member or caregiver for urgent alerts.',
-                            style: TextStyle(
-                              color: AppColors.textSecondary,
-                              fontSize: 11.5,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      color: AppColors.textSecondary,
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : Column(
-              children: _emergencyContacts.take(3).map((c) {
-                final name = (c['name'] ?? 'Contact').toString();
-                final relation = (c['relationship'] ?? '').toString().trim();
-                final phone = (c['phone'] ?? '').toString().trim();
-
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: AppColors.background,
-                    borderRadius: BorderRadius.circular(13),
-                  ),
-                  child: Row(
-                    children: [
-                      const CircleAvatar(
-                        radius: 17,
-                        backgroundColor: Color(0xFFFFEFF1),
-                        child: Icon(
-                          Icons.person_outline_rounded,
-                          color: AppColors.error,
-                          size: 18,
-                        ),
-                      ),
-                      const SizedBox(width: 11),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              relation.isNotEmpty ? '$name ($relation)' : name,
-                              style: const TextStyle(
-                                color: AppColors.textPrimary,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            if (phone.isNotEmpty) ...[
-                              const SizedBox(height: 2),
-                              Text(
-                                phone,
-                                style: const TextStyle(
-                                  color: AppColors.textSecondary,
-                                  fontSize: 11.5,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                );
-              }).toList(),
-            ),
-    );
-  }
-
-
-
-
-
   Widget _sectionCard({
 
     required String title,
@@ -2292,6 +1896,7 @@ class _PatientDashboardState extends State<PatientDashboard> {
               ),
               _bottomItem(
                 icon: Icons.auto_awesome_rounded,
+                customIcon: const CareFlowAiLogo(size: 24, showContainer: false),
                 label: 'CareFlow AI',
                 selected: false,
                 onTap: () => _open('/patient/ai-chat'),
@@ -2328,48 +1933,29 @@ class _PatientDashboardState extends State<PatientDashboard> {
 
 
   Widget _bottomItem({
-
     required IconData icon,
-
+    Widget? customIcon,
     required String label,
-
     required bool selected,
-
     required VoidCallback onTap,
-
   }) {
-
     return Expanded(
-
       child: InkWell(
-
         borderRadius: BorderRadius.circular(14),
-
         onTap: onTap,
-
         child: Padding(
-
-          padding: const EdgeInsets.symmetric(vertical: 5),
-
+          padding: const EdgeInsets.symmetric(vertical: 6),
           child: Column(
-
             mainAxisSize: MainAxisSize.min,
-
             children: [
-
-              Icon(
-
-                icon,
-
-                size: 22,
-
-                color: selected
-
-                    ? AppColors.primaryBlue
-
-                    : AppColors.textSecondary,
-
-              ),
+              customIcon ??
+                  Icon(
+                    icon,
+                    size: 22,
+                    color: selected
+                        ? AppColors.primaryBlue
+                        : AppColors.textSecondary,
+                  ),
 
               const SizedBox(height: 3),
 
@@ -2401,56 +1987,6 @@ class _PatientDashboardState extends State<PatientDashboard> {
             ],
 
           ),
-
-        ),
-
-      ),
-
-    );
-
-  }
-
-
-
-  Widget _statusPill({
-
-    required String label,
-
-    required Color color,
-
-    required Color background,
-
-  }) {
-
-    return Container(
-
-      padding: const EdgeInsets.symmetric(
-
-        horizontal: 9,
-
-        vertical: 5,
-
-      ),
-
-      decoration: BoxDecoration(
-
-        color: background,
-
-        borderRadius: BorderRadius.circular(20),
-
-      ),
-
-      child: Text(
-
-        label,
-
-        style: TextStyle(
-
-          color: color,
-
-          fontSize: 9.5,
-
-          fontWeight: FontWeight.w700,
 
         ),
 

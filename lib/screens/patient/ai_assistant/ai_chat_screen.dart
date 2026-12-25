@@ -8,11 +8,16 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
+import '../../../models/medication_reminder.dart';
 import '../../../services/ai_health_service.dart';
 import '../../../repositories/ai_daily_log_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
+import '../../../services/offline_sync_service.dart';
 import '../../../services/report_analysis_service.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
+import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/careflow_motion.dart';
 import '../../../widgets/nextgen_preventive_widgets.dart';
 import 'careflow_ai_widgets.dart';
 
@@ -353,24 +358,82 @@ class _AiChatScreenState extends State<AiChatScreen> {
   String get _todayIstStr => AiDailyLogRepository.currentIstDateStr();
 
   Future<void> _fetchLogs() async {
-    setState(() => _loading = true);
     final user = _currentUser();
-    if (user != null) {
-      final data = await _service.loadLogs(
-        patientId: user.id,
+    if (user == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+
+    // 1. Stale-while-revalidate: render cached Drift chat logs immediately.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getAiDailyLogs(
+        user.id,
         logDate: _selectedDateStr,
       );
-      if (mounted) {
+      if (cached.isNotEmpty && mounted) {
         setState(() {
-          _logs = data;
+          _logs = cached;
           _loading = false;
         });
         _service.updateCachedLogs(_logs);
         _scrollToBottom();
       }
-    } else {
-      if (mounted) setState(() => _loading = false);
+    } catch (_) {}
+
+    if (_logs.isEmpty && mounted) {
+      setState(() => _loading = true);
     }
+
+    // 2. Pull-after-push refresh when online.
+    if (OfflineSyncService.instance.isOnline.value) {
+      try {
+        await OfflineSyncService.instance.drainOutbox(
+          userId: user.id,
+          entityType: 'careflow_ai_daily_logs',
+        );
+        final data = await _service
+            .loadLogs(
+              patientId: user.id,
+              logDate: _selectedDateStr,
+            )
+            .timeout(OfflineSyncService.networkTimeout);
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          if (data.isNotEmpty) {
+            await db.upsertAiDailyLogs(user.id, data);
+          }
+          // Merge any still-pending offline messages so they stay visible.
+          final pending = (await db.getAiDailyLogs(
+            user.id,
+            logDate: _selectedDateStr,
+          ))
+              .where((r) => r['_pending_sync'] == true)
+              .toList();
+          final merged = [...data, ...pending];
+          if (mounted) {
+            setState(() {
+              _logs = merged;
+              _loading = false;
+            });
+            _service.updateCachedLogs(_logs);
+            _scrollToBottom();
+          }
+        } catch (_) {
+          if (mounted) {
+            setState(() {
+              _logs = data;
+              _loading = false;
+            });
+            _service.updateCachedLogs(_logs);
+            _scrollToBottom();
+          }
+        }
+        return;
+      } catch (_) {}
+    }
+
+    if (mounted) setState(() => _loading = false);
   }
 
   void _backToToday() {
@@ -589,6 +652,9 @@ class _AiChatScreenState extends State<AiChatScreen> {
         'biomarker_trends': result['biomarker_trends'],
       'log_date': result['log_date'],
       if (result['route'] != null) 'route': result['route'],
+      if (result['detected_language'] != null)
+        'detected_language': result['detected_language'],
+      if (result['language'] != null) 'language': result['language'],
       'created_at': savedLog?['created_at'] ?? DateTime.now().toIso8601String(),
       'is_error':
           result['is_error'] == true ||
@@ -674,9 +740,125 @@ class _AiChatScreenState extends State<AiChatScreen> {
     return result;
   }
 
+  Future<String?> _tryBuildOfflineInstantReply(String text) async {
+    final lower = text.toLowerCase().trim();
+    final nowUtc = DateTime.now().toUtc();
+    final ist = nowUtc.add(const Duration(hours: 5, minutes: 30));
+
+    // 1. IST time / date
+    if (RegExp(r'\b(what\s+time|current\s+time|time\s+is\s+it|ist\s+time|what\s+date|today.?s\s+date|what\s+day)\b')
+        .hasMatch(lower)) {
+      final dateLabel = MedicationReminder.formatIstDate(nowUtc);
+      final timeLabel = MedicationReminder.formatIstTime12h(nowUtc, padHour: true);
+      return 'It is **$timeLabel IST** on **$dateLabel**.';
+    }
+
+    // 2. Warm greeting using cached first name
+    if (RegExp(r'^(hi|hello|hey|good\s+morning|good\s+afternoon|good\s+evening|namaste)[!.? ]*$')
+        .hasMatch(lower)) {
+      final greeting = AiDailyLogRepository.istGreetingForNow(nowUtc);
+      final name = (_patientFirstName != null && _patientFirstName!.isNotEmpty)
+          ? ', $_patientFirstName'
+          : '';
+      return '$greeting$name! You are currently offline, so I can still show your saved IST time and today\'s medicines. Connect to the internet to ask medical questions.';
+    }
+
+    // 3. Cached today's medicines
+    if (RegExp(r'\b(today.?s\s+medic|my\s+medic|my\s+pill|my\s+tablet|scheduled\s+dose|reminder)\b')
+        .hasMatch(lower)) {
+      final user = _currentUser();
+      if (user == null) return null;
+      try {
+        final db = await CareFlowLocalDb.getInstance();
+        final remMaps = await db.getReminders(user.id, activeOnly: true);
+        if (remMaps.isEmpty) {
+          return 'No saved medicines found on this device yet. Connect once to sync your reminders.';
+        }
+        final lines = <String>[];
+        for (final m in remMaps) {
+          final rem = MedicationReminder.fromJson(m);
+          if (!rem.isDueOn(ist)) continue;
+          final times = rem.reminderTimes
+              .map((t) => MedicationReminder.formatTime12h(t))
+              .join(', ');
+          lines.add('- **${rem.medicineName}** (${rem.dosage}) — $times • ${rem.mealInstruction}');
+        }
+        if (lines.isEmpty) {
+          return 'You have no active medicine reminders scheduled for today in your saved data.';
+        }
+        return '**Today\'s saved medicines (offline):**\n${lines.join('\n')}';
+      } catch (_) {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
   Future<void> _sendMessage([String? presetMessage]) async {
     final text = (presetMessage ?? _controller.text).trim();
     if (text.isEmpty || _sending) return;
+
+    // Offline-first handling: instant local answers for IST/greeting/saved meds;
+    // otherwise queue the message with a clock icon (NEVER fabricate medical advice).
+    if (!OfflineSyncService.instance.isOnline.value) {
+      _controller.clear();
+      final instantReply = await _tryBuildOfflineInstantReply(text);
+      final nowIso = DateTime.now().toIso8601String();
+      if (instantReply != null) {
+        if (!mounted) return;
+        setState(() {
+          _isNewChatView = false;
+          _logs.add({
+            'raw_message': text,
+            'ai_reply': instantReply,
+            'structured_tags': const <String, dynamic>{'offline_local': true},
+            'saved_memories': const <Map<String, dynamic>>[],
+            'created_at': nowIso,
+            'is_optimistic': false,
+          });
+        });
+        _service.updateCachedLogs(_logs);
+        _scrollToBottom();
+        return;
+      }
+
+      final user = _currentUser();
+      if (user != null) {
+        final detectedOfflineLang = AiDailyLogRepository.detectMessageLanguage(
+          text,
+          fallback: _language,
+        );
+        final queuedRow = await OfflineSyncService.instance.queueAiChatMessage(
+          userId: user.id,
+          message: text,
+          logDate: _selectedDateStr ?? _todayIstStr,
+          language: detectedOfflineLang,
+          detailLevel: _detailLevel,
+        );
+        if (!mounted) return;
+        setState(() {
+          _isNewChatView = false;
+          _logs.add(queuedRow);
+        });
+        _service.updateCachedLogs(_logs);
+        _scrollToBottom();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              "You're offline — connect to ask CareFlow AI. Message queued to send automatically.",
+            ),
+          ),
+        );
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text("You're offline — connect to ask CareFlow AI."),
+          ),
+        );
+      }
+      return;
+    }
 
     final history = _buildHistory();
     _service.updateCachedLogs(_logs);
@@ -697,13 +879,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _scrollToBottom();
 
     try {
+      final detectedLang = AiDailyLogRepository.detectMessageLanguage(
+        text,
+        fallback: _language,
+      );
       final locationCtx = await _tryGetLocationContext();
       final rawResult = await _service.sendMessage(
         message: text,
         targetDate: _selectedDateStr,
         history: history,
         location: locationCtx,
-        language: _language,
+        language: detectedLang,
         detailLevel: _detailLevel,
       );
       final result = await _enrichResultWithEmergencyAndHospitals(
@@ -797,6 +983,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
     });
 
     try {
+      final detectedLang = AiDailyLogRepository.detectMessageLanguage(
+        cleanMsg,
+        fallback: _language,
+      );
       final locationCtx = await _tryGetLocationContext();
       final rawResult = (logId != null && logId.isNotEmpty)
           ? await _service.editAndRegenerateMessage(
@@ -805,7 +995,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
-              language: _language,
+              language: detectedLang,
               detailLevel: _detailLevel,
             )
           : await _service.sendMessage(
@@ -813,7 +1003,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
               targetDate: _selectedDateStr,
               history: history,
               location: locationCtx,
-              language: _language,
+              language: detectedLang,
               detailLevel: _detailLevel,
             );
       final result = await _enrichResultWithEmergencyAndHospitals(
@@ -1275,6 +1465,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
     final staged = _stagedAttachment;
     final promptText = _controller.text.trim();
     if (staged != null) {
+      if (!OfflineSyncService.instance.isOnline.value) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                "You're offline — connect to ask CareFlow AI to analyze a new report.",
+              ),
+            ),
+          );
+        }
+        return;
+      }
       setState(() => _stagedAttachment = null);
       await _analyzeAttachment(
         fileName: staged.fileName,
@@ -1518,6 +1720,10 @@ class _AiChatScreenState extends State<AiChatScreen> {
         });
         _scrollToBottom();
 
+        final detectedNoteLang = AiDailyLogRepository.detectMessageLanguage(
+          userNote.isNotEmpty ? userNote : displayFileName,
+          fallback: _language,
+        );
         extraction = await _reportService.uploadAndAnalyze(
           patientId: user.id,
           fileName: displayFileName,
@@ -1528,7 +1734,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
           retryReportId: retryReportId,
           retryExtractionId: retryExtractionId,
           retryLogId: retryLogId,
-          language: _language,
+          language: detectedNoteLang,
           detailLevel: _detailLevel,
           onStageChanged: (stage) {
             if (mounted) setState(() => _uploadStage = stage);
@@ -1828,23 +2034,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         ),
         title: Row(
           children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [AppColors.primaryBlue, Color(0xFF7C3AED)],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: const Icon(
-                Icons.auto_awesome_rounded,
-                color: Colors.white,
-                size: 20,
-              ),
-            ),
+            const CareFlowAiLogo(size: 36),
             const SizedBox(width: 10),
             Expanded(
               child: Column(
@@ -1962,18 +2152,6 @@ class _AiChatScreenState extends State<AiChatScreen> {
       ),
       body: Column(
         children: [
-          CareFlowLanguageAndDetailBar(
-            language: _language,
-            detailLevel: _detailLevel,
-            onLanguageChanged: (code) async {
-              setState(() => _language = code);
-              await CareFlowAiPreferences.saveLanguage(code);
-            },
-            onDetailLevelChanged: (level) async {
-              setState(() => _detailLevel = level);
-              await CareFlowAiPreferences.saveDetailLevel(level);
-            },
-          ),
           if (_isViewingPastDate && _selectedDate != null)
             _buildDateFilterBanner(),
           Expanded(
@@ -2044,26 +2222,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  colors: [
-                    AppColors.primaryBlue.withValues(alpha: 0.14),
-                    const Color(0xFF7C3AED).withValues(alpha: 0.14),
-                  ],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(
-                Icons.auto_awesome_rounded,
-                size: 36,
-                color: AppColors.primaryBlue,
-              ),
-            ),
+            const CareFlowAiLogo(size: 72),
             const SizedBox(height: 16),
             Text(
               _isViewingPastDate && _selectedDateStr != null
@@ -2601,7 +2760,14 @@ class _AiChatScreenState extends State<AiChatScreen> {
                               CareFlowListenButton(
                                 utteranceId: 'chat_ai_${log['id'] ?? index}',
                                 text: aiReply,
-                                languageCode: _language,
+                                languageCode: (log['detected_language'] ??
+                                        log['language'] ??
+                                        AiDailyLogRepository
+                                            .detectMessageLanguage(
+                                          aiReply,
+                                          fallback: _language,
+                                        ))
+                                    .toString(),
                               ),
                               const SizedBox(width: 4),
                               Tooltip(
@@ -3131,7 +3297,26 @@ class _AiChatScreenState extends State<AiChatScreen> {
         builder: (ctx, setSheetState) {
           if (sheetLoading && !loadStarted && user != null) {
             loadStarted = true;
-            _service.listPastChatDates(patientId: user.id).then((list) {
+            Future<List<Map<String, dynamic>>> loadDates() async {
+              if (!OfflineSyncService.instance.isOnline.value) {
+                try {
+                  final db = await CareFlowLocalDb.getInstance();
+                  return await db.getAiPastChatDates(user.id);
+                } catch (_) {
+                  return const [];
+                }
+              }
+              final remote = await _service.listPastChatDates(patientId: user.id);
+              if (remote.isNotEmpty) return remote;
+              try {
+                final db = await CareFlowLocalDb.getInstance();
+                return await db.getAiPastChatDates(user.id);
+              } catch (_) {
+                return const [];
+              }
+            }
+
+            loadDates().then((list) {
               if (ctx.mounted) {
                 setSheetState(() {
                   pastDates = list;
@@ -3442,20 +3627,20 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   child: IconButton(
                     key: const Key('ai_chat_plus_btn'),
                     constraints: const BoxConstraints.tightFor(
-                      width: 38,
-                      height: 38,
+                      width: 48,
+                      height: 48,
                     ),
                     padding: EdgeInsets.zero,
                     icon: const Icon(
-                      Icons.add_rounded,
+                      Icons.attach_file_rounded,
                       color: Color(0xFF0F172A),
                       size: 22,
                     ),
-                    tooltip: 'Attach medical image or report',
+                    tooltip: 'Attach or Camera',
                     onPressed: _sending ? null : _openAttachmentSheet,
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
                 Expanded(
                   child: TextField(
                     key: const Key('ai_chat_input_field'),
@@ -3470,7 +3655,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       color: AppColors.textPrimary,
                     ),
                     decoration: const InputDecoration(
-                      hintText: 'Ask CareFlow AI...',
+                      hintText: 'Ask CareFlow AI anything...',
                       hintStyle: TextStyle(
                         fontSize: 14,
                         color: AppColors.textSecondary,
@@ -3479,12 +3664,12 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       isDense: true,
                       contentPadding: EdgeInsets.symmetric(
                         horizontal: 4,
-                        vertical: 9,
+                        vertical: 12,
                       ),
                     ),
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
                 Material(
                   color: _listening
                       ? AppColors.error.withValues(alpha: 0.14)
@@ -3493,8 +3678,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                   child: IconButton(
                     key: const Key('ai_chat_voice_btn'),
                     constraints: const BoxConstraints.tightFor(
-                      width: 38,
-                      height: 38,
+                      width: 48,
+                      height: 48,
                     ),
                     padding: EdgeInsets.zero,
                     icon: Icon(
@@ -3502,17 +3687,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
                       color: _listening
                           ? AppColors.error
                           : AppColors.textSecondary,
-                      size: 21,
+                      size: 22,
                     ),
                     tooltip: _listening ? 'Stop voice input' : 'Voice input',
                     onPressed: _sending ? null : _toggleVoiceInput,
                   ),
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 160),
-                  width: 38,
-                  height: 38,
+                  width: 48,
+                  height: 48,
                   decoration: BoxDecoration(
                     gradient: canSend
                         ? const LinearGradient(
@@ -3529,8 +3714,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                     padding: EdgeInsets.zero,
                     icon: _sending
                         ? const SizedBox(
-                            width: 17,
-                            height: 17,
+                            width: 18,
+                            height: 18,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
                               color: Colors.white,
@@ -3541,7 +3726,7 @@ class _AiChatScreenState extends State<AiChatScreen> {
                             color: canSend
                                 ? Colors.white
                                 : AppColors.textSecondary,
-                            size: 20,
+                            size: 22,
                           ),
                     onPressed: canSend ? _handleSendOrAnalyze : null,
                   ),
@@ -3673,54 +3858,26 @@ class _ThinkingIndicatorState extends State<_ThinkingIndicator>
           ),
         ],
       ),
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
-          return Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Transform.scale(
-                scale: 0.9 + 0.15 * (0.5 - (_controller.value - 0.5).abs()),
-                child: const Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 16,
-                  color: Color(0xFF7C3AED),
-                ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CareFlowAiLogo(size: 18, showContainer: false),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              widget.stageText ?? 'Thinking…',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: AppColors.textSecondary,
               ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  widget.stageText ?? 'Checking…',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 4),
-              for (int i = 0; i < 3; i++)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                  child: Opacity(
-                    opacity: (((_controller.value * 3 - i) % 3) < 1.2)
-                        ? 1.0
-                        : 0.28,
-                    child: Container(
-                      width: 5,
-                      height: 5,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF7C3AED),
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          );
-        },
+            ),
+          ),
+          const SizedBox(width: 6),
+          const CareFlowThinkingDots(color: Color(0xFF4F46E5), dotSize: 5.5),
+        ],
       ),
     );
   }

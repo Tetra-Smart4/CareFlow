@@ -259,17 +259,52 @@ class MedicationReminderRepository {
     }
   }
 
-  /// Deletes a patient-added reminder. If the database non-deletion trigger
-  /// protects linked historical dose logs, safely pauses it (`is_active = false`).
-  Future<void> deleteReminder(String reminderId) async {
+  /// Soft-removes/archives a reminder while preserving ALL historical `medication_dose_logs`.
+  Future<void> softRemoveReminder(String reminderId) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
     try {
       await _client
           .from('medication_reminders')
-          .delete()
+          .update({'is_active': false, 'removed_at': nowIso})
           .eq('id', reminderId);
     } catch (_) {
-      await setReminderActive(reminderId, false);
+      await _client
+          .from('medication_reminders')
+          .update({'is_active': false})
+          .eq('id', reminderId);
     }
+    await supersedePendingLogs(reminderId);
+  }
+
+  /// Fetches full day-by-day `medication_dose_logs` history for a single reminder/medicine.
+  Future<List<Map<String, dynamic>>> listDoseLogsForMedicine({
+    required String patientId,
+    String? reminderId,
+    String? medicineName,
+    int limit = 120,
+  }) async {
+    try {
+      var q = _client
+          .from('medication_dose_logs')
+          .select()
+          .eq('patient_id', patientId);
+      if (reminderId != null && reminderId.isNotEmpty) {
+        q = q.eq('reminder_id', reminderId);
+      } else if (medicineName != null && medicineName.trim().isNotEmpty) {
+        q = q.ilike('medicine_name', medicineName.trim());
+      }
+      final rows = await q.order('scheduled_at', ascending: false).limit(limit);
+      return List<Map<String, dynamic>>.from(rows);
+    } catch (e) {
+      debugPrint('listDoseLogsForMedicine fallback: $e');
+      return const [];
+    }
+  }
+
+  /// Deletes a patient-added reminder. If the database non-deletion trigger
+  /// protects linked historical dose logs, safely pauses it (`is_active = false`).
+  Future<void> deleteReminder(String reminderId) async {
+    await softRemoveReminder(reminderId);
   }
 
   /// Calls the idempotent Supabase RPC that populates pending `medication_dose_logs`.

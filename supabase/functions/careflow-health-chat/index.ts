@@ -3,6 +3,7 @@ import {
   buildGeminiGenerateUrl,
   buildGeminiThinkingConfig,
   detailLevelInstruction,
+  detectMessageLanguage,
   extractGeminiCandidateInfo,
   fetchWithTotalTimeout,
   getChatModels,
@@ -33,10 +34,10 @@ import {
   type BiomarkerTrendDiff,
 } from "../_shared/biomarkers.ts";
 
-const CHAT_PER_CALL_TIMEOUT_MS = 10000;
-const CHAT_SUMMARY_TIMEOUT_MS = 6000;
-const CHAT_TOTAL_BUDGET_MS = 18000;
-const DB_QUERY_TIMEOUT_MS = 3500;
+const CHAT_PER_CALL_TIMEOUT_MS = 6000;
+const CHAT_SUMMARY_TIMEOUT_MS = 4800;
+const CHAT_TOTAL_BUDGET_MS = 11500;
+const DB_QUERY_TIMEOUT_MS = 2800;
 
 const VALID_MODES = new Set([
   "general_question",
@@ -1350,8 +1351,9 @@ async function stage2Retrieve(params: {
   supabaseClient: ReturnType<typeof createClient>;
   patientId: string;
   understand: UnderstandResult;
+  userMessage?: string;
 }) {
-  const { supabaseClient, patientId, understand } = params;
+  const { supabaseClient, patientId, understand, userMessage = "" } = params;
   const {
     dateRange,
     medicineHints,
@@ -1389,6 +1391,11 @@ async function stage2Retrieve(params: {
     !isPersonalHealthSummaryIntent &&
     (isMedicineIntent || medicineHints.length > 0) &&
     medOrClauses.length > 0;
+
+  const isLifetimeVaultQuery =
+    /\b(all\s+my|every\s+report|childhood|since\s+child|whole\s+history|complete\s+history|full\s+history|from\s+beginning|over\s+the\s+years|lifetime|timeline|urine|thyroid|imaging|x-?ray|mri|ct\s+scan|bills?|receipts?|prescription)\b/i.test(
+      `${userMessage} ${understand.dateRange.label ?? ""}`,
+    );
 
   const settledQueries = await Promise.allSettled([
     // LAYER 1: Identity
@@ -1575,30 +1582,30 @@ async function stage2Retrieve(params: {
         )
       : Promise.resolve([]),
 
-    // LAYER 3: Linked Reports & Extractions (up to 25 newest first, full structured JSON)
+    // LAYER 3: Permanent Multi-Report Vault (returns up to 200 matching records so older reports are never lost)
     safeQueryRows(
       "careflow_reports",
       supabaseClient
         .from("careflow_reports")
         .select(
-          "id, title, report_type, report_date, lab_name, description, summary, diagnosis, medicines, extracted_data, structured_data, storage_path, file_url, mime_type, extraction_id, consultation_id, created_at",
+          "id, title, report_type, report_category, report_date, report_time, patient_age_at_report, doctor_name, lab_name, clinic_or_lab_name, description, summary, diagnosis, diagnosis_summary, doctor_notes_verbatim, medicines, medicines_json, extracted_data, structured_data, storage_path, file_url, mime_type, extraction_id, consultation_id, created_at",
         )
         .eq("patient_id", patientId)
         .order("report_date", { ascending: false })
-        .limit(25),
+        .limit(isLifetimeVaultQuery ? 200 : 100),
     ),
-    // Report extractions include structured lab details, review_status, confidence & canonical_metrics
+    // Report extractions include full structured vault fields (never capped at 10)
     safeQueryRows(
       "careflow_report_extractions",
       supabaseClient
         .from("careflow_report_extractions")
         .select(
-          "id, report_id, file_name, storage_path, mime_type, report_date, report_type, lab_name, diagnosis, medicines, plain_summary, extracted_metrics, canonical_metrics, review_status, extraction_confidence, flagged_findings, raw_text, extracted_data, structured_data, created_at",
+          "id, report_id, file_name, storage_path, mime_type, report_date, report_time, report_type, report_category, patient_age_at_report, doctor_name, lab_name, clinic_or_lab_name, diagnosis, diagnosis_summary, doctor_notes_verbatim, medicines, medicines_json, plain_summary, extracted_metrics, canonical_metrics, review_status, extraction_confidence, flagged_findings, raw_text, extracted_data, structured_data, created_at",
         )
         .eq("patient_id", patientId)
         .neq("review_status", "rejected")
         .order("report_date", { ascending: false })
-        .limit(25),
+        .limit(isLifetimeVaultQuery ? 200 : 100),
     ),
     rangeStart && rangeEnd
       ? safeQueryRows(
@@ -1766,7 +1773,7 @@ async function stage2Retrieve(params: {
       supabaseClient
         .from("early_risk_alerts")
         .select(
-          "id, report_id, risk_category, risk_level, marker_comparison, plain_summary, numbered_actions, recommended_specialty, doctor_reviewed, created_at",
+          "id, report_id, risk_category, risk_level, status, resolved_at, resolution_note, marker_comparison, plain_summary, numbered_actions, recommended_specialty, doctor_reviewed, created_at",
         )
         .eq("patient_id", patientId)
         .order("created_at", { ascending: false })
@@ -1815,7 +1822,10 @@ async function stage2Retrieve(params: {
   const medicationRemindersRes = unwrapSettledRows(settledQueries[27]);
   const medicationDoseLogsRes = unwrapSettledRows(settledQueries[28]);
   const rangeMedicationDoseLogsRes = unwrapSettledRows(settledQueries[29]);
-  const earlyRiskAlertsRes = unwrapSettledRows(settledQueries[30]);
+  const earlyRiskAlertsRes = unwrapSettledRows(settledQueries[30]).filter((a) => {
+    const st = String(a.status ?? "active").trim().toLowerCase();
+    return st !== "resolved" && st !== "dismissed";
+  });
   const symptomTriageLogsRes = unwrapSettledRows(settledQueries[31]);
 
   // Fetch doctor profile names if doctor matches are relevant
@@ -2679,7 +2689,10 @@ function buildPersonalHealthDigest(
       daily_advice: tips.slice(0, 3).join(" "),
       has_abnormal_report_or_alert: hasAbnormalOrAlert,
       biomarker_trends: retrieved.biomarkerTrends.slice(0, 6).map((t) => t.citation),
-      open_early_risk_alerts: retrieved.earlyRiskAlerts.filter((a) => a.doctor_reviewed !== true).length,
+      open_early_risk_alerts: retrieved.earlyRiskAlerts.filter((a) => {
+        const st = String(a.status ?? "active").trim().toLowerCase();
+        return st === "active" || st === "booked";
+      }).length,
       counts: {
         conditions: conditionLabels.length,
         recent_first_person_symptoms: recentSymptomLabels.length,
@@ -3878,7 +3891,8 @@ Deno.serve(async (req: Request) => {
     const clientLocalTime = body.local_time
       ? body.local_time.toString().trim()
       : null;
-    const language = normalizeLanguage(body.language);
+    // Auto-detect English, Telugu, or Hindi directly from user message (zero visible selector chips!)
+    const language = detectMessageLanguage(message, normalizeLanguage(body.language));
     const detailLevel = normalizeDetailLevel(body.detail_level);
     const editLogId = body.edit_log_id
       ? body.edit_log_id.toString().trim()
@@ -3889,6 +3903,7 @@ Deno.serve(async (req: Request) => {
     }
 
     const requestStartMs = Date.now();
+    const routerStartMs = Date.now();
     const now = new Date();
     const istParts = getIstDateParts(now);
     const nowIso = now.toISOString();
@@ -3901,6 +3916,7 @@ Deno.serve(async (req: Request) => {
     // FAST INTENT ROUTER (instant <200ms replies, zero stale 30-day memory!)
     // =========================================================================
     const fastMatch = !editLogId ? classifyFastRoute(message) : null;
+    const routerMs = Date.now() - routerStartMs;
     if (fastMatch) {
       let fastReply = "";
       let fastMode = "casual_chat";
@@ -3971,7 +3987,8 @@ Deno.serve(async (req: Request) => {
       } else if (fastMatch.route === "memory_resolved") {
         fastMode = "health_update";
         const kw = sanitizePostgrestFilterValue(fastMatch.resolvedKeyword ?? "");
-        if (kw.length >= 3) {
+        let resolvedAlertCount = 0;
+        if (kw.length >= 3 && kw !== "doctor_visit" && kw !== "alert") {
           const { data: matchedRows } = await supabaseClient
             .from("careflow_patient_health_memory")
             .select("id, condition_label")
@@ -3993,17 +4010,60 @@ Deno.serve(async (req: Request) => {
             resolvedCount = ids.length;
           }
         }
-        fastReply = resolvedCount > 0
+        // Conversational resolution of stale early_risk_alerts ("My hemoglobin is normal now", "I already visited the doctor")
+        if (fastMatch.resolvesAlert || kw === "doctor_visit" || kw === "alert") {
+          try {
+            const { data: openAlerts } = await supabaseClient
+              .from("early_risk_alerts")
+              .select("id, risk_category, plain_summary, marker_comparison, status")
+              .eq("patient_id", patientId)
+              .in("status", ["active", "booked"])
+              .limit(20);
+            if (Array.isArray(openAlerts) && openAlerts.length > 0) {
+              const targetIds = openAlerts
+                .filter((a) => {
+                  if (kw === "doctor_visit" || kw === "alert") return true;
+                  const hay = `${a.risk_category ?? ""} ${a.plain_summary ?? ""} ${JSON.stringify(a.marker_comparison ?? [])}`.toLowerCase();
+                  return hay.includes(kw);
+                })
+                .map((a) => String(a.id));
+              if (targetIds.length > 0) {
+                await supabaseClient
+                  .from("early_risk_alerts")
+                  .update({
+                    status: "resolved",
+                    resolved_at: nowIso,
+                    resolution_note: fastMatch.visitedDoctor
+                      ? "Patient visited doctor (confirmed in CareFlow AI)"
+                      : `Patient marked ${kw} normal/resolved in CareFlow AI`,
+                  })
+                  .eq("patient_id", patientId)
+                  .in("id", targetIds);
+                resolvedAlertCount = targetIds.length;
+                resolvedCount += resolvedAlertCount;
+              }
+            }
+          } catch (_) {}
+        }
+        fastReply = resolvedAlertCount > 0
           ? (language === "te"
-              ? `చాలా మంచి వార్త! మీ పాత "${fastMatch.resolvedKeyword}" నోట్‌ను ముగిసినట్లుగా అప్‌డేట్ చేశాను.`
+              ? "చాలా మంచి వార్త! మీ పాత హెల్త్ అలర్ట్‌ను పూర్తయినట్లుగా మార్క్ చేశాను. ఇకపై Book Now చూపించదు."
               : language === "hi"
-                ? `बहुत अच्छी खबर! मैंने आपके पुराने "${fastMatch.resolvedKeyword}" नोट को ठीक हुआ मार्क कर दिया है।`
-                : `Glad to hear that! I marked your past "${fastMatch.resolvedKeyword}" note as resolved so it will not come up anymore.`)
-          : (language === "te"
-              ? "చాలా మంచి వార్త! మీరు బాగున్నందుకు సంతోషంగా ఉంది."
-              : language === "hi"
-                ? "बहुत अच्छी खबर! यह जानकर खुशी हुई कि आप बेहतर महसूस कर रहे हैं।"
-                : "Glad to hear you are feeling better!");
+                ? "बहुत अच्छी खबर! मैंने आपके पुराने हेल्थ अलर्ट को ठीक/हल हुआ मार्क कर दिया है। अब Book Now नहीं दिखेगा।"
+                : fastMatch.visitedDoctor
+                  ? "Glad you visited the doctor! I marked your open health alert as resolved so it will not repeat Book Now."
+                  : `Glad to hear your ${kw} is better! I marked your open health alert as resolved so it will not repeat Book Now.`)
+          : resolvedCount > 0
+            ? (language === "te"
+                ? `చాలా మంచి వార్త! మీ పాత "${fastMatch.resolvedKeyword}" నోట్‌ను ముగిసినట్లుగా అప్‌డేట్ చేశాను.`
+                : language === "hi"
+                  ? `बहुत अच्छी खबर! मैंने आपके पुराने "${fastMatch.resolvedKeyword}" नोट को ठीक हुआ मार्क कर दिया है।`
+                  : `Glad to hear that! I marked your past "${fastMatch.resolvedKeyword}" note as resolved so it will not come up anymore.`)
+            : (language === "te"
+                ? "చాలా మంచి వార్త! మీరు బాగున్నందుకు సంతోషంగా ఉంది."
+                : language === "hi"
+                  ? "बहुत अच्छी खबर! यह जानकर खुशी हुई कि आप बेहतर महसूस कर रहे हैं।"
+                  : "Glad to hear you are feeling better!");
       }
 
       const fastTags = {
@@ -4037,10 +4097,15 @@ Deno.serve(async (req: Request) => {
       console.log(
         JSON.stringify({
           fn: "careflow-health-chat",
+          event: "timing",
           route: fastRoute,
+          language,
           model: "none",
           status: 200,
-          elapsed_ms: elapsedMs,
+          router_ms: routerMs,
+          db_fetch_ms: 0,
+          llm_attempt_ms: 0,
+          total_ms: elapsedMs,
           fallback_reason: null,
         }),
       );
@@ -4051,6 +4116,7 @@ Deno.serve(async (req: Request) => {
         elapsed_ms: elapsedMs,
         mode: fastMode,
         language,
+        detected_language: language,
         detail_level: detailLevel,
         person_scope: "first_person",
         response: fastReply,
@@ -4099,12 +4165,15 @@ Deno.serve(async (req: Request) => {
     });
     fallbackUnderstand = understand;
 
-    // STAGE 2: RETRIEVE
+    // STAGE 2: RETRIEVE (with non-PHI timing measurement)
+    const dbFetchStartMs = Date.now();
     const retrievedRaw = await stage2Retrieve({
       supabaseClient,
       patientId,
       understand,
+      userMessage: message,
     });
+    const dbFetchMs = Date.now() - dbFetchStartMs;
 
     // Apply 14/30-day freshness guard to health memory & living AI memory so
     // stale colds/one-off allergies never leak into unrelated prompts.
@@ -4143,25 +4212,60 @@ Deno.serve(async (req: Request) => {
     fallbackDigest = personalDigest;
 
     // STAGE 3: RESPOND
+    // Permanent multi-report vault matching: when user asks by category (urine, thyroid, blood,
+    // prescription, imaging, bill) or lifetime history ("from childhood", "all my reports"),
+    // include ALL matching records instead of capping at the latest 10!
+    const lowerPromptMsg = message.toLowerCase();
+    const vaultCategoriesRequested: string[] = [];
+    if (/\b(urine|urinalysis|pus\s*cell)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("urine");
+    if (/\b(thyroid|tsh|t3|t4)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("thyroid");
+    if (/\b(blood|cbc|hemoglobin|haemoglobin|platelet|hba1c|sugar|glucose|lipid|liver|kidney)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("blood");
+    if (/\b(prescription|rx|medicines?\s+history|past\s+medicines?)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("prescription");
+    if (/\b(x-?ray|mri|ct\s*scan|ultrasound|scan|imaging)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("imaging");
+    if (/\b(bill|receipt|invoice|expense|cost)\b/i.test(lowerPromptMsg)) vaultCategoriesRequested.push("bill");
+    const wantsAllHistory = /\b(all\s+my|every\s+report|childhood|since\s+child|whole\s+history|complete\s+history|full\s+history|from\s+beginning|over\s+the\s+years|lifetime|timeline)\b/i.test(lowerPromptMsg);
+
+    const matchesVaultFilter = (r: Record<string, unknown>) => {
+      if (wantsAllHistory) return true;
+      if (vaultCategoriesRequested.length === 0) return false;
+      const cat = String(r.report_category ?? "").toLowerCase();
+      if (cat && vaultCategoriesRequested.includes(cat)) return true;
+      const hay = `${r.title ?? ""} ${r.report_type ?? ""} ${r.file_name ?? ""} ${r.diagnosis ?? ""} ${r.diagnosis_summary ?? ""} ${r.plain_summary ?? ""}`.toLowerCase();
+      return vaultCategoriesRequested.some((c) => hay.includes(c));
+    };
+
+    const selectedReportsMeta =
+      wantsAllHistory || vaultCategoriesRequested.length > 0
+        ? retrieved.reportsMeta.filter(matchesVaultFilter)
+        : retrieved.reportsMeta.slice(0, 6);
+    const selectedReportExtractions =
+      wantsAllHistory || vaultCategoriesRequested.length > 0
+        ? retrieved.reports.filter(matchesVaultFilter)
+        : retrieved.reports.slice(0, 6);
+
     // Keep prompt payloads compact so serialization never bloats LLM latency
-    const promptReportsMeta = retrieved.reportsMeta.slice(0, 10).map((r) => ({
+    const promptReportsMeta = selectedReportsMeta.map((r) => ({
       id: r.id,
       title: r.title,
-      report_type: r.report_type,
+      category: r.report_category || r.report_type,
       report_date: r.report_date,
-      lab_name: r.lab_name,
+      age: r.patient_age_at_report,
+      doctor: r.doctor_name,
+      lab: r.clinic_or_lab_name || r.lab_name,
+      diagnosis: r.diagnosis_summary || r.diagnosis,
+      medicines: r.medicines_json || r.medicines,
       summary: r.summary,
-      diagnosis: r.diagnosis,
-      medicines: r.medicines,
     }));
-    const promptReportExtractions = retrieved.reports.slice(0, 10).map((r) => ({
+    const promptReportExtractions = selectedReportExtractions.map((r) => ({
       id: r.id,
       file_name: r.file_name,
+      category: r.report_category || r.report_type,
       report_date: r.report_date,
-      report_type: r.report_type,
-      lab_name: r.lab_name,
-      diagnosis: r.diagnosis,
-      medicines: r.medicines,
+      age: r.patient_age_at_report,
+      doctor: r.doctor_name,
+      lab: r.clinic_or_lab_name || r.lab_name,
+      diagnosis: r.diagnosis_summary || r.diagnosis,
+      medicines: r.medicines_json || r.medicines,
       plain_summary: r.plain_summary,
       flagged_findings: r.flagged_findings,
       extracted_metrics: Array.isArray(r.extracted_metrics)
@@ -4336,6 +4440,8 @@ SAFETY & PERSISTENCE RULES:
       understand.isMedicineIntent && retrieved.medicineMatches.length > 0;
 
     const llmDeadlineMs = Date.now() + CHAT_TOTAL_BUDGET_MS;
+    const llmStartMs = Date.now();
+    let llmAttemptMs = 0;
     let truncationDetected = false;
     let safetyBlocked = false;
     let modelUsed = "none";
@@ -4385,6 +4491,7 @@ SAFETY & PERSISTENCE RULES:
       safetyBlocked = geminiResult.isBlocked;
       llmStatus = geminiResult.lastStatus;
       fallbackReason = geminiResult.fallbackReason;
+      llmAttemptMs = Date.now() - llmStartMs;
       if (geminiResult.modelUsed) modelUsed = geminiResult.modelUsed;
 
       if (geminiResult && geminiResult.text && !geminiResult.isTruncated && !geminiResult.isBlocked) {
@@ -4916,10 +5023,15 @@ SAFETY & PERSISTENCE RULES:
     console.log(
       JSON.stringify({
         fn: "careflow-health-chat",
+        event: "timing",
         route: finalRoute,
+        language,
         model: modelUsed,
         status: llmStatus ?? (isAiError ? 503 : 200),
-        elapsed_ms: elapsedMs,
+        router_ms: routerMs,
+        db_fetch_ms: dbFetchMs,
+        llm_attempt_ms: llmAttemptMs,
+        total_ms: elapsedMs,
         fallback_reason: fallbackReason,
       }),
     );
@@ -4932,6 +5044,13 @@ SAFETY & PERSISTENCE RULES:
       elapsed_ms: elapsedMs,
       mode,
       language,
+      detected_language: language,
+      timing_ms: {
+        router_ms: routerMs,
+        db_fetch_ms: dbFetchMs,
+        llm_attempt_ms: llmAttemptMs,
+        total_ms: elapsedMs,
+      },
       detail_level: detailLevel,
       truncation_detected: truncationDetected,
       safety_blocked: safetyBlocked,

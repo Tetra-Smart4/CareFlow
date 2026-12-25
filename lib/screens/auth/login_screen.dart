@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/utils/phone_utils.dart';
 import '../../services/auth_service.dart';
 
 enum LoginRole {
@@ -11,12 +12,20 @@ enum LoginRole {
   staff,
 }
 
+typedef LoginHandler = Future<AuthResult> Function({
+  required String identifier,
+  required String password,
+  String? expectedRole,
+});
+
 class LoginScreen extends StatefulWidget {
   final LoginRole initialRole;
+  final LoginHandler? onLoginForTesting;
 
   const LoginScreen({
     super.key,
     this.initialRole = LoginRole.patient,
+    this.onLoginForTesting,
   });
 
   @override
@@ -26,11 +35,12 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
 
-  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _identifierController = TextEditingController();
   final TextEditingController _passwordController = TextEditingController();
 
   bool _isLoading = false;
   bool _obscurePassword = true;
+  String? _inlineError;
 
   late LoginRole _selectedRole;
 
@@ -38,13 +48,21 @@ class _LoginScreenState extends State<LoginScreen> {
   void initState() {
     super.initState();
     _selectedRole = widget.initialRole;
+    _identifierController.addListener(() {
+      if (mounted) setState(() {});
+    });
   }
 
   @override
   void dispose() {
-    _emailController.dispose();
+    _identifierController.dispose();
     _passwordController.dispose();
     super.dispose();
+  }
+
+  bool get _typingPhone {
+    final text = _identifierController.text.trim();
+    return text.isNotEmpty && !text.contains('@') && RegExp(r'^[\d+\s\-()]+$').hasMatch(text);
   }
 
   String get _roleTitle {
@@ -96,23 +114,34 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
-    final email = AuthService.normalizeEmail(_emailController.text);
+    final rawIdentifier = _identifierController.text.trim();
+    final identifier = rawIdentifier.contains('@')
+        ? AuthService.normalizeEmail(rawIdentifier)
+        : (PhoneUtils.normalizePhoneIn(rawIdentifier) ?? rawIdentifier);
     final password = _passwordController.text;
 
     FocusScope.of(context).unfocus();
 
     setState(() {
       _isLoading = true;
+      _inlineError = null;
     });
 
     bool loginCompleted = false;
 
     try {
-      final result = await AuthService().login(
-        email: email,
-        password: password,
-        expectedRole: _roleToDatabaseValue(_selectedRole),
-      );
+      final expectedRole = _roleToDatabaseValue(_selectedRole);
+      final result = widget.onLoginForTesting != null
+          ? await widget.onLoginForTesting!(
+              identifier: identifier,
+              password: password,
+              expectedRole: expectedRole,
+            )
+          : await AuthService().login(
+              identifier: identifier,
+              password: password,
+              expectedRole: expectedRole,
+            );
 
       if (!mounted) {
         return;
@@ -120,19 +149,23 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if (!result.success) {
         _showError(
-          result.error ?? 'Unable to sign in with these credentials.',
+          result.error ?? AuthService.genericInvalidCredentialsMessage,
         );
         return;
       }
 
       loginCompleted = true;
 
-      Navigator.pushNamedAndRemoveUntil(
-        context,
-        result.destinationRoute ?? '/patient/dashboard',
-        (route) => false,
-        arguments: result.destinationArgs,
-      );
+      if (widget.onLoginForTesting == null) {
+        Navigator.pushNamedAndRemoveUntil(
+          context,
+          result.destinationRoute ?? '/patient/dashboard',
+          (route) => false,
+          arguments: result.destinationArgs,
+        );
+      } else {
+        setState(() => _isLoading = false);
+      }
     } on AuthException catch (error) {
       if (!mounted) {
         return;
@@ -157,6 +190,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   void _showError(String message) {
+    setState(() => _inlineError = message);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
@@ -376,8 +410,45 @@ class _LoginScreenState extends State<LoginScreen> {
 
                           const SizedBox(height: 24),
 
+                          if (_inlineError != null) ...[
+                            Container(
+                              key: const Key('login_error_banner'),
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFFEF2F2),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: const Color(0xFFFCA5A5),
+                                ),
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Icon(
+                                    Icons.error_outline_rounded,
+                                    color: Color(0xFFDC2626),
+                                    size: 18,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      _inlineError!,
+                                      style: const TextStyle(
+                                        color: Color(0xFF991B1B),
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.35,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 18),
+                          ],
+
                           const Text(
-                            'Email',
+                            'Email or Phone number',
                             style: TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w700,
@@ -389,39 +460,75 @@ class _LoginScreenState extends State<LoginScreen> {
 
                           TextFormField(
                             key: const Key('email_field'),
-                            controller: _emailController,
+                            controller: _identifierController,
                             enabled: !_isLoading,
-                            keyboardType:
-                                TextInputType.emailAddress,
-                            textInputAction:
-                                TextInputAction.next,
+                            keyboardType: TextInputType.emailAddress,
+                            textInputAction: TextInputAction.next,
                             autofillHints: const [
+                              AutofillHints.username,
                               AutofillHints.email,
+                              AutofillHints.telephoneNumber,
                             ],
                             decoration: _inputDecoration(
-                              hintText: 'e.g., aarav.sharma@gmail.com',
-                              prefixIcon:
-                                  Icons.email_outlined,
+                              hintText: 'e.g., 98765 43210 or aarav@gmail.com',
+                              prefixIcon: _typingPhone
+                                  ? Icons.phone_android_rounded
+                                  : Icons.person_outline_rounded,
                               primaryBlue: primaryBlue,
+                              suffixIcon: _typingPhone
+                                  ? Padding(
+                                      padding: const EdgeInsets.only(right: 10),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFEAF4FF),
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: const Text(
+                                          '+91',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: primaryBlue,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                  : null,
                             ),
                             validator: (value) {
-                              final email =
-                                  value?.trim() ?? '';
-
-                              if (email.isEmpty) {
-                                return 'Please enter your email';
+                              final input = value?.trim() ?? '';
+                              if (input.isEmpty) {
+                                return 'Please enter your email or phone number';
                               }
-
-                              final emailRegex = RegExp(
-                                r'^[^@\s]+@[^@\s]+\.[^@\s]+$',
-                              );
-
-                              if (!emailRegex.hasMatch(email)) {
-                                return 'Please enter a valid email';
+                              if (input.contains('@')) {
+                                if (!PhoneUtils.looksLikeEmail(input)) {
+                                  return 'Please enter a valid email address';
+                                }
+                                return null;
                               }
-
+                              if (!PhoneUtils.looksLikePhone(input) ||
+                                  PhoneUtils.normalizePhoneIn(input) == null) {
+                                return 'Enter a valid email or 10-digit phone number';
+                              }
                               return null;
                             },
+                          ),
+
+                          const SizedBox(height: 6),
+
+                          Text(
+                            _typingPhone
+                                ? 'Signing in with your registered mobile number (no SMS OTP needed).'
+                                : 'Use your registered Email ID or 10-digit mobile number.',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: textSecondary,
+                            ),
                           ),
 
                           const SizedBox(height: 18),
@@ -628,6 +735,7 @@ class _LoginScreenState extends State<LoginScreen> {
       hintText: hintText,
       prefixIcon: Icon(prefixIcon),
       suffixIcon: suffixIcon,
+      suffixIconConstraints: const BoxConstraints(minHeight: 32, minWidth: 32),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
       ),

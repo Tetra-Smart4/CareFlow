@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/color_tokens.dart';
+import '../../core/utils/phone_utils.dart';
 import '../../services/auth_service.dart';
 import '../../services/location_helper.dart';
 import '../../widgets/location_capture_card.dart';
@@ -330,7 +331,7 @@ class _ClinicRegistrationScreenState extends State<ClinicRegistrationScreen> {
                               if (s.isEmpty) {
                                 return 'Please enter phone number.';
                               }
-                              if (s.length < 8) {
+                              if (PhoneUtils.normalizePhoneIn(s) == null) {
                                 return 'Enter a valid phone number.';
                               }
                               return null;

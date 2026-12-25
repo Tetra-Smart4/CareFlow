@@ -31,6 +31,8 @@ export interface FastRouteMatch {
     | "memory_resolved";
   smallTalkKind?: SmallTalkKind;
   resolvedKeyword?: string;
+  resolvesAlert?: boolean;
+  visitedDoctor?: boolean;
 }
 
 const EMERGENCY_GUARD_REGEX =
@@ -129,23 +131,37 @@ export function classifyFastRoute(rawMessage: string): FastRouteMatch | null {
   const norm = normalizeCasualText(raw).replace(/\?/g, "").trim();
   if (!norm) return null;
 
-  // 1. Mark temporary condition/allergy as resolved ("my allergy is gone", "cold is cured")
+  // 1a. Conversational alert resolution ("I already visited the doctor", "I'm better now", "mark alert resolved")
+  if (
+    /\b(?:already\s+(?:visited|saw|seen|consulted)\s+(?:the\s+)?doctor|visited\s+(?:a|the|my)\s+doctor\s+(?:already|today|yesterday)|(?:mark|clear|dismiss|resolve)\s+(?:the\s+|my\s+)?(?:risk\s+|hemoglobin\s+|sugar\s+|bp\s+)?alerts?|i\s*(?:am|'m)\s+better\s+now)\b/i.test(
+      norm,
+    )
+  ) {
+    const visited = /doctor/i.test(norm);
+    return {
+      route: "memory_resolved",
+      resolvedKeyword: visited ? "doctor_visit" : "alert",
+      resolvesAlert: true,
+      visitedDoctor: visited,
+    };
+  }
+
+  // 1b. Mark temporary condition/allergy or abnormal lab marker as resolved
   const resolvedMatch = norm.match(
-    /\b(?:my\s+)?([a-z\s]{2,24}?)\s+(?:is|are|has|have)?\s*(?:gone|cured|resolved|cleared|better\s+now|no\s+more|over\s+now|healed)\b|\bno\s+longer\s+have\s+([a-z\s]{2,24})\b/i,
+    /\b(?:my\s+)?([a-z\s]{2,28}?)\s+(?:is|are|has|have)?\s*(?:gone|cured|resolved|cleared|better\s+now|normal\s+now|back\s+to\s+normal|fine\s+now|no\s+more|over\s+now|healed)\b|\bno\s+longer\s+have\s+([a-z\s]{2,24})\b/i,
   );
   if (resolvedMatch) {
     const candidate = (resolvedMatch[1] || resolvedMatch[2] || "").trim();
-    if (
-      /\b(allergy|allergic|cold|cough|fever|headache|pain|rash|acidity|throat|vomiting|diarrhea|weakness|flu|itching)\b/i.test(
-        candidate,
-      )
-    ) {
-      const kw = candidate.match(
-        /\b(allergy|allergic|cold|cough|fever|headache|pain|rash|acidity|throat|vomiting|diarrhea|weakness|flu|itching)\b/i,
-      )![1];
+    const matched = candidate.match(
+      /\b(allergy|allergic|cold|cough|fever|headache|pain|rash|acidity|throat|vomiting|diarrhea|weakness|flu|itching|hemoglobin|haemoglobin|hb|anemia|anaemia|sugar|glucose|diabetes|thyroid|tsh|bp|blood\s+pressure|platelet|platelets|cholesterol|vitamin)\b/i,
+    );
+    if (matched) {
+      const kw = matched[1].toLowerCase();
+      const isAlertMarker = /\b(hemoglobin|haemoglobin|hb|anemia|anaemia|sugar|glucose|diabetes|thyroid|tsh|bp|blood\s+pressure|platelet|platelets|cholesterol|vitamin)\b/i.test(kw);
       return {
         route: "memory_resolved",
-        resolvedKeyword: kw === "allergic" ? "allergy" : kw,
+        resolvedKeyword: kw === "allergic" ? "allergy" : (kw === "haemoglobin" || kw === "hb" ? "hemoglobin" : kw),
+        resolvesAlert: isAlertMarker,
       };
     }
   }

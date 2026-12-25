@@ -1,11 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../repositories/report_extraction_repository.dart';
 import '../../../services/careflow_ai_preferences.dart';
+import '../../../services/offline_file_cache_service.dart';
+import '../../../services/offline_sync_service.dart';
+import '../../../services/pdf_service.dart';
 import '../../../services/report_analysis_service.dart';
+import '../../../repositories/ai_daily_log_repository.dart';
 import '../../../widgets/ai/careflow_ai_controls.dart';
+import '../../../widgets/common/careflow_brand_title.dart';
+import '../../../widgets/common/careflow_motion.dart';
 import '../ai_assistant/careflow_ai_widgets.dart';
 
 /// Dedicated, plain-language AI Report Summary screen designed for children,
@@ -48,6 +57,7 @@ class AiReportSummaryScreen extends StatefulWidget {
 class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
   final ReportExtractionRepository _extractionRepo = ReportExtractionRepository();
   final ReportAnalysisService _analysisService = ReportAnalysisService();
+  final GlobalKey _reportPdfBoundaryKey = GlobalKey();
 
   Map<String, dynamic>? _report;
   bool _argsHandled = false;
@@ -89,17 +99,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     super.didChangeDependencies();
     if (_argsHandled) return;
     _argsHandled = true;
-    if (_report != null) return;
+    if (_report != null) {
+      _cacheCurrentReportFileInBackground();
+      return;
+    }
 
     final args = ModalRoute.of(context)?.settings.arguments;
     if (args is Map) {
       final mapArgs = Map<String, dynamic>.from(args);
       if (mapArgs['report'] is Map) {
         _report = Map<String, dynamic>.from(mapArgs['report'] as Map);
+        _cacheCurrentReportFileInBackground();
       } else if (mapArgs.containsKey('extracted_metrics') ||
           mapArgs.containsKey('plain_summary') ||
           mapArgs.containsKey('structured_data')) {
         _report = mapArgs;
+        _cacheCurrentReportFileInBackground();
       } else {
         final reportId = (mapArgs['target_id'] ??
                 mapArgs['report_id'] ??
@@ -116,21 +131,94 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     }
   }
 
-  Future<void> _fetchReportById(String reportId) async {
-    setState(() {
-      _loadingRemote = true;
-      _loadError = null;
-    });
+  void _cacheCurrentReportFileInBackground() {
+    final r = _report;
+    if (r == null || widget.onReviewStatusChangedForTesting != null) return;
+    final storagePath = (r['storage_path'] ?? '').toString().trim();
+    if (storagePath.isEmpty) return;
     try {
-      final user = Supabase.instance.client.auth.currentUser;
-      if (user == null) {
+      final uid = Supabase.instance.client.auth.currentUser?.id;
+      if (uid != null && OfflineSyncService.instance.isOnline.value) {
+        unawaited(
+          OfflineFileCacheService.instance.downloadAndCache(
+            userId: uid,
+            storagePath: storagePath,
+            signedUrl: (r['signed_url'] ?? r['file_url'])?.toString(),
+            mimeType: r['mime_type']?.toString(),
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fetchReportById(String reportId) async {
+    User? user;
+    try {
+      user = Supabase.instance.client.auth.currentUser;
+    } catch (_) {
+      user = null;
+    }
+    if (user == null) {
+      if (mounted) {
         setState(() {
           _loadingRemote = false;
           _loadError = 'Please sign in to view this report summary.';
         });
-        return;
       }
-      final list = await _analysisService.loadPatientReports(patientId: user.id);
+      return;
+    }
+
+    // 1. Stale-while-revalidate from local Drift cache.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getReportExtractions(user.id);
+      final cachedMatch = cached.where((r) {
+        final rid = (r['report_id'] ?? '').toString();
+        final id = (r['id'] ?? '').toString();
+        return rid == reportId || id == reportId;
+      }).toList();
+      if (cachedMatch.isNotEmpty && mounted) {
+        setState(() {
+          _report = Map<String, dynamic>.from(cachedMatch.first);
+          _loadingRemote = false;
+          _loadError = null;
+        });
+      }
+    } catch (_) {}
+
+    if (_report == null && mounted) {
+      setState(() {
+        _loadingRemote = true;
+        _loadError = null;
+      });
+    }
+
+    // 2. Pull-after-push background refresh when online.
+    if (!OfflineSyncService.instance.isOnline.value) {
+      if (_report == null && mounted) {
+        setState(() {
+          _loadingRemote = false;
+          _loadError =
+              'You are offline and this report summary is not saved locally yet.';
+        });
+      }
+      return;
+    }
+
+    try {
+      await OfflineSyncService.instance.drainOutbox(
+        userId: user.id,
+        entityType: 'report_extractions',
+      );
+      final list = await _analysisService
+          .loadPatientReports(patientId: user.id)
+          .timeout(OfflineSyncService.networkTimeout);
+      if (list.isNotEmpty) {
+        try {
+          final db = await CareFlowLocalDb.getInstance();
+          await db.upsertReportExtractions(user.id, list);
+        } catch (_) {}
+      }
       final match = list.where((r) {
         final rid = (r['report_id'] ?? '').toString();
         final id = (r['id'] ?? '').toString();
@@ -141,16 +229,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
           _loadingRemote = false;
           if (match.isNotEmpty) {
             _report = Map<String, dynamic>.from(match.first);
-          } else {
+            _loadError = null;
+          } else if (_report == null) {
             _loadError = 'Could not find that report summary.';
           }
         });
+        _cacheCurrentReportFileInBackground();
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _loadingRemote = false;
-          _loadError = 'Failed to load report: $e';
+          if (_report == null) {
+            _loadError = OfflineSyncService.isNetworkError(e)
+                ? 'Offline — this report summary is not saved on this device yet.'
+                : 'Failed to load report: $e';
+          }
         });
       }
     }
@@ -200,14 +294,50 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
     if (extractionId.isEmpty || _updatingStatus) return;
 
     setState(() => _updatingStatus = true);
+    var queuedOffline = false;
     try {
       if (widget.onReviewStatusChangedForTesting != null) {
         await widget.onReviewStatusChangedForTesting!(extractionId, newStatus);
       } else {
-        await _extractionRepo.updateReviewStatus(
-          extractionId: extractionId,
-          status: newStatus,
-        );
+        final uid = Supabase.instance.client.auth.currentUser?.id;
+        if (!OfflineSyncService.instance.isOnline.value && uid != null) {
+          await OfflineSyncService.instance.queueExtractionReviewStatus(
+            userId: uid,
+            extractionId: extractionId,
+            status: newStatus,
+          );
+          queuedOffline = true;
+        } else {
+          try {
+            await _extractionRepo
+                .updateReviewStatus(
+                  extractionId: extractionId,
+                  status: newStatus,
+                )
+                .timeout(OfflineSyncService.networkTimeout);
+            if (uid != null) {
+              try {
+                final db = await CareFlowLocalDb.getInstance();
+                await db.updateLocalExtractionReviewStatus(
+                  userId: uid,
+                  extractionId: extractionId,
+                  status: newStatus,
+                );
+              } catch (_) {}
+            }
+          } catch (e) {
+            if (OfflineSyncService.isNetworkError(e) && uid != null) {
+              await OfflineSyncService.instance.queueExtractionReviewStatus(
+                userId: uid,
+                extractionId: extractionId,
+                status: newStatus,
+              );
+              queuedOffline = true;
+            } else {
+              rethrow;
+            }
+          }
+        }
       }
       if (!mounted) return;
       setState(() {
@@ -215,6 +345,7 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         _report = {
           ...?_report,
           'review_status': newStatus,
+          if (queuedOffline) '_pending_sync': true,
           if (_structured.isNotEmpty)
             'structured_data': {..._structured, 'review_status': newStatus},
         };
@@ -222,9 +353,11 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            newStatus == 'confirmed'
-                ? 'Report values confirmed and saved.'
-                : 'Report draft flagged as rejected.',
+            queuedOffline
+                ? 'Saved offline — status will sync automatically.'
+                : (newStatus == 'confirmed'
+                    ? 'Report values confirmed and saved.'
+                    : 'Report draft flagged as rejected.'),
           ),
         ),
       );
@@ -367,6 +500,13 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
 
     final reportDateRaw = (r['report_date'] ?? s['report_date'] ?? '').toString();
     final reportDateIst = _formatIstDate(reportDateRaw);
+    final reportTime = (r['report_time'] ?? s['report_time'] ?? '').toString().trim();
+    final reportCategory = (r['report_category'] ?? s['report_category'] ?? r['report_type'] ?? 'report')
+        .toString()
+        .toUpperCase();
+    final doctorName = (r['doctor_name'] ?? s['doctor_name'] ?? '').toString().trim();
+    final patientAge = (r['patient_age_at_report'] ?? s['patient_age_at_report'] ?? '').toString().trim();
+    final doctorNotesVerbatim = (r['doctor_notes_verbatim'] ?? s['doctor_notes_verbatim'] ?? '').toString().trim();
     final summary = (r['plain_summary'] ??
             s['plain_summary'] ??
             r['summary'] ??
@@ -374,6 +514,10 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
             '')
         .toString()
         .trim();
+    final autoLang = AiDailyLogRepository.detectMessageLanguage(
+      summary,
+      fallback: _language,
+    );
     final diagnosis = (r['diagnosis'] ?? s['diagnosis'] ?? '').toString().trim();
     final labName = (r['lab_name'] ?? s['lab_name'] ?? '').toString().trim();
     final totalAmount = (r['total_amount'] ?? s['total_amount'] ?? '').toString().trim();
@@ -441,22 +585,71 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
       children: [
         // 1. Traffic-light Verdict Banner
-        _buildTrafficLightBanner(overallStatus, overallConfidence),
+        CareFlowAnimatedSwap(
+          child: KeyedSubtree(
+            key: ValueKey('traffic_light_swap_$overallStatus'),
+            child: _buildTrafficLightBanner(overallStatus, overallConfidence),
+          ),
+        ),
         const SizedBox(height: 12),
 
-        // 2. Language & Simple/Detailed Toggle Bar
-        CareFlowLanguageAndDetailBar(
-          compact: false,
-          language: _language,
-          detailLevel: _detailLevel,
-          onLanguageChanged: (code) async {
-            setState(() => _language = code);
-            await CareFlowAiPreferences.saveLanguage(code);
-          },
-          onDetailLevelChanged: (level) async {
-            setState(() => _detailLevel = level);
-            await CareFlowAiPreferences.saveDetailLevel(level);
-          },
+        // 2. Always-visible Report Actions: Listen & Continue with CareFlow AI (+ Download PDF)
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            CareFlowListenButton(
+              key: const Key('report_always_listen_btn'),
+              utteranceId: 'summary_${r['id'] ?? 'active'}',
+              text: speechText,
+              languageCode: autoLang,
+              compact: false,
+            ),
+            FilledButton.icon(
+              key: const Key('report_continue_ai_btn'),
+              onPressed: () {
+                Navigator.pushNamed(
+                  context,
+                  '/patient/ai-chat',
+                  arguments: {
+                    'initial_prompt':
+                        'Please explain my report "$title" in simple words.',
+                  },
+                );
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF4F46E5),
+                foregroundColor: Colors.white,
+                minimumSize: const Size(0, 44),
+              ),
+              icon: const CareFlowAiLogo(size: 20, showContainer: false),
+              label: const Text('Continue with CareFlow AI'),
+            ),
+            OutlinedButton.icon(
+              key: const Key('report_download_pdf_btn'),
+              onPressed: () async {
+                final saved = await PdfService().downloadReportFromBoundary(
+                  boundaryKey: _reportPdfBoundaryKey,
+                  fallbackReport: r,
+                );
+                if (!mounted || !context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      saved != null
+                          ? 'PDF report saved: $saved'
+                          : 'PDF generated for viewing.',
+                    ),
+                  ),
+                );
+              },
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 44),
+              ),
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: const Text('Download PDF'),
+            ),
+          ],
         ),
         if (_reanalyzing)
           const Padding(
@@ -493,38 +686,85 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         ],
         const SizedBox(height: 12),
 
-        // 4. Plain-Language Summary Card + Read Aloud (TTS)
-        Container(
-          padding: const EdgeInsets.all(16),
+        // 4. Crisp White PDF-Style Document Page (RepaintBoundary enables pixel-accurate Telugu/Hindi PDF export)
+        RepaintBoundary(
+          key: _reportPdfBoundaryKey,
+          child: Container(
+            key: const Key('pdf_style_report_page'),
+          padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             color: Colors.white,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: AppColors.border),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFCBD5E1)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.05),
+                blurRadius: 12,
+                offset: const Offset(0, 4),
+              ),
+            ],
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  const Expanded(
-                    child: Text(
-                      'Simple Summary',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: Color(0xFF0F172A),
-                      ),
+                  const CareFlowAiLogo(size: 32),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'CareFlow Medical Report',
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w900,
+                            color: Color(0xFF0F172A),
+                          ),
+                        ),
+                        Text(
+                          [
+                            reportCategory,
+                            if (reportDateIst.isNotEmpty) reportDateIst,
+                            if (reportTime.isNotEmpty) reportTime,
+                          ].join(' • '),
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  CareFlowListenButton(
-                    utteranceId: 'summary_${r['id'] ?? 'active'}',
-                    text: speechText,
-                    languageCode: _language,
-                    compact: false,
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              if (patientAge.isNotEmpty || labName.isNotEmpty || doctorName.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 4,
+                  children: [
+                    if (patientAge.isNotEmpty)
+                      Text('Patient: $patientAge', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                    if (labName.isNotEmpty)
+                      Text('Lab/Clinic: $labName', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                    if (doctorName.isNotEmpty)
+                      Text('Doctor: $doctorName', style: const TextStyle(fontSize: 11.5, color: Color(0xFF334155))),
+                  ],
+                ),
+              ],
+              const Divider(height: 22),
+              const Text(
+                'Simple Summary',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 8),
               CareFlowFormattedMessageBody(
                 text: summary.isNotEmpty
                     ? summary
@@ -532,6 +772,22 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
                 onMedicineTap: _handleMedicineTap,
                 onClinicTap: _handleClinicTap,
               ),
+              if (doctorNotesVerbatim.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                const Text(
+                  'Doctor / Patient Notes',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  doctorNotesVerbatim,
+                  style: const TextStyle(fontSize: 13, color: Color(0xFF334155), height: 1.4),
+                ),
+              ],
               if (steps.isNotEmpty) ...[
                 const SizedBox(height: 14),
                 const Text(
@@ -579,6 +835,7 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
               ],
             ],
           ),
+        ),
         ),
 
         // 5. Key Lab Numbers
@@ -633,26 +890,9 @@ class _AiReportSummaryScreenState extends State<AiReportSummaryScreen> {
         if ((r['storage_path'] ?? s['storage_path'] ?? '').toString().isNotEmpty)
           OutlinedButton.icon(
             onPressed: _reanalyzing ? null : _reanalyzeWithPreferences,
-            icon: const Icon(Icons.translate_rounded),
-            label: Text(
-              'Re-explain in ${CareFlowAiPreferences.labelForLanguage(_language)} (${_detailLevel == 'detailed' ? 'Detailed' : 'Simple'})',
-            ),
+            icon: const Icon(Icons.refresh_rounded),
+            label: const Text('Re-analyze Report'),
           ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          onPressed: () {
-            Navigator.pushNamed(
-              context,
-              '/patient/ai-chat',
-              arguments: {
-                'initial_prompt':
-                    'Please explain my report "$title" in simple words.',
-              },
-            );
-          },
-          icon: const Icon(Icons.auto_awesome_rounded),
-          label: const Text('Ask CareFlow AI About This Report'),
-        ),
       ],
     );
   }

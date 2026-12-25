@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/theme/color_tokens.dart';
 import '../../models/medication_reminder.dart';
+import 'simple_medication_pickers.dart';
 
 /// Shared doctor prescription control to add a prescribed medicine directly
 /// into the patient's daily `medication_reminders` with `source = 'doctor'`.
@@ -32,19 +33,18 @@ class DoctorReminderTimingSection extends StatelessWidget {
   ];
 
   static const List<String> mealOptions = [
+    'Empty stomach',
     'Before food',
     'After food',
-    'Empty stomach',
   ];
 
   Future<void> _pickCustomTime(BuildContext context) async {
-    final picked = await showTimePicker(
-      context: context,
-      initialTime: const TimeOfDay(hour: 9, minute: 30),
+    final initial = selectedTimes.isNotEmpty ? selectedTimes.last : '09:30';
+    final hhmm = await showSimpleAmPmTimeWheelSheet(
+      context,
+      initialHhmm: initial,
     );
-    if (picked == null) return;
-    final hhmm =
-        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+    if (hhmm == null) return;
     if (!selectedTimes.contains(hhmm)) {
       final updated = [...selectedTimes, hhmm]..sort();
       onTimesChanged(updated);
@@ -180,37 +180,10 @@ class DoctorReminderTimingSection extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            const Text(
-              'Meal Instruction',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w700,
-                color: ColorTokens.darkNavy,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: mealOptions.map((option) {
-                final selected = mealInstruction.trim().toLowerCase() ==
-                    option.toLowerCase();
-                return ChoiceChip(
-                  key: Key('doctor_reminder_meal_$option'),
-                  label: Text(
-                    option,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: selected ? Colors.white : ColorTokens.darkNavy,
-                    ),
-                  ),
-                  selected: selected,
-                  selectedColor: ColorTokens.careGreen,
-                  backgroundColor: Colors.white,
-                  onSelected: (_) => onMealInstructionChanged(option),
-                );
-              }).toList(),
+            SimpleFoodTimingPills(
+              value: mealInstruction,
+              onChanged: onMealInstructionChanged,
+              keyPrefix: 'doctor_reminder_meal_',
             ),
           ],
         ],

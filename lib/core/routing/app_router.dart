@@ -367,6 +367,11 @@ class AppRouter {
       (_) => const AppointmentsScreen(),
     ),
 
+    '/patient/consultations': _guarded(
+      _patientRoles,
+      (_) => const AppointmentsScreen(),
+    ),
+
     '/patient/appointments/detail': _guarded(
       _patientRoles,
       (_) => const AppointmentDetailsScreen(),
@@ -655,6 +660,11 @@ class AppRouter {
       (_) => const ConsultationScreen(),
     ),
 
+    '/doctor/consultations': _guarded(
+      _doctorRoles,
+      (_) => const DoctorAppointmentsScreen(),
+    ),
+
     '/doctor/consultation/symptoms': _guarded(
       _doctorRoles,
       (_) => const SymptomsScreen(),
@@ -869,6 +879,11 @@ class AppRouter {
     ),
 
     '/clinic/appointments': _guarded(
+      _clinicRoles,
+      (_) => const clinic_ui.AppointmentManagementScreen(),
+    ),
+
+    '/clinic/consultations': _guarded(
       _clinicRoles,
       (_) => const clinic_ui.AppointmentManagementScreen(),
     ),

@@ -3,6 +3,7 @@ import 'package:careflow/screens/doctor/patients/patient_details_screen.dart';
 import 'package:careflow/screens/patient/ai_assistant/careflow_ai_widgets.dart';
 import 'package:careflow/screens/patient/dashboard/patient_dashboard.dart';
 import 'package:careflow/screens/patient/medical_records/medical_records_screen.dart';
+import 'package:careflow/screens/patient/reports/ai_report_summary_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,7 +15,14 @@ void main() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
     });
-    await tester.pumpWidget(MaterialApp(home: child));
+    await tester.pumpWidget(
+      MaterialApp(
+        routes: {
+          '/patient/reports/summary': (_) => const AiReportSummaryScreen(),
+        },
+        home: child,
+      ),
+    );
     await tester.pumpAndSettle();
   }
 
@@ -181,9 +189,11 @@ void main() {
           expect(find.text('Blood Pressure'), findsNothing);
           expect(find.text('SpO₂'), findsNothing);
 
-          // Core sections visible
-          expect(find.text('Upcoming Clinic Visits'), findsOneWidget);
-          expect(find.textContaining('04023456789'), findsOneWidget);
+          // Core sections visible (Upcoming Clinic Visits moved onto Doctors hub)
+          expect(find.text('Upcoming Clinic Visits'), findsNothing);
+          expect(find.text('Book Doctor'), findsOneWidget);
+          expect(find.text('CareFlow AI'), findsWidgets);
+          expect(find.text('Upload Report'), findsOneWidget);
           await tester.scrollUntilVisible(
             find.text('Medications'),
             250,
@@ -274,15 +284,13 @@ void main() {
             findsOneWidget,
           );
 
-          // Tap report card -> full-screen zoom viewer
+          // Tap report card -> opens PDF-style AI Report Summary page
           await tester.tap(find.text('Thyroid Panel').first);
           await tester.pumpAndSettle();
-          expect(find.byKey(const Key('report_zoom_in_btn')), findsOneWidget);
-          expect(
-            find.byKey(const Key('viewer_continue_with_careflow_ai_btn')),
-            findsOneWidget,
-          );
-          await tester.tap(find.byIcon(Icons.close_rounded));
+          expect(find.byKey(const Key('pdf_style_report_page')), findsOneWidget);
+          expect(find.byKey(const Key('report_continue_ai_btn')), findsOneWidget);
+          expect(find.byKey(const Key('report_download_pdf_btn')), findsOneWidget);
+          await tester.pageBack();
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
         }

@@ -29,6 +29,16 @@ dependencies:
   flutter_tts: ^4.2.5
   image_picker: ^1.2.4
   pdfrx: ^3.0.0
+  drift: ^2.36.0
+  drift_flutter: ^0.3.1
+  connectivity_plus: ^7.3.2
+  flutter_cache_manager: ^3.6.0
+  flutter_secure_storage: ^11.2.0
+  path_provider: ^2.1.7
+  uuid: ^4.7.0
+  http: ^1.7.0
+  crypto: ^3.0.8
+  path: ^1.9.1
 
 dev_dependencies:
   flutter_test:
@@ -36,6 +46,8 @@ dev_dependencies:
 
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.1
+  drift_dev: ^2.36.0
+  build_runner: ^2.17.2
 
 flutter_launcher_icons:
   android: true
@@ -52,3 +64,9 @@ flutter:
 
   assets:
     - assets/images/careflow_logo.png
+
+hooks:
+  user_defines:
+    sqlite3:
+      source: sqlite3mc
+

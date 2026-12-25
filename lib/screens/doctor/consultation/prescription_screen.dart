@@ -6,6 +6,7 @@ import '../../../models/medication_reminder.dart';
 import '../../../repositories/medication_reminder_repository.dart';
 import '../../../repositories/prescription_repository.dart';
 import '../../../widgets/medication/doctor_reminder_timing_section.dart';
+import '../../../widgets/medication/simple_medication_pickers.dart';
 
 class DoctorPrescriptionScreen extends StatefulWidget {
   const DoctorPrescriptionScreen({super.key});
@@ -22,6 +23,11 @@ class _DoctorPrescriptionScreenState extends State<DoctorPrescriptionScreen> {
       TextEditingController(text: '1 tablet');
   final TextEditingController _durationCtrl =
       TextEditingController(text: '5 Days');
+
+  double _doseQuantity = 1.0;
+  String _doseUnit = 'tablet';
+  double _doseStep = 0.5;
+  int _durationDays = 5;
 
   bool _addToReminders = true;
   List<String> _reminderTimes = ['09:00', '21:00'];
@@ -198,27 +204,70 @@ class _DoctorPrescriptionScreenState extends State<DoctorPrescriptionScreen> {
               border: OutlineInputBorder(),
             ),
           ),
+          const SizedBox(height: 12),
+          SimpleDoseQuantityStepper(
+            quantity: _doseQuantity,
+            unit: _doseUnit,
+            step: _doseStep,
+            onStepChanged: (s) => setState(() => _doseStep = s),
+            onQuantityChanged: (q) => setState(() {
+              _doseQuantity = q;
+              _dosageCtrl.text =
+                  SimpleDoseQuantityStepper.formatDoseSummary(q, _doseUnit);
+            }),
+            onUnitChanged: (u) => setState(() {
+              _doseUnit = u;
+              _dosageCtrl.text =
+                  SimpleDoseQuantityStepper.formatDoseSummary(_doseQuantity, u);
+            }),
+          ),
+          const SizedBox(height: 10),
+          SimpleDaysStepperWheel(
+            days: _durationDays,
+            onChanged: (d) => setState(() {
+              _durationDays = d;
+              _durationCtrl.text = d == 1 ? '1 Day' : '$d Days';
+            }),
+          ),
           const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
                 child: TextField(
+                  key: const Key('doctor_rx_dosage_field'),
                   controller: _dosageCtrl,
+                  onChanged: (v) {
+                    final parsed = SimpleDoseQuantityStepper.parseDoseText(v);
+                    setState(() {
+                      _doseQuantity = parsed.quantity;
+                      _doseUnit = parsed.unit;
+                    });
+                  },
                   decoration: const InputDecoration(
-                    labelText: 'Dosage',
+                    labelText: 'Custom Dosage',
                     hintText: 'e.g. 1 tablet / 5 ml',
                     border: OutlineInputBorder(),
+                    isDense: true,
                   ),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: TextField(
+                  key: const Key('doctor_rx_duration_field'),
                   controller: _durationCtrl,
+                  onChanged: (v) {
+                    final m = RegExp(r'(\d+)').firstMatch(v);
+                    final parsed = m != null ? int.tryParse(m.group(1)!) : null;
+                    if (parsed != null && parsed >= 1 && parsed <= 180) {
+                      setState(() => _durationDays = parsed);
+                    }
+                  },
                   decoration: const InputDecoration(
-                    labelText: 'Duration',
+                    labelText: 'Duration Label',
                     hintText: 'e.g. 5 Days',
                     border: OutlineInputBorder(),
+                    isDense: true,
                   ),
                 ),
               ),

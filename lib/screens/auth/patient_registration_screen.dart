@@ -1,11 +1,25 @@
 import 'package:flutter/material.dart';
 import '../../core/theme/color_tokens.dart';
+import '../../core/utils/phone_utils.dart';
 import '../../services/auth_service.dart';
 import '../../services/location_helper.dart';
 import '../../widgets/location_capture_card.dart';
 
+typedef PatientRegisterHandler = Future<AuthResult> Function({
+  required String email,
+  required String password,
+  required String fullName,
+  required String phone,
+  required String city,
+});
+
 class PatientRegistrationScreen extends StatefulWidget {
-  const PatientRegistrationScreen({super.key});
+  final PatientRegisterHandler? onRegisterForTesting;
+
+  const PatientRegistrationScreen({
+    super.key,
+    this.onRegisterForTesting,
+  });
 
   @override
   State<PatientRegistrationScreen> createState() =>
@@ -93,16 +107,26 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
     });
 
     try {
-      final result = await AuthService().registerPatient(
-        email: _emailController.text.trim(),
-        password: _passwordController.text,
-        fullName: _fullNameController.text.trim(),
-        phone: _phoneController.text.trim(),
-        city: _cityController.text.trim(),
-        latitude: _latitude,
-        longitude: _longitude,
-        locationSummary: _locationSummary,
-      );
+      final rawPhone = _phoneController.text.trim();
+      final normalizedPhone = PhoneUtils.normalizePhoneIn(rawPhone) ?? rawPhone;
+      final result = widget.onRegisterForTesting != null
+          ? await widget.onRegisterForTesting!(
+              email: _emailController.text.trim(),
+              password: _passwordController.text,
+              fullName: _fullNameController.text.trim(),
+              phone: normalizedPhone,
+              city: _cityController.text.trim(),
+            )
+          : await AuthService().registerPatient(
+              email: _emailController.text.trim(),
+              password: _passwordController.text,
+              fullName: _fullNameController.text.trim(),
+              phone: normalizedPhone,
+              city: _cityController.text.trim(),
+              latitude: _latitude,
+              longitude: _longitude,
+              locationSummary: _locationSummary,
+            );
 
       if (!mounted) return;
 
@@ -112,6 +136,11 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
           _errorMessage =
               result.error ?? 'Unable to create account. Please try again.';
         });
+        return;
+      }
+
+      if (widget.onRegisterForTesting != null) {
+        setState(() => _isLoading = false);
         return;
       }
 
@@ -220,6 +249,7 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
 
                         if (_errorMessage != null) ...[
                           Container(
+                            key: const Key('registration_error_banner'),
                             padding: const EdgeInsets.all(12),
                             decoration: BoxDecoration(
                               color: ColorTokens.error.withValues(alpha: 0.08),
@@ -259,7 +289,48 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                         const SizedBox(height: 14),
 
                         _buildField(
-                          'Email Address',
+                          'Mobile Number',
+                          TextFormField(
+                            key: const Key('patient_phone_field'),
+                            controller: _phoneController,
+                            keyboardType: TextInputType.phone,
+                            textInputAction: TextInputAction.next,
+                            decoration: _inputDecoration(
+                              'e.g., 98765 43210',
+                              Icons.phone_outlined,
+                            ).copyWith(
+                              prefixText: '+91  ',
+                              prefixStyle: const TextStyle(
+                                fontWeight: FontWeight.w800,
+                                color: ColorTokens.darkNavy,
+                                fontSize: 14.5,
+                              ),
+                            ),
+                            validator: (v) {
+                              final s = v?.trim() ?? '';
+                              if (s.isEmpty) {
+                                return 'Please enter your 10-digit mobile number.';
+                              }
+                              if (PhoneUtils.normalizePhoneIn(s) == null) {
+                                return 'Enter a valid 10-digit Indian mobile number.';
+                              }
+                              return null;
+                            },
+                          ),
+                        ),
+                        const SizedBox(height: 5),
+                        const Text(
+                          'Used for login & family alerts (no SMS OTP required)',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: ColorTokens.primaryBlue,
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+
+                        _buildField(
+                          'Email ID',
                           TextFormField(
                             key: const Key('patient_email_field'),
                             controller: _emailController,
@@ -271,8 +342,10 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                             ),
                             validator: (v) {
                               final s = v?.trim() ?? '';
-                              if (s.isEmpty) return 'Please enter your email address.';
-                              if (!s.contains('@') || !s.contains('.')) {
+                              if (s.isEmpty) {
+                                return 'Please enter your email ID.';
+                              }
+                              if (!PhoneUtils.looksLikeEmail(s)) {
                                 return 'Please enter a valid email address.';
                               }
                               return null;
@@ -282,22 +355,62 @@ class _PatientRegistrationScreenState extends State<PatientRegistrationScreen> {
                         const SizedBox(height: 14),
 
                         _buildField(
-                          'Phone Number',
-                          TextFormField(
-                            key: const Key('patient_phone_field'),
-                            controller: _phoneController,
-                            keyboardType: TextInputType.phone,
-                            textInputAction: TextInputAction.next,
-                            decoration: _inputDecoration(
-                              'e.g., 98765 43210',
-                              Icons.phone_outlined,
+                          'Role',
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 10,
                             ),
-                            validator: (v) {
-                              final s = v?.trim() ?? '';
-                              if (s.isEmpty) return 'Please enter your phone number.';
-                              if (s.length < 8) return 'Enter a valid phone number.';
-                              return null;
-                            },
+                            decoration: BoxDecoration(
+                              color: ColorTokens.lightBlue,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: ColorTokens.primaryBlue
+                                    .withValues(alpha: 0.25),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.person_rounded,
+                                  size: 18,
+                                  color: ColorTokens.primaryBlue,
+                                ),
+                                const SizedBox(width: 8),
+                                const Expanded(
+                                  child: Text(
+                                    'Patient Account (also receives family alerts)',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: ColorTokens.darkNavy,
+                                    ),
+                                  ),
+                                ),
+                                TextButton(
+                                  style: TextButton.styleFrom(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  onPressed: () => Navigator.pushReplacementNamed(
+                                    context,
+                                    '/auth/register-clinic',
+                                  ),
+                                  child: const Text(
+                                    'Clinic?',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                         const SizedBox(height: 14),

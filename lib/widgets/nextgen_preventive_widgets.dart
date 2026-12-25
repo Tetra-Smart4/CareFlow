@@ -13,6 +13,7 @@ class EarlyRiskRadarCard extends StatelessWidget {
   final bool isDoctorView;
   final VoidCallback? onBookSpecialist;
   final ValueChanged<String>? onMarkReviewed;
+  final ValueChanged<String>? onMarkResolved;
 
   const EarlyRiskRadarCard({
     super.key,
@@ -20,7 +21,20 @@ class EarlyRiskRadarCard extends StatelessWidget {
     this.isDoctorView = false,
     this.onBookSpecialist,
     this.onMarkReviewed,
+    this.onMarkResolved,
   });
+
+  /// Returns true when "Book now / Book Nearby ..." should be hidden for [alert].
+  static bool shouldHideBookAction(Map<String, dynamic> alert) {
+    final status = (alert['status'] ?? 'active').toString().trim().toLowerCase();
+    if (status == 'booked' || status == 'resolved' || status == 'dismissed') {
+      return true;
+    }
+    if (alert['doctor_reviewed'] == true && !alert.containsKey('status')) {
+      return true;
+    }
+    return false;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -28,11 +42,16 @@ class EarlyRiskRadarCard extends StatelessWidget {
 
     final alert = alerts.first;
     final alertId = (alert['id'] ?? '').toString();
+    final status = (alert['status'] ?? 'active').toString().trim().toLowerCase();
+    final hideBookAction = shouldHideBookAction(alert);
+    final isBooked = status == 'booked';
+    final isResolved = status == 'resolved' || status == 'dismissed';
     final category = (alert['risk_category'] ?? 'General').toString();
     final level = (alert['risk_level'] ?? 'moderate').toString().toLowerCase();
     final specialty =
         (alert['recommended_specialty'] ?? 'General Physician').toString();
     final summary = (alert['plain_summary'] ?? '').toString().trim();
+    final resolutionNote = (alert['resolution_note'] ?? '').toString().trim();
     final rawActions = alert['numbered_actions'] is List
         ? List<String>.from(
             (alert['numbered_actions'] as List).map((e) => e.toString()),
@@ -45,9 +64,17 @@ class EarlyRiskRadarCard extends StatelessWidget {
             .toList()
         : const <Map<String, dynamic>>[];
 
-    final isHigh = level == 'high';
-    final accentColor = isHigh ? ColorTokens.error : ColorTokens.warning;
-    final bgColor = isHigh ? const Color(0xFFFEF2F2) : const Color(0xFFFFFBEB);
+    final isHigh = level == 'high' && !isResolved;
+    final accentColor = isResolved
+        ? ColorTokens.careGreen
+        : (isBooked
+            ? ColorTokens.primaryBlue
+            : (isHigh ? ColorTokens.error : ColorTokens.warning));
+    final bgColor = isResolved
+        ? const Color(0xFFF0FDF4)
+        : (isBooked
+            ? const Color(0xFFEFF6FF)
+            : (isHigh ? const Color(0xFFFEF2F2) : const Color(0xFFFFFBEB)));
 
     return Container(
       key: const Key('early_risk_radar_card'),
@@ -87,7 +114,9 @@ class EarlyRiskRadarCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  level.toUpperCase(),
+                  isResolved
+                      ? 'RESOLVED'
+                      : (isBooked ? 'BOOKED' : level.toUpperCase()),
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 10.5,
@@ -156,22 +185,88 @@ class EarlyRiskRadarCard extends StatelessWidget {
                   ),
                 ),
           ],
-          const SizedBox(height: 10),
-          if (!isDoctorView && onBookSpecialist != null)
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                key: const Key('early_risk_book_specialist_btn'),
-                onPressed: onBookSpecialist,
-                style: FilledButton.styleFrom(
-                  backgroundColor: ColorTokens.primaryBlue,
-                  foregroundColor: Colors.white,
-                ),
-                icon: const Icon(Icons.local_hospital_outlined, size: 18),
-                label: Text('Book Nearby $specialty'),
+          if (resolutionNote.isNotEmpty && (isBooked || isResolved)) ...[
+            const SizedBox(height: 6),
+            Text(
+              resolutionNote,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: accentColor,
               ),
-            )
-          else if (isDoctorView &&
+            ),
+          ],
+          const SizedBox(height: 10),
+          if (!isDoctorView && !isResolved) ...[
+            if (!hideBookAction && onBookSpecialist != null)
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.icon(
+                  key: const Key('early_risk_book_specialist_btn'),
+                  onPressed: onBookSpecialist,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: ColorTokens.primaryBlue,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size.fromHeight(48),
+                  ),
+                  icon: const Icon(Icons.local_hospital_outlined, size: 18),
+                  label: Text('Book Nearby $specialty'),
+                ),
+              ),
+            if (isBooked)
+              Container(
+                key: const Key('early_risk_booked_badge'),
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: ColorTokens.primaryBlue.withValues(alpha: 0.3),
+                  ),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(
+                      Icons.event_available_rounded,
+                      size: 18,
+                      color: ColorTokens.primaryBlue,
+                    ),
+                    SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Appointment booked — no need to book again.',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: ColorTokens.primaryBlue,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            if (onMarkResolved != null && alertId.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  key: const Key('early_risk_mark_resolved_btn'),
+                  onPressed: () => onMarkResolved!(alertId),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: ColorTokens.careGreen,
+                    side: BorderSide(
+                      color: ColorTokens.careGreen.withValues(alpha: 0.5),
+                    ),
+                    minimumSize: const Size.fromHeight(48),
+                  ),
+                  icon: const Icon(Icons.check_circle_outline_rounded, size: 18),
+                  label: const Text("I'm better / Mark resolved"),
+                ),
+              ),
+            ],
+          ] else if (isDoctorView &&
+              !isResolved &&
               alert['doctor_reviewed'] != true &&
               alertId.isNotEmpty &&
               onMarkReviewed != null)

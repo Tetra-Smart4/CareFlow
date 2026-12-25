@@ -33,7 +33,7 @@ void main() {
       final invalid = AuthService.friendlyAuthError(
         const AuthException('Invalid login credentials'),
       );
-      expect(invalid.toLowerCase(), contains('invalid email or password'));
+      expect(invalid.toLowerCase(), contains('invalid email/phone number or password'));
       expect(invalid.toLowerCase(), contains('invalid login credentials'));
     });
 
@@ -89,7 +89,8 @@ void main() {
       expect(find.byKey(const Key('email_field')), findsOneWidget);
       expect(find.byKey(const Key('password_field')), findsOneWidget);
       expect(find.byKey(const Key('submit_login_button')), findsOneWidget);
-      expect(find.text('e.g., aarav.sharma@gmail.com'), findsOneWidget);
+      expect(find.text('Email or Phone number'), findsOneWidget);
+      expect(find.text('e.g., 98765 43210 or aarav@gmail.com'), findsOneWidget);
       expect(find.text('e.g., Min. 6 characters'), findsOneWidget);
       expect(find.text('Forgot password?'), findsOneWidget);
       expect(find.text('Patient'), findsOneWidget);
@@ -110,7 +111,7 @@ void main() {
       await tester.tap(submitBtn);
       await tester.pumpAndSettle();
 
-      expect(find.text('Please enter your email'), findsOneWidget);
+      expect(find.text('Please enter your email or phone number'), findsOneWidget);
       expect(find.text('Please enter your password'), findsOneWidget);
     });
   });

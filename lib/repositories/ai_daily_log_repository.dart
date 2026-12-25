@@ -11,7 +11,7 @@ class AiDailyLogRepository {
     this.requestTimeout = defaultChatTimeout,
   });
 
-  static const Duration defaultChatTimeout = Duration(seconds: 45);
+  static const Duration defaultChatTimeout = Duration(seconds: 15);
   static const Duration _localFallbackQueryTimeout = Duration(seconds: 4);
 
   final SupabaseClient? _client;
@@ -60,6 +60,28 @@ class AiDailyLogRepository {
     }
   }
 
+  static String detectMessageLanguage(String raw, {String fallback = 'en'}) {
+    final text = raw.trim();
+    if (text.isEmpty) return fallback;
+    if (RegExp(r'[\u0C00-\u0C7F]').hasMatch(text)) return 'te';
+    if (RegExp(r'[\u0900-\u097F]').hasMatch(text)) return 'hi';
+    final teHits = RegExp(
+      r'\b(naku|naaku|nen|nenu|enti|emiti|ela|undi|undhi|unna|jwaram|daggu|jalubu|mandhu|mandulu|roju|samayam|cheppandi|tinali|neellu|raktham)\b',
+      caseSensitive: false,
+    ).allMatches(text).length;
+    final hiHits = RegExp(
+      r'\b(mujhe|mera|meri|kya|kaise|bukhar|khansi|dard|dawai|dava|khana|samay|tarikh|aaj|kal|batao|theek|nahi|paani|chahiye)\b',
+      caseSensitive: false,
+    ).allMatches(text).length;
+    if (teHits > 0 && teHits >= hiHits) return 'te';
+    if (hiHits > 0 && hiHits > teHits) return 'hi';
+    return fallback;
+  }
+
+  static String _errorReplyForTimeout() {
+    return '$kAiAssistantName timed out. Tap Retry to try again.';
+  }
+
   Map<String, dynamic> _errorResponse({
     required String effectiveDate,
     required String errorType,
@@ -69,8 +91,8 @@ class AiDailyLogRepository {
     final isGenuineOffline =
         errorStatus == 0 || errorType.contains('FunctionsFetchException');
     final friendlyReply = isGenuineOffline
-        ? 'Connection issue: It looks like there is no internet connection right now. Please check your Wi-Fi or mobile data and try again.'
-        : '$kAiAssistantName is taking a little extra time right now. Please try sending your question again in a moment.';
+        ? 'No internet connection right now. Tap Retry when back online.'
+        : _errorReplyForTimeout();
 
     return {
       'intent': 'general_question',

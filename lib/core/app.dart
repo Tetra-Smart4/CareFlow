@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../widgets/common/offline_status_banner.dart';
 import 'navigation/navigator_key.dart';
 import 'routing/app_router.dart';
 import 'theme/app_theme.dart';
@@ -43,7 +44,12 @@ class CareFlowApp extends StatelessWidget {
         );
       },
 
-      builder: (context, child) => child ?? const SizedBox.shrink(),
+      builder: (context, child) => Column(
+        children: [
+          const OfflineStatusBanner(),
+          Expanded(child: child ?? const SizedBox.shrink()),
+        ],
+      ),
     );
   }
 }

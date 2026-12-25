@@ -3,12 +3,17 @@ import {
   buildGeminiGenerateUrl,
   buildGeminiThinkingConfig,
   detailLevelInstruction,
+  detectMessageLanguage,
   extractGeminiCandidateInfo,
   fetchWithTotalTimeout,
   getAnalyzeModels,
+  inferReportCategory,
   languageInstruction,
   normalizeDetailLevel,
   normalizeLanguage,
+  recordDeadModel,
+  recordNoThinkingModel,
+  recordWorkingModel,
   type CareFlowDetailLevel,
   type CareFlowLanguage,
 } from "../_shared/gemini_config.ts";
@@ -516,6 +521,12 @@ async function callGeminiVisionPass(params: {
           const conciseErr = `${model} HTTP ${res.status}: ${res.bodyText.slice(0, 180)}`;
           console.error(`[careflow-analyze-report] ${conciseErr}`);
           errors.push(conciseErr);
+          if (res.status === 404) {
+            recordDeadModel(model);
+          }
+          if (res.status === 400 && /thinking/i.test(res.bodyText)) {
+            recordNoThinkingModel(model);
+          }
           if (isTransientStatus(res.status)) {
             hadTransientError = true;
             nextRoundModels.push(model);
@@ -526,6 +537,7 @@ async function callGeminiVisionPass(params: {
         }
 
         const data = JSON.parse(res.bodyText) as Record<string, unknown>;
+        recordWorkingModel("analyze", model);
         const info = extractGeminiCandidateInfo(data);
 
         if (info.isBlocked) {
@@ -1029,9 +1041,11 @@ Deno.serve(async (req: Request) => {
     const explicitPatientId = body.patient_id ? String(body.patient_id).trim() : null;
     const patientId = explicitPatientId || user.id;
     const isSelfUpload = patientId === user.id;
-    const language = normalizeLanguage(body.language);
-    const detailLevel = normalizeDetailLevel(body.detail_level);
     const userNote = body.user_note ? String(body.user_note).trim() : "";
+    const language = userNote
+      ? detectMessageLanguage(userNote, normalizeLanguage(body.language))
+      : normalizeLanguage(body.language);
+    const detailLevel = normalizeDetailLevel(body.detail_level);
     const personScope = isThirdPersonReportNote(userNote) ? "third_person" : "first_person";
     const isThirdPerson = personScope === "third_person";
     const retryReportId = body.retry_report_id ? String(body.retry_report_id).trim() : "";
@@ -1525,19 +1539,36 @@ Deno.serve(async (req: Request) => {
         : overallStatus;
 
     // 5. Persist report & draft extraction (no expiring signed URL stored in DB file_url!)
+    const reportCategory = inferReportCategory(reportType, title, fileName, rawTextOut);
+    const clinicOrLabName = docMeta.lab_name || "";
+    const doctorNameMeta = (docMeta.referred_by || docMeta.pathologist_name || "").trim();
+    const patientAgeAtReport = (docMeta.patient_age_gender || "").trim();
+    const reportTimeMatch = String(rawTextOut ?? "").match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b/i);
+    const reportTime = reportTimeMatch ? reportTimeMatch[1].trim() : "";
+    const diagnosisSummary = diagnosis || (flaggedFindings.length > 0 ? flaggedFindings.join("; ") : plainSummary.slice(0, 280));
+    const doctorNotesVerbatim = (userNote || diagnosis || "").trim();
+
     const structuredData = {
       document_category: documentCategory,
+      report_category: reportCategory,
       report_date: reportDate,
+      report_time: reportTime,
       report_type: reportType,
       lab_name: docMeta.lab_name,
+      clinic_or_lab_name: clinicOrLabName,
+      doctor_name: doctorNameMeta,
+      patient_age_at_report: patientAgeAtReport,
       document_meta: docMeta,
       diagnosis,
+      diagnosis_summary: diagnosisSummary,
+      doctor_notes_verbatim: doctorNotesVerbatim,
       overall_status: finalOverallStatus,
       confidence: extractionConfidence,
       review_status: "draft",
       language,
       detail_level: detailLevel,
       medicines,
+      medicines_json: medicines,
       medicine_drafts: medicines,
       health_conditions: healthConditions,
       extracted_metrics: extractedMetrics,
@@ -1584,33 +1615,62 @@ Deno.serve(async (req: Request) => {
       structured_data: structuredData,
       extracted_data: structuredData,
     };
-    if (body.clinic_id) reportWritePayload.clinic_id = body.clinic_id;
-    if (body.doctor_id) reportWritePayload.doctor_id = body.doctor_id;
-    if (body.appointment_id) reportWritePayload.appointment_id = body.appointment_id;
-    if (body.consultation_id) reportWritePayload.consultation_id = body.consultation_id;
+    const reportVaultExtras: Record<string, unknown> = {
+      report_category: reportCategory,
+      patient_age_at_report: patientAgeAtReport || null,
+      report_time: reportTime || null,
+      doctor_name: doctorNameMeta || null,
+      clinic_or_lab_name: clinicOrLabName || null,
+      diagnosis_summary: diagnosisSummary || null,
+      doctor_notes_verbatim: doctorNotesVerbatim || null,
+      medicines_json: medicines,
+      raw_extracted_text: rawTextOut || null,
+    };
+    const reportWritePayloadWithVault: Record<string, unknown> = {
+      ...reportWritePayload,
+      ...reportVaultExtras,
+    };
+    if (body.clinic_id) {
+      reportWritePayload.clinic_id = body.clinic_id;
+      reportWritePayloadWithVault.clinic_id = body.clinic_id;
+    }
+    if (body.doctor_id) {
+      reportWritePayload.doctor_id = body.doctor_id;
+      reportWritePayloadWithVault.doctor_id = body.doctor_id;
+    }
+    if (body.appointment_id) {
+      reportWritePayload.appointment_id = body.appointment_id;
+      reportWritePayloadWithVault.appointment_id = body.appointment_id;
+    }
+    if (body.consultation_id) {
+      reportWritePayload.consultation_id = body.consultation_id;
+      reportWritePayloadWithVault.consultation_id = body.consultation_id;
+    }
 
     let savedReport: Record<string, unknown> | null = null;
     let reportError: { message?: string; code?: string } | null = null;
-    if (retryReportId) {
-      const upd = await supabaseClient
+    const attemptReportWrite = async (payload: Record<string, unknown>) => {
+      if (retryReportId) {
+        return await supabaseClient
+          .from("careflow_reports")
+          .update(payload)
+          .eq("id", retryReportId)
+          .eq("patient_id", patientId)
+          .select()
+          .maybeSingle();
+      }
+      return await supabaseClient
         .from("careflow_reports")
-        .update(reportWritePayload)
-        .eq("id", retryReportId)
-        .eq("patient_id", patientId)
+        .insert(payload)
         .select()
         .maybeSingle();
-      savedReport = upd.data as Record<string, unknown> | null;
-      reportError = upd.error;
+    };
+    let repRes = await attemptReportWrite(reportWritePayloadWithVault);
+    if (repRes.error && /column .* does not exist|PGRST204/i.test(`${repRes.error.code ?? ""} ${repRes.error.message ?? ""}`)) {
+      repRes = await attemptReportWrite(reportWritePayload);
     }
-    if (!savedReport && !reportError) {
-      const ins = await supabaseClient
-        .from("careflow_reports")
-        .insert(reportWritePayload)
-        .select()
-        .maybeSingle();
-      savedReport = ins.data as Record<string, unknown> | null;
-      reportError = ins.error;
-    }
+    savedReport = repRes.data as Record<string, unknown> | null;
+    reportError = repRes.error;
 
     if (reportError || !savedReport) {
       console.error("[careflow-analyze-report] careflow_reports write failed:", reportError?.code, reportError?.message);
@@ -1652,28 +1712,34 @@ Deno.serve(async (req: Request) => {
       extracted_data: structuredData,
     };
 
+    const extractionWritePayloadWithVault: Record<string, unknown> = {
+      ...extractionWritePayload,
+      ...reportVaultExtras,
+    };
     let savedExtraction: Record<string, unknown> | null = null;
     let extractionError: { message?: string; code?: string } | null = null;
-    if (retryExtractionId) {
-      const updExt = await supabaseClient
+    const attemptExtractionWrite = async (payload: Record<string, unknown>) => {
+      if (retryExtractionId) {
+        return await supabaseClient
+          .from("careflow_report_extractions")
+          .update(payload)
+          .eq("id", retryExtractionId)
+          .eq("patient_id", patientId)
+          .select()
+          .maybeSingle();
+      }
+      return await supabaseClient
         .from("careflow_report_extractions")
-        .update(extractionWritePayload)
-        .eq("id", retryExtractionId)
-        .eq("patient_id", patientId)
+        .insert(payload)
         .select()
         .maybeSingle();
-      savedExtraction = updExt.data as Record<string, unknown> | null;
-      extractionError = updExt.error;
+    };
+    let extRes = await attemptExtractionWrite(extractionWritePayloadWithVault);
+    if (extRes.error && /column .* does not exist|PGRST204/i.test(`${extRes.error.code ?? ""} ${extRes.error.message ?? ""}`)) {
+      extRes = await attemptExtractionWrite(extractionWritePayload);
     }
-    if (!savedExtraction && !extractionError) {
-      const insExt = await supabaseClient
-        .from("careflow_report_extractions")
-        .insert(extractionWritePayload)
-        .select()
-        .maybeSingle();
-      savedExtraction = insExt.data as Record<string, unknown> | null;
-      extractionError = insExt.error;
-    }
+    savedExtraction = extRes.data as Record<string, unknown> | null;
+    extractionError = extRes.error;
 
     if (extractionError || !savedExtraction) {
       console.error("[careflow-analyze-report] careflow_report_extractions write failed:", extractionError?.code, extractionError?.message);
@@ -1701,24 +1767,92 @@ Deno.serve(async (req: Request) => {
       partialWarnings.push(`Report extraction link update failed: ${linkErr.message}`);
     }
 
+    // Persist normalized permanent test rows (triggers auto-resolution of older alerts on Normal values)
+    const normalCanonicalKeys: string[] = [];
+    if (extractedMetrics.length > 0) {
+      const testRowsPayload = extractedMetrics.map((m, idx) => {
+        const cm = canonicalMetrics[idx];
+        const statusNorm = String(m.status ?? "Normal").trim();
+        const cKey = String(cm?.canonical_test_key || m.canonical_test_key || "").trim().toLowerCase();
+        if (statusNorm.toLowerCase() === "normal" && cKey) {
+          normalCanonicalKeys.push(cKey);
+        }
+        return {
+          patient_id: patientId,
+          report_id: savedReport.id,
+          extraction_id: savedExtraction.id,
+          report_category: reportCategory,
+          report_date: reportDate,
+          canonical_test_key: cKey,
+          raw_name: m.name,
+          raw_value: m.value,
+          raw_unit: m.unit,
+          canonical_value: cm?.canonical_value ?? parseNumericMarker(m.value),
+          canonical_unit: cm?.canonical_unit ?? m.unit,
+          ref_range: m.normal_range,
+          status: statusNorm,
+          simple_meaning: m.simple_meaning,
+        };
+      });
+      const { error: trErr } = await supabaseClient
+        .from("careflow_report_test_rows")
+        .insert(testRowsPayload);
+      if (trErr && !/does not exist|PGRST205/i.test(`${trErr.code ?? ""} ${trErr.message ?? ""}`)) {
+        console.error("[careflow-analyze-report] careflow_report_test_rows insert warning:", trErr.code, trErr.message);
+        partialWarnings.push(`Normalized test row save skipped: ${trErr.message}`);
+      }
+    }
+
+    // Auto-resolve stale early_risk_alerts when a newer Normal value for the same canonical_test_key arrives
+    if (!isThirdPerson && normalCanonicalKeys.length > 0) {
+      try {
+        await supabaseClient.rpc("careflow_resolve_alerts_for_normal_markers", {
+          p_patient_id: patientId,
+          p_normal_keys: Array.from(new Set(normalCanonicalKeys)),
+          p_note: `Newer normal result recorded in ${reportType} (${reportDate})`,
+        });
+      } catch (_) {}
+    }
+
     // Insert Early Risk Alert record (now that report_id exists for the FK).
     let earlyRiskAlert: EarlyRiskAlertPayload | null = null;
     if (earlyRiskCandidate) {
-      const { data: savedAlert, error: alertErr } = await supabaseClient
+      const alertKeys = Array.from(
+        new Set(
+          earlyRiskCandidate.marker_comparison
+            .map((mc) => String(mc.canonical_test_key ?? "").trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      );
+      const alertInsertBase = {
+        patient_id: patientId,
+        dependent_id: body.dependent_id ?? null,
+        report_id: savedReport.id,
+        risk_category: earlyRiskCandidate.risk_category,
+        risk_level: earlyRiskCandidate.risk_level,
+        marker_comparison: earlyRiskCandidate.marker_comparison,
+        plain_summary: earlyRiskCandidate.plain_summary,
+        numbered_actions: earlyRiskCandidate.numbered_actions,
+        recommended_specialty: earlyRiskCandidate.recommended_specialty,
+      };
+      let savedAlertRes = await supabaseClient
         .from("early_risk_alerts")
         .insert({
-          patient_id: patientId,
-          dependent_id: body.dependent_id ?? null,
-          report_id: savedReport.id,
-          risk_category: earlyRiskCandidate.risk_category,
-          risk_level: earlyRiskCandidate.risk_level,
-          marker_comparison: earlyRiskCandidate.marker_comparison,
-          plain_summary: earlyRiskCandidate.plain_summary,
-          numbered_actions: earlyRiskCandidate.numbered_actions,
-          recommended_specialty: earlyRiskCandidate.recommended_specialty,
+          ...alertInsertBase,
+          status: "active",
+          canonical_test_keys: alertKeys,
         })
         .select("id")
         .maybeSingle();
+      if (savedAlertRes.error && /column .* does not exist|PGRST204/i.test(`${savedAlertRes.error.code ?? ""} ${savedAlertRes.error.message ?? ""}`)) {
+        savedAlertRes = await supabaseClient
+          .from("early_risk_alerts")
+          .insert(alertInsertBase)
+          .select("id")
+          .maybeSingle();
+      }
+      const savedAlert = savedAlertRes.data;
+      const alertErr = savedAlertRes.error;
 
       if (alertErr) {
         console.error("[careflow-analyze-report] early_risk_alerts insert failed:", alertErr.code, alertErr.message);

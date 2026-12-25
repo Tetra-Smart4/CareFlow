@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../data/local/careflow_local_db.dart';
 import '../../../models/medication_reminder.dart';
 import '../../../repositories/medication_adherence_repository.dart';
 import '../../../repositories/medication_repository.dart';
+import '../../../services/offline_sync_service.dart';
 
 class MedicationHistoryScreen extends StatefulWidget {
   final bool? initialLoadingForTesting;
@@ -89,62 +91,100 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
   }
 
   Future<void> _fetch() async {
-    if (mounted) setState(() => _loading = true);
     User? user;
     try {
       user = Supabase.instance.client.auth.currentUser;
     } catch (_) {
       user = null;
     }
+    if (user == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
 
-    if (user != null) {
-      final results = await Future.wait<List<Map<String, dynamic>>>([
-        _adherenceRepo.getDoseLogs(user.id),
-        _repo.loadAdherence(user.id),
-      ]);
-      final doseLogs = results[0];
-      final adherence = results[1];
-      final fallbackDoses = adherence.isEmpty && doseLogs.isEmpty
-          ? await _repo.listScheduledDoses(patientId: user.id)
-          : const <Map<String, dynamic>>[];
-
-      final seenKeys = <String>{};
-      final merged = <Map<String, dynamic>>[];
-
-      void addUnique(Map<String, dynamic> item) {
-        final keyId =
-            (item['adherence_id'] ?? item['dose_id'] ?? item['id'] ?? '')
-                .toString();
-        final med = (item['medicine_name'] ?? item['name'] ?? '').toString();
-        final time = (item['scheduled_at'] ??
-                item['scheduled_time'] ??
-                item['date'] ??
-                item['created_at'] ??
-                '')
-            .toString();
-        final compositeKey = keyId.isNotEmpty
-            ? 'id:$keyId'
-            : 'med:${med.toLowerCase()}|$time';
-        if (seenKeys.add(compositeKey)) {
-          merged.add(item);
-        }
+    // 1. Stale-while-revalidate: render cached Drift dose logs immediately.
+    try {
+      final db = await CareFlowLocalDb.getInstance();
+      final cached = await db.getDoseLogs(user.id, limit: 200);
+      if (cached.isNotEmpty && mounted) {
+        setState(() {
+          _history = MedicationHistoryScreen.filterTakenHistory(cached);
+          _loading = false;
+        });
       }
+    } catch (_) {}
 
-      for (final log in doseLogs) {
-        addUnique(log);
-      }
-      for (final a in adherence) {
-        addUnique(a);
-      }
-      for (final d in fallbackDoses) {
-        addUnique(d);
-      }
+    if (_history.isEmpty && mounted) {
+      setState(() => _loading = true);
+    }
 
-      if (mounted) {
-        setState(
-          () => _history = MedicationHistoryScreen.filterTakenHistory(merged),
+    // 2. Pull-after-push background refresh when online.
+    if (OfflineSyncService.instance.isOnline.value) {
+      try {
+        await OfflineSyncService.instance.drainOutbox(
+          userId: user.id,
+          entityType: 'medication_dose_logs',
         );
-      }
+        final results = await Future.wait<List<Map<String, dynamic>>>([
+          _adherenceRepo
+              .getDoseLogs(user.id)
+              .timeout(OfflineSyncService.networkTimeout),
+          _repo
+              .loadAdherence(user.id)
+              .timeout(OfflineSyncService.networkTimeout),
+        ]);
+        final doseLogs = results[0];
+        final adherence = results[1];
+        final fallbackDoses = adherence.isEmpty && doseLogs.isEmpty
+            ? await _repo
+                .listScheduledDoses(patientId: user.id)
+                .timeout(OfflineSyncService.networkTimeout)
+            : const <Map<String, dynamic>>[];
+
+        final seenKeys = <String>{};
+        final merged = <Map<String, dynamic>>[];
+
+        void addUnique(Map<String, dynamic> item) {
+          final keyId =
+              (item['adherence_id'] ?? item['dose_id'] ?? item['id'] ?? '')
+                  .toString();
+          final med = (item['medicine_name'] ?? item['name'] ?? '').toString();
+          final time = (item['scheduled_at'] ??
+                  item['scheduled_time'] ??
+                  item['date'] ??
+                  item['created_at'] ??
+                  '')
+              .toString();
+          final compositeKey = keyId.isNotEmpty
+              ? 'id:$keyId'
+              : 'med:${med.toLowerCase()}|$time';
+          if (seenKeys.add(compositeKey)) {
+            merged.add(item);
+          }
+        }
+
+        for (final log in doseLogs) {
+          addUnique(log);
+        }
+        for (final a in adherence) {
+          addUnique(a);
+        }
+        for (final d in fallbackDoses) {
+          addUnique(d);
+        }
+
+        if (merged.isNotEmpty) {
+          try {
+            final db = await CareFlowLocalDb.getInstance();
+            await db.upsertDoseLogs(user.id, merged);
+          } catch (_) {}
+          if (mounted) {
+            setState(
+              () => _history = MedicationHistoryScreen.filterTakenHistory(merged),
+            );
+          }
+        }
+      } catch (_) {}
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -154,7 +194,13 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Medication History'),
+        leading: IconButton(
+          key: const Key('med_history_back_btn'),
+          tooltip: 'Back',
+          icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
+          onPressed: () => Navigator.maybePop(context),
+        ),
+        title: const Text('Past Medicine History'),
         actions: [
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
@@ -236,8 +282,26 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                     final displayDate = takenFmt.dateLabel != '—'
                         ? takenFmt.dateLabel
                         : schedFmt.dateLabel;
+                    String? prevDate;
+                    if (index > 0) {
+                      final prev = _history[index - 1];
+                      final pSched = MedicationHistoryScreen.formatIstDateAndTime(
+                        (prev['scheduled_at'] ??
+                                prev['scheduled_time'] ??
+                                prev['date'] ??
+                                prev['created_at'])
+                            ?.toString(),
+                      );
+                      final pTaken = MedicationHistoryScreen.formatIstDateAndTime(
+                        (prev['taken_at'] ?? prev['reported_at'])?.toString(),
+                      );
+                      prevDate = pTaken.dateLabel != '—'
+                          ? pTaken.dateLabel
+                          : pSched.dateLabel;
+                    }
+                    final showDateHeader = index == 0 || prevDate != displayDate;
 
-                    return Container(
+                    final card = Container(
                       key: Key('history_card_${item['id'] ?? index}'),
                       margin: const EdgeInsets.only(bottom: 10),
                       padding: const EdgeInsets.all(14),
@@ -361,6 +425,29 @@ class _MedicationHistoryScreenState extends State<MedicationHistoryScreen> {
                           ),
                         ],
                       ),
+                    );
+                    if (!showDateHeader) return card;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            2,
+                            index == 0 ? 0 : 8,
+                            2,
+                            8,
+                          ),
+                          child: Text(
+                            displayDate,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF334155),
+                            ),
+                          ),
+                        ),
+                        card,
+                      ],
                     );
                   },
                 ),

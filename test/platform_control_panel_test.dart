@@ -82,11 +82,10 @@ void main() {
 
       expect(find.textContaining('Welcome back,'), findsOneWidget);
       expect(find.text('Book Doctor'), findsOneWidget);
-      expect(find.text('Ask CareFlow AI'), findsOneWidget);
+      expect(find.text('CareFlow AI'), findsWidgets);
       expect(find.text('Upload Report'), findsOneWidget);
-      expect(find.text('Current Care Status & Health Overview'), findsOneWidget);
       expect(find.text('Medications'), findsOneWidget);
-      expect(find.text('Emergency Contacts'), findsOneWidget);
+      expect(find.text('Past History'), findsOneWidget);
     });
 
     testWidgets('Public RoleSelectionScreen hides all Platform Admin entry points', (tester) async {

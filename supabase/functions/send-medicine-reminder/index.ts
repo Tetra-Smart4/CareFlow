@@ -3,8 +3,14 @@ import { isAuthorizedInternalRequest } from "../_shared/auth.ts";
 import {
   getGoogleOAuth2AccessToken,
   loadServiceAccountFromEnv,
+  sendFcmSilentDataPush,
   sendFcmVisiblePush,
 } from "../_shared/fcm.ts";
+import {
+  formatMissedDoseRelationshipCopy,
+  last10Digits,
+  normalizePhoneIn,
+} from "../_shared/phone.ts";
 
 // ============================================================================
 // CAREFLOW EDGE FUNCTION: send-medicine-reminder
@@ -47,9 +53,11 @@ function formatTimeForLocale(iso: string, timeZone: string | null): string {
   }
 }
 
-function last10Digits(raw: string): string {
-  const digits = raw.replace(/\D/g, "");
-  return digits.length >= 10 ? digits.slice(-10) : digits;
+interface CaretakerRecipient {
+  userId: string;
+  contactName: string | null;
+  relationship: string | null;
+  patientRelationLabel: string | null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -301,28 +309,125 @@ Deno.serve(async (req: Request) => {
         // Non-fatal
       }
 
+      // Resolve patient's full name & canonical phone for caretaker direct call
+      let patientFullName = (dose.patient_first_name || "Your family member").trim();
+      let patientPhone = "";
+      try {
+        const { data: patProfile } = await supabase
+          .from("profiles")
+          .select("full_name, phone, phone_normalized")
+          .eq("id", dose.patient_id)
+          .maybeSingle();
+        if (patProfile?.full_name) {
+          const full = String(patProfile.full_name).trim();
+          if (full) patientFullName = full;
+        }
+        const rawPhone = String(
+          patProfile?.phone_normalized || patProfile?.phone || "",
+        ).trim();
+        patientPhone = normalizePhoneIn(rawPhone) ?? rawPhone;
+      } catch {
+        // Non-fatal
+      }
+
       // Linked emergency contacts & active family caregivers
-      const emergencyUserIds = new Set<string>();
+      const recipients = new Map<string, CaretakerRecipient>();
       let firstContactName: string | null = null;
       let firstContactPhone: string | null = null;
+
+      const addRecipient = (
+        uid: string,
+        meta: {
+          contactName?: string | null;
+          relationship?: string | null;
+          patientRelationLabel?: string | null;
+        },
+      ) => {
+        if (!uid || uid === dose.patient_id) return;
+        const existing = recipients.get(uid);
+        if (!existing) {
+          recipients.set(uid, {
+            userId: uid,
+            contactName: meta.contactName ?? null,
+            relationship: meta.relationship ?? null,
+            patientRelationLabel: meta.patientRelationLabel ?? null,
+          });
+        } else if (!existing.patientRelationLabel && meta.patientRelationLabel) {
+          existing.patientRelationLabel = meta.patientRelationLabel;
+        }
+      };
 
       const { data: emContacts } = await supabase
         .from("emergency_contacts")
         .select(
-          "name, phone, caretaker_email, caretaker_user_id, notify_on_missed_dose",
+          "name, phone, phone_normalized, relationship, patient_relation_label, caretaker_email, linked_caretaker_user_id, caretaker_user_id, notify_on_missed_dose",
         )
         .eq("patient_id", dose.patient_id)
         .or("notify_on_missed_dose.is.null,notify_on_missed_dose.eq.true");
 
       for (const ec of emContacts ?? []) {
-        if (!firstContactName && ec.name) firstContactName = String(ec.name);
-        if (!firstContactPhone && ec.phone) firstContactPhone = String(ec.phone);
+        const contactName = ec.name ? String(ec.name).trim() : null;
+        const contactPhone = ec.phone ? String(ec.phone).trim() : null;
+        const relationship = ec.relationship ? String(ec.relationship).trim() : null;
+        const patientRelationLabel = ec.patient_relation_label
+          ? String(ec.patient_relation_label).trim()
+          : null;
 
+        if (!firstContactName && contactName) firstContactName = contactName;
+        if (!firstContactPhone && contactPhone) firstContactPhone = contactPhone;
+
+        const meta = { contactName, relationship, patientRelationLabel };
+        let matchedAny = false;
+
+        if (ec.linked_caretaker_user_id) {
+          addRecipient(String(ec.linked_caretaker_user_id), meta);
+          matchedAny = true;
+        }
         if (ec.caretaker_user_id) {
-          emergencyUserIds.add(String(ec.caretaker_user_id));
+          addRecipient(String(ec.caretaker_user_id), meta);
+          matchedAny = true;
         }
 
-        // Check BOTH email (case-insensitive) AND normalized phone (last 10 digits)
+        // Match canonical phone_normalized (fallback to last-10 digits)
+        const ecNormalized = normalizePhoneIn(
+          String(ec.phone_normalized || ec.phone || ""),
+        );
+        if (!matchedAny && ecNormalized) {
+          const { data: exactPhoneRows } = await supabase
+            .from("profiles")
+            .select("id")
+            .eq("phone_normalized", ecNormalized)
+            .limit(5);
+          for (const row of exactPhoneRows ?? []) {
+            if (row?.id) {
+              addRecipient(String(row.id), meta);
+              matchedAny = true;
+            }
+          }
+        }
+
+        if (!matchedAny) {
+          const phoneLast10 = last10Digits(String(ec.phone || ""));
+          if (phoneLast10.length >= 10) {
+            const { data: phoneCandidates } = await supabase
+              .from("profiles")
+              .select("id, phone, phone_normalized")
+              .ilike("phone", `%${phoneLast10}`)
+              .limit(10);
+            for (const row of phoneCandidates ?? []) {
+              if (
+                row?.id &&
+                last10Digits(String(row.phone_normalized || row.phone || "")) ===
+                  phoneLast10
+              ) {
+                addRecipient(String(row.id), meta);
+                matchedAny = true;
+              }
+            }
+          }
+        }
+
+        // Check email (case-insensitive)
         const email = String(ec.caretaker_email || "").trim().toLowerCase();
         if (email) {
           const { data: matchedEmail } = await supabase
@@ -331,24 +436,7 @@ Deno.serve(async (req: Request) => {
             .ilike("email", email)
             .limit(5);
           for (const row of matchedEmail ?? []) {
-            if (row?.id) emergencyUserIds.add(String(row.id));
-          }
-        }
-
-        const phoneLast10 = last10Digits(String(ec.phone || ""));
-        if (phoneLast10.length >= 10) {
-          const { data: phoneCandidates } = await supabase
-            .from("profiles")
-            .select("id, phone")
-            .ilike("phone", `%${phoneLast10}`)
-            .limit(10);
-          for (const row of phoneCandidates ?? []) {
-            if (
-              row?.id &&
-              last10Digits(String(row.phone || "")) === phoneLast10
-            ) {
-              emergencyUserIds.add(String(row.id));
-            }
+            if (row?.id) addRecipient(String(row.id), meta);
           }
         }
       }
@@ -356,41 +444,66 @@ Deno.serve(async (req: Request) => {
       try {
         const { data: familyLinks } = await supabase
           .from("careflow_family_access")
-          .select("family_user_id")
+          .select("family_user_id, relationship")
           .eq("patient_id", dose.patient_id)
           .eq("active", true);
         for (const fl of familyLinks ?? []) {
-          if (fl.family_user_id) emergencyUserIds.add(String(fl.family_user_id));
+          if (fl.family_user_id) {
+            addRecipient(String(fl.family_user_id), {
+              relationship: fl.relationship ? String(fl.relationship) : null,
+            });
+          }
         }
       } catch {
         // Non-fatal
       }
 
-      emergencyUserIds.delete(dose.patient_id);
+      recipients.delete(dose.patient_id);
 
       let emergencyNotified = false;
-      if (emergencyUserIds.size > 0) {
-        const emBody =
-          `${firstName} missed their scheduled ${formattedTime} medicine reminder.`;
-
+      if (recipients.size > 0) {
+        const recipientIds = Array.from(recipients.keys());
         const { data: emTokenRows } = await supabase
           .from("user_fcm_tokens")
-          .select("user_id, fcm_token")
-          .in("user_id", Array.from(emergencyUserIds));
+          .select("user_id, fcm_token, device_platform")
+          .in("user_id", recipientIds);
 
-        const tokensByEmUser = new Map<string, Set<string>>();
+        const tokensByEmUser = new Map<
+          string,
+          Map<string, string>
+        >();
         for (const t of emTokenRows ?? []) {
           const uid = String(t.user_id || "");
           const tok = String(t.fcm_token || "");
+          const platform = String(t.device_platform || "android").toLowerCase();
           if (!uid || !tok || patientTokens.has(tok)) continue;
           if (!tokensByEmUser.has(uid)) {
-            tokensByEmUser.set(uid, new Set<string>());
+            tokensByEmUser.set(uid, new Map<string, string>());
           }
-          tokensByEmUser.get(uid)!.add(tok);
+          tokensByEmUser.get(uid)!.set(tok, platform);
         }
 
-        // Send per emergency user so each push carries its own notification_id
-        for (const emUserId of emergencyUserIds) {
+        // Send per caretaker so each alert carries personalized relationship copy
+        // (never misgenders, omits medicine name & diagnosis) and patient_phone.
+        for (const [emUserId, recipient] of recipients.entries()) {
+          const emTitle = "CareFlow Alert — Missed Dose";
+          const emBody = formatMissedDoseRelationshipCopy({
+            patientFirstName: firstName,
+            patientRelationLabel: recipient.patientRelationLabel,
+            scheduledTimeLabel: formattedTime,
+          });
+          const dataPayload = {
+            patient_name: patientFullName,
+            patient_first_name: firstName,
+            patient_phone: patientPhone,
+            scheduled_at: dose.scheduled_at,
+            scheduled_time: formattedTime,
+            relationship_message: emBody,
+            patient_relation_label: recipient.patientRelationLabel ?? "",
+            action_type: "missed_dose_call",
+            deep_link: "/patient/notifications",
+          };
+
           let emNotifId = "";
           const emDedupeKey = `med_emerg:${dose.log_id}:${emUserId}`;
           try {
@@ -402,13 +515,11 @@ Deno.serve(async (req: Request) => {
                   dependent_patient_id: dose.patient_id,
                   type: "medicine_emergency",
                   category: "medicine_reminders",
-                  title: "CareFlow Alert",
+                  title: emTitle,
                   body: emBody,
                   target_screen: "notifications_inbox",
                   target_id: dose.log_id,
-                  data_payload: {
-                    scheduled_at: dose.scheduled_at,
-                  },
+                  data_payload: dataPayload,
                   delivery_status: "pending",
                   dedupe_key: emDedupeKey,
                 },
@@ -431,26 +542,49 @@ Deno.serve(async (req: Request) => {
             // Non-fatal
           }
 
-          const userTokens = tokensByEmUser.get(emUserId) ?? new Set<string>();
+          const userTokens = tokensByEmUser.get(emUserId) ?? new Map<string, string>();
           let userPushDelivered = false;
+          const pushData: Record<string, string> = {
+            notification_id: emNotifId,
+            type: "medicine_emergency",
+            category: "medicine_reminders",
+            channel_id: "medicine_reminders",
+            target_screen: "notifications_inbox",
+            route: "/patient/notifications",
+            deep_link: "/patient/notifications",
+            title: emTitle,
+            body: emBody,
+            patient_name: patientFullName,
+            patient_first_name: firstName,
+            patient_phone: patientPhone,
+            scheduled_at: dose.scheduled_at,
+            scheduled_time: formattedTime,
+            relationship_message: emBody,
+            action_type: "missed_dose_call",
+            log_id: dose.log_id,
+          };
 
-          for (const fcmToken of userTokens) {
-            const res = await sendFcmVisiblePush({
-              projectId: serviceAccount.project_id,
-              accessToken,
-              fcmToken,
-              title: "CareFlow Alert",
-              body: emBody,
-              channelId: "medicine_reminders",
-              data: {
-                notification_id: emNotifId,
-                type: "medicine_emergency",
-                category: "medicine_reminders",
-                target_screen: "notifications_inbox",
-                route: "/patient/notifications",
-                scheduled_at: dose.scheduled_at,
-              },
-            });
+          for (const [fcmToken, platform] of userTokens.entries()) {
+            // Android receives high-priority data-only FCM so Flutter background
+            // handler renders the interactive "Call Now" AndroidNotificationAction
+            // even when the app is backgrounded or killed.
+            const res = platform === "android"
+              ? await sendFcmSilentDataPush({
+                projectId: serviceAccount.project_id,
+                accessToken,
+                fcmToken,
+                data: pushData,
+              })
+              : await sendFcmVisiblePush({
+                projectId: serviceAccount.project_id,
+                accessToken,
+                fcmToken,
+                title: emTitle,
+                body: emBody,
+                channelId: "medicine_reminders",
+                data: pushData,
+              });
+
             if (res.success) {
               emergencyPushesSent++;
               emergencyNotified = true;
@@ -484,11 +618,11 @@ Deno.serve(async (req: Request) => {
           try {
             await supabase.from("careflow_notifications").insert({
               user_id: emUserId,
-              title: "CareFlow Alert",
+              title: emTitle,
               body: emBody,
               message: emBody,
               type: "caregiver_alert",
-              action_type: "missed_dose_alert",
+              action_type: "missed_dose_call",
               is_read: false,
             });
           } catch {
